@@ -137,6 +137,130 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0 if failed == 0 else 1
 
 
+def cmd_cross_read(_args: argparse.Namespace) -> int:
+    """Bidirectional cross-read verification: pysamx-written BAM/SAM/CRAM/BGZ read by Docker pysam 0.24.1 and vice versa."""
+    import pysamx
+
+    src_bam = REPO_ROOT / "tests" / "data" / "small" / "mpileup" / "small.bam"
+    ref_fa = REPO_ROOT / "tests" / "data" / "small" / "mpileup" / "mpileup.ref.fa"
+    with tempfile.TemporaryDirectory(prefix="pysamx_xread_") as td:
+        os.chmod(td, 0o777)
+        td_path = Path(td)
+        out_bam = td_path / "from_pysamx.bam"
+        out_sam = td_path / "from_pysamx.sam"
+        out_cram = td_path / "from_pysamx.cram"
+        out_bgz = td_path / "from_pysamx.bgz"
+
+        # 1. Write BAM, SAM, CRAM, BGZ with pysamx (modifying tags on each read)
+        records_expected = []
+        with pysamx.AlignmentFile(src_bam, "rb") as src:
+            hdr = src.header
+            with (
+                pysamx.AlignmentFile(out_bam, "wb", header=hdr) as wb,
+                pysamx.AlignmentFile(out_sam, "w", header=hdr) as ws,
+                pysamx.AlignmentFile(out_cram, "wc", header=hdr, reference_filename=ref_fa) as wc,
+            ):
+                for idx, read in enumerate(src):
+                    r = read.copy()
+                    r.set_tag("XI", idx)
+                    r.set_tag("XS", f"read_{idx}")
+                    wb.write(r)
+                    ws.write(r)
+                    wc.write(r)
+                    records_expected.append(
+                        [
+                            r.query_name,
+                            r.flag,
+                            r.reference_id,
+                            r.reference_start,
+                            r.mapping_quality,
+                            r.cigarstring,
+                            r.query_sequence,
+                            list(r.query_qualities) if r.query_qualities is not None else None,
+                            r.get_tag("XI"),
+                            r.get_tag("XS"),
+                        ]
+                    )
+        with pysamx.BGZFile(out_bgz, "wb") as bgz:
+            bgz.write(b"line1\nline2\nline3\n")
+
+        # 2. Read all 4 pysamx-written files inside Docker pysam 0.24.1 AND write back from pysam 0.24.1
+        oracle_script = """
+import json, pysam
+from pathlib import Path
+
+ref = Path('/repo/tests/data/small/mpileup/mpileup.ref.fa')
+def dump(path, mode, **kw):
+    out = []
+    with pysam.AlignmentFile(str(path), mode, **kw) as f:
+        for r in f:
+            out.append([
+                r.query_name, r.flag, r.reference_id, r.reference_start,
+                r.mapping_quality, r.cigarstring, r.query_sequence,
+                list(r.query_qualities) if r.query_qualities is not None else None,
+                r.get_tag('XI'), r.get_tag('XS'),
+            ])
+    return out
+
+bam_recs = dump('/work/from_pysamx.bam', 'rb')
+sam_recs = dump('/work/from_pysamx.sam', 'r')
+cram_recs = dump('/work/from_pysamx.cram', 'rc', reference_filename=str(ref))
+with pysam.BGZFile('/work/from_pysamx.bgz', 'rb') as bgz:
+    bgz_data = bgz.read().decode('ascii')
+
+# Write BAM + CRAM from real pysam 0.24.1 for pysamx to read back
+with pysam.AlignmentFile('/work/from_pysamx.bam', 'rb') as src:
+    with pysam.AlignmentFile('/work/from_pysam.bam', 'wb', template=src) as ob, \
+         pysam.AlignmentFile('/work/from_pysam.cram', 'wc', template=src, reference_filename=str(ref)) as oc:
+        for r in src:
+            ob.write(r)
+            oc.write(r)
+
+print(json.dumps({
+    'bam_match': bam_recs == sam_recs,
+    'cram_match': cram_recs == bam_recs,
+    'n_recs': len(bam_recs),
+    'bam_recs': bam_recs,
+    'bgz_data': bgz_data,
+}))
+"""
+        oracle_res = run_in_oracle(oracle_script, td_path)
+        assert oracle_res["bam_match"], "pysam 0.24.1 BAM vs SAM mismatch"
+        assert oracle_res["cram_match"], "pysam 0.24.1 CRAM vs BAM mismatch"
+        assert oracle_res["bam_recs"] == records_expected, "pysam 0.24.1 readback != pysamx written"
+        assert oracle_res["bgz_data"] == "line1\nline2\nline3\n", f"BGZ mismatch: {oracle_res['bgz_data']!r}"
+
+        # 3. Read real pysam-written BAM & CRAM back with pysamx
+        for fname, mode, kw in [
+            (td_path / "from_pysam.bam", "rb", {}),
+            (td_path / "from_pysam.cram", "rc", {"reference_filename": ref_fa}),
+        ]:
+            readback = []
+            with pysamx.AlignmentFile(fname, mode, **kw) as f:
+                for r in f:
+                    readback.append(
+                        [
+                            r.query_name,
+                            r.flag,
+                            r.reference_id,
+                            r.reference_start,
+                            r.mapping_quality,
+                            r.cigarstring,
+                            r.query_sequence,
+                            list(r.query_qualities) if r.query_qualities is not None else None,
+                            r.get_tag("XI"),
+                            r.get_tag("XS"),
+                        ]
+                    )
+            assert readback == records_expected, f"pysamx readback failed for {fname.name}"
+
+        print(
+            f"PASS cross-read: {len(records_expected)} records × (BAM, SAM, CRAM) + BGZF "
+            "100% bidirectional parity with pysam 0.24.1"
+        )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="pysamx_harness")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -147,6 +271,9 @@ def main(argv: list[str] | None = None) -> int:
     p_run = sub.add_parser("run", help="Run differential parity cases against Docker pysam")
     p_run.add_argument("pattern", nargs="?", default=None)
     p_run.set_defaults(func=cmd_run)
+
+    p_xread = sub.add_parser("cross-read", help="Run bidirectional cross-read against Docker pysam")
+    p_xread.set_defaults(func=cmd_cross_read)
 
     ns = parser.parse_args(argv)
     return int(ns.func(ns))

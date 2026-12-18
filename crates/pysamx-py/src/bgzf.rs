@@ -1,7 +1,570 @@
-//! `BGZFile` PyO3 binding backed by `samx_core` BGZF reader/writer (Phase 1D).
+//! `BGZFile` PyO3 binding (Phase 1D).
+//!
+//! Writes via `samx_core::bgzf_out::BgzfWriter` and reads with exact htslib
+//! `bgzf_tell` / `bgzf_seek` / `bgzf_getline` virtual-offset semantics
+//! (note: `samx_core::index::bgzf` is `pub(crate)`, so the reader uses
+//! `flate2::Decompress` + `samx_core::index::crc32`).
 
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use flate2::{Decompress, FlushDecompress};
+use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::{PyAny, PyBytes};
+use samx_core::bgzf_out::{BLOCK_SIZE, BgzfWriter};
 
-pub fn register(_m: &Bound<'_, PyModule>) -> PyResult<()> {
+use crate::shared::io_err;
+
+const BLOCK_HEADER_LENGTH: usize = 18;
+const MAX_BLOCK_SIZE: usize = 0x10000;
+
+fn extract_path(obj: &Bound<'_, PyAny>) -> PyResult<String> {
+    if let Ok(s) = obj.extract::<String>() {
+        return Ok(s);
+    }
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        return String::from_utf8(b.as_bytes().to_vec())
+            .map_err(|e| PyValueError::new_err(format!("invalid UTF-8 path: {e}")));
+    }
+    let py = obj.py();
+    let fspath = py.import("os")?.call_method1("fspath", (obj,))?;
+    if let Ok(s) = fspath.extract::<String>() {
+        return Ok(s);
+    }
+    if let Ok(b) = fspath.cast::<PyBytes>() {
+        return String::from_utf8(b.as_bytes().to_vec())
+            .map_err(|e| PyValueError::new_err(format!("invalid UTF-8 path: {e}")));
+    }
+    Err(PyValueError::new_err(
+        "path must be str, bytes, or os.PathLike",
+    ))
+}
+
+fn closed_err() -> PyErr {
+    PyValueError::new_err("I/O operation on closed file")
+}
+
+fn read_full(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+fn is_bgzf_header(h: &[u8; BLOCK_HEADER_LENGTH]) -> bool {
+    h[0] == 31
+        && h[1] == 139
+        && h[2] == 8
+        && (h[3] & 4) != 0
+        && u16::from_le_bytes([h[10], h[11]]) == 6
+        && h[12] == b'B'
+        && h[13] == b'C'
+        && u16::from_le_bytes([h[14], h[15]]) == 2
+}
+
+/// BGZF reader with exact htslib `bgzf_tell` / `bgzf_seek` / `bgzf_getline` semantics.
+struct BgzfReadStream {
+    file: File,
+    htell: u64,
+    block_address: u64,
+    block_offset: usize,
+    block_length: usize,
+    data: Box<[u8; MAX_BLOCK_SIZE]>,
+    cblock: Box<[u8; MAX_BLOCK_SIZE]>,
+    decomp: Decompress,
+}
+
+impl BgzfReadStream {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            htell: 0,
+            block_address: 0,
+            block_offset: 0,
+            block_length: 0,
+            data: Box::new([0u8; MAX_BLOCK_SIZE]),
+            cblock: Box::new([0u8; MAX_BLOCK_SIZE]),
+            decomp: Decompress::new(false),
+        }
+    }
+
+    fn tell(&self) -> u64 {
+        (self.block_address << 16) | (self.block_offset as u64 & 0xffff)
+    }
+
+    fn read_block(&mut self) -> io::Result<()> {
+        loop {
+            let block_address = self.htell;
+            let mut header = [0u8; BLOCK_HEADER_LENGTH];
+            let count = read_full(&mut self.file, &mut header)?;
+            if count == 0 {
+                self.block_offset = 0;
+                self.block_length = 0;
+                return Ok(());
+            }
+            if count != BLOCK_HEADER_LENGTH || !is_bgzf_header(&header) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid BGZF header at offset {block_address}"),
+                ));
+            }
+            let block_length = u16::from_le_bytes([header[16], header[17]]) as usize + 1;
+            if block_length < BLOCK_HEADER_LENGTH + 8 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid BGZF block length at offset {block_address}"),
+                ));
+            }
+            let remaining = block_length - BLOCK_HEADER_LENGTH;
+            let got = read_full(&mut self.file, &mut self.cblock[..remaining])?;
+            if got != remaining {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("truncated BGZF block at offset {block_address}"),
+                ));
+            }
+            self.htell += block_length as u64;
+
+            let expected_crc = u32::from_le_bytes([
+                self.cblock[remaining - 8],
+                self.cblock[remaining - 7],
+                self.cblock[remaining - 6],
+                self.cblock[remaining - 5],
+            ]);
+            let expected_len = u32::from_le_bytes([
+                self.cblock[remaining - 4],
+                self.cblock[remaining - 3],
+                self.cblock[remaining - 2],
+                self.cblock[remaining - 1],
+            ]) as usize;
+
+            let payload = &self.cblock[..remaining - 8];
+            self.decomp.reset(false);
+            self.decomp
+                .decompress(payload, &mut self.data[..], FlushDecompress::Finish)
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("BGZF inflate failed at offset {block_address}: {e}"),
+                    )
+                })?;
+            let out_len = self.decomp.total_out() as usize;
+            if out_len != expected_len
+                || samx_core::index::crc32(&self.data[..out_len]) != expected_crc
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("BGZF CRC32/length mismatch at offset {block_address}"),
+                ));
+            }
+            if out_len != 0 {
+                self.block_offset = 0;
+                self.block_address = block_address;
+                self.block_length = out_len;
+                return Ok(());
+            }
+            // Skip empty blocks (e.g. EOF marker).
+        }
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut done = 0;
+        while done < buf.len() {
+            let mut available = self.block_length - self.block_offset;
+            if available == 0 {
+                self.read_block()?;
+                available = self.block_length - self.block_offset;
+                if available == 0 {
+                    break;
+                }
+            }
+            let n = (buf.len() - done).min(available);
+            buf[done..done + n]
+                .copy_from_slice(&self.data[self.block_offset..self.block_offset + n]);
+            self.block_offset += n;
+            done += n;
+            if self.block_offset == self.block_length {
+                self.block_address = self.htell;
+                self.block_offset = 0;
+                self.block_length = 0;
+            }
+        }
+        Ok(done)
+    }
+
+    fn getline(&mut self, line: &mut Vec<u8>) -> io::Result<bool> {
+        line.clear();
+        let mut any = false;
+        loop {
+            if self.block_offset >= self.block_length {
+                self.read_block()?;
+                if self.block_length == 0 {
+                    break;
+                }
+            }
+            any = true;
+            let avail = &self.data[self.block_offset..self.block_length];
+            let (take, found) = match avail.iter().position(|&b| b == b'\n') {
+                Some(i) => (i, true),
+                None => (avail.len(), false),
+            };
+            line.extend_from_slice(&avail[..take]);
+            self.block_offset += take + usize::from(found);
+            if self.block_offset >= self.block_length {
+                self.block_address = self.htell;
+                self.block_offset = 0;
+                self.block_length = 0;
+            }
+            if found {
+                break;
+            }
+        }
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        Ok(any)
+    }
+
+    fn seek_virtual(&mut self, voffset: u64) -> io::Result<()> {
+        let address = voffset >> 16;
+        let offset = (voffset & 0xffff) as usize;
+        self.file.seek(SeekFrom::Start(address))?;
+        self.htell = address;
+        self.block_address = address;
+        self.block_offset = 0;
+        self.block_length = 0;
+        if offset > 0 {
+            self.read_block()?;
+            if offset > self.block_length {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("offset {offset} is past the end of the block at {address}"),
+                ));
+            }
+            if offset == self.block_length {
+                self.block_address = self.htell;
+                self.block_offset = 0;
+                self.block_length = 0;
+            } else {
+                self.block_offset = offset;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `Write` wrapper that tracks compressed byte count written by `BgzfWriter`
+/// so `tell()` returns the exact htslib BGZF virtual offset `(caddr << 16) | block_off`.
+struct CountingWriter {
+    file: File,
+    written: Arc<AtomicU64>,
+}
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.file.write(buf)?;
+        self.written.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+enum BgzfMode {
+    Read,
+    Write(i32),
+}
+
+fn parse_mode(mode: &str) -> PyResult<BgzfMode> {
+    match mode {
+        "r" | "rb" => Ok(BgzfMode::Read),
+        "w" | "wb" => Ok(BgzfMode::Write(-1)),
+        _ => {
+            let rest = mode.strip_prefix("wb").or_else(|| mode.strip_prefix('w'));
+            if let Some(digit) = rest {
+                if digit.len() == 1 {
+                    let b = digit.as_bytes()[0];
+                    if b.is_ascii_digit() {
+                        return Ok(BgzfMode::Write(i32::from(b - b'0')));
+                    }
+                }
+            }
+            Err(PyValueError::new_err(format!("invalid mode: {mode:?}")))
+        }
+    }
+}
+
+enum BgzfInner {
+    Read {
+        reader: BgzfReadStream,
+        line_buf: Vec<u8>,
+    },
+    Write {
+        writer: Option<BgzfWriter>,
+        caddr: Arc<AtomicU64>,
+        pending: usize,
+    },
+}
+
+impl Drop for BgzfInner {
+    fn drop(&mut self) {
+        if let BgzfInner::Write { writer, .. } = self {
+            if let Some(w) = writer.take() {
+                let _ = w.finish();
+            }
+        }
+    }
+}
+
+#[pyclass(name = "BGZFile", module = "pysamx")]
+pub struct PyBGZFile {
+    filename: String,
+    inner: Mutex<Option<BgzfInner>>,
+}
+
+#[pymethods]
+impl PyBGZFile {
+    #[new]
+    #[pyo3(signature = (filename, mode="r", index=None))]
+    fn new(
+        filename: &Bound<'_, PyAny>,
+        mode: &str,
+        index: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let path = extract_path(filename)?;
+        let _index_path = index.map(extract_path).transpose()?;
+        let parsed = parse_mode(mode)?;
+
+        let state = match parsed {
+            BgzfMode::Read => {
+                let file = File::open(&path).map_err(io_err)?;
+                BgzfInner::Read {
+                    reader: BgzfReadStream::new(file),
+                    line_buf: Vec::new(),
+                }
+            }
+            BgzfMode::Write(level) => {
+                let file = File::create(&path).map_err(io_err)?;
+                let caddr = Arc::new(AtomicU64::new(0));
+                let cw = CountingWriter {
+                    file,
+                    written: Arc::clone(&caddr),
+                };
+                let writer = BgzfWriter::new(Box::new(cw), level, 1);
+                BgzfInner::Write {
+                    writer: Some(writer),
+                    caddr,
+                    pending: 0,
+                }
+            }
+        };
+
+        Ok(Self {
+            filename: path,
+            inner: Mutex::new(Some(state)),
+        })
+    }
+
+    #[getter]
+    fn filename(&self) -> &str {
+        &self.filename
+    }
+
+    #[getter]
+    fn closed(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none()
+    }
+
+    fn is_open(&self) -> bool {
+        !self.closed()
+    }
+
+    #[pyo3(signature = (size=-1))]
+    fn read<'py>(&self, py: Python<'py>, size: i64) -> PyResult<Bound<'py, PyBytes>> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = guard.as_mut().ok_or_else(closed_err)?;
+        let BgzfInner::Read { reader, .. } = state else {
+            return Err(PyOSError::new_err("BGZFile is not open for reading"));
+        };
+        if size == 0 {
+            return Ok(PyBytes::new(py, b""));
+        }
+        if size < 0 {
+            let mut out = Vec::new();
+            let mut chunk = [0u8; 65536];
+            loop {
+                let n = reader.read(&mut chunk).map_err(io_err)?;
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Ok(PyBytes::new(py, &out))
+        } else {
+            let want = size as usize;
+            let mut out = vec![0u8; want];
+            let mut done = 0;
+            while done < want {
+                let n = reader.read(&mut out[done..]).map_err(io_err)?;
+                if n == 0 {
+                    break;
+                }
+                done += n;
+            }
+            out.truncate(done);
+            Ok(PyBytes::new(py, &out))
+        }
+    }
+
+    fn readline<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = guard.as_mut().ok_or_else(closed_err)?;
+        let BgzfInner::Read { reader, line_buf } = state else {
+            return Err(PyOSError::new_err("BGZFile is not open for reading"));
+        };
+        let got = reader.getline(line_buf).map_err(io_err)?;
+        if !got {
+            return Ok(PyBytes::new(py, b""));
+        }
+        Ok(PyBytes::new(py, line_buf))
+    }
+
+    fn write(&self, data: &[u8]) -> PyResult<usize> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = guard.as_mut().ok_or_else(closed_err)?;
+        let BgzfInner::Write {
+            writer, pending, ..
+        } = state
+        else {
+            return Err(PyOSError::new_err("BGZFile is not open for writing"));
+        };
+        let w = writer.as_mut().ok_or_else(closed_err)?;
+        w.write(data).map_err(io_err)?;
+        *pending = (*pending + data.len()) % BLOCK_SIZE;
+        Ok(data.len())
+    }
+
+    fn tell(&self) -> PyResult<u64> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = guard.as_ref().ok_or_else(closed_err)?;
+        match state {
+            BgzfInner::Read { reader, .. } => Ok(reader.tell()),
+            BgzfInner::Write { caddr, pending, .. } => {
+                Ok((caddr.load(Ordering::Relaxed) << 16) | (*pending as u64))
+            }
+        }
+    }
+
+    fn seek(&self, offset: u64) -> PyResult<i64> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = guard.as_mut().ok_or_else(closed_err)?;
+        let BgzfInner::Read { reader, .. } = state else {
+            return Err(PyOSError::new_err("seek not supported on write-only BGZFile"));
+        };
+        reader.seek_virtual(offset).map_err(io_err)?;
+        Ok(0)
+    }
+
+    fn flush(&self) -> PyResult<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = guard.as_mut().ok_or_else(closed_err)?;
+        match state {
+            BgzfInner::Read { .. } => Ok(()),
+            BgzfInner::Write {
+                writer, pending, ..
+            } => {
+                let w = writer.as_mut().ok_or_else(closed_err)?;
+                w.flush().map_err(io_err)?;
+                *pending = 0;
+                Ok(())
+            }
+        }
+    }
+
+    fn close(&self) -> PyResult<()> {
+        let mut state = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.take()
+        };
+        if let Some(BgzfInner::Write { ref mut writer, .. }) = state {
+            if let Some(w) = writer.take() {
+                w.finish().map_err(io_err)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &self,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        self.close()?;
+        Ok(false)
+    }
+
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = guard.as_mut().ok_or_else(closed_err)?;
+        let BgzfInner::Read { reader, line_buf } = state else {
+            return Err(PyOSError::new_err("BGZFile is not open for reading"));
+        };
+        if reader.getline(line_buf).map_err(io_err)? {
+            Ok(Some(PyBytes::new(py, line_buf)))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyBGZFile>()?;
     Ok(())
 }

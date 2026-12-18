@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pysamx import _pysamx
-from pysamx._cli import SamtoolsError
+from pysamx._cli import SAMTOOLS_COMMANDS, SamtoolsError, find_samx_binary
 from pysamx._shim import install_as_pysam, uninstall_as_pysam
 
 __version__: str = _pysamx.version()
@@ -12,6 +12,25 @@ __htslib_version__: str = _pysamx.htslib_version()
 
 get_verbosity = _pysamx.get_verbosity
 set_verbosity = _pysamx.set_verbosity
+
+# Core Rust/PyO3 classes
+AlignmentHeader = _pysamx.AlignmentHeader
+AlignedSegment = _pysamx.AlignedSegment
+AlignmentFile = _pysamx.AlignmentFile
+IteratorRow = _pysamx.AlignmentIterator
+AlignmentIterator = _pysamx.AlignmentIterator
+PileupColumn = _pysamx.PileupColumn
+PileupRead = _pysamx.PileupRead
+IteratorColumn = _pysamx.IteratorColumn
+FastaFile = _pysamx.FastaFile
+FastxFile = _pysamx.FastxFile
+FastqProxy = _pysamx.FastqProxy
+BGZFile = _pysamx.BGZFile
+
+# Standard pysam legacy aliases
+Samfile = AlignmentFile
+Fastafile = FastaFile
+FastxRecord = FastqProxy
 
 # CIGAR operation constants (match pysam / htslib)
 CMATCH = 0
@@ -39,6 +58,9 @@ FQCFAIL = 0x200
 FDUP = 0x400
 FSUPPLEMENTARY = 0x800
 
+# Export all 40+3 samtools CLI command wrappers at top level (pysam.view, pysam.sort, ...)
+globals().update(SAMTOOLS_COMMANDS)
+
 __all__ = [
     "__version__",
     "__samtools_version__",
@@ -48,6 +70,22 @@ __all__ = [
     "install_as_pysam",
     "uninstall_as_pysam",
     "SamtoolsError",
+    "find_samx_binary",
+    "AlignmentHeader",
+    "AlignedSegment",
+    "AlignmentFile",
+    "Samfile",
+    "AlignmentIterator",
+    "IteratorRow",
+    "PileupColumn",
+    "PileupRead",
+    "IteratorColumn",
+    "FastaFile",
+    "Fastafile",
+    "FastxFile",
+    "FastqProxy",
+    "FastxRecord",
+    "BGZFile",
     "CMATCH",
     "CINS",
     "CDEL",
@@ -70,4 +108,5 @@ __all__ = [
     "FQCFAIL",
     "FDUP",
     "FSUPPLEMENTARY",
+    *SAMTOOLS_COMMANDS.keys(),
 ]

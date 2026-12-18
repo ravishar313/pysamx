@@ -6,12 +6,15 @@ use pyo3::prelude::*;
 pub mod alignment_file;
 pub mod bgzf;
 pub mod faidx;
+pub mod fastpaths;
 pub mod fastx;
 pub mod header;
 pub mod pileup;
 pub mod segment;
 pub mod shared;
+pub mod tabix;
 pub mod tags;
+pub mod variant_file;
 
 #[pyfunction]
 fn version() -> &'static str {
@@ -53,6 +56,9 @@ fn _pysamx(m: &Bound<'_, PyModule>) -> PyResult<()> {
     faidx::register(m)?;
     fastx::register(m)?;
     bgzf::register(m)?;
+    tabix::register(m)?;
+    fastpaths::register(m)?;
+    variant_file::register(m)?;
 
     Ok(())
 }
