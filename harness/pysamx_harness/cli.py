@@ -262,6 +262,8 @@ print(json.dumps({
 
 
 def main(argv: list[str] | None = None) -> int:
+    from pysamx_harness import bench, upstream
+
     parser = argparse.ArgumentParser(prog="pysamx_harness")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -274,6 +276,14 @@ def main(argv: list[str] | None = None) -> int:
 
     p_xread = sub.add_parser("cross-read", help="Run bidirectional cross-read against Docker pysam")
     p_xread.set_defaults(func=cmd_cross_read)
+
+    p_bench = sub.add_parser("bench", help="Run head-to-head benchmarks against Docker pysam")
+    bench.add_arguments(p_bench)
+    p_bench.set_defaults(func=bench.cmd_bench)
+
+    p_up = sub.add_parser("upstream", help="Run upstream pysam v0.24.1 pytest suite via install_as_pysam()")
+    upstream.add_arguments(p_up)
+    p_up.set_defaults(func=upstream.cmd_upstream)
 
     ns = parser.parse_args(argv)
     return int(ns.func(ns))

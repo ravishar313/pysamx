@@ -237,6 +237,57 @@ pub struct PyFastqProxy {
 
 #[pymethods]
 impl PyFastqProxy {
+    #[new]
+    #[pyo3(signature = (name="", sequence="", comment=None, quality=None))]
+    fn new(
+        name: &str,
+        sequence: &str,
+        comment: Option<String>,
+        quality: Option<String>,
+    ) -> Self {
+        let is_fastq = quality.is_some();
+        Self {
+            name: name.to_owned(),
+            sequence: sequence.to_owned(),
+            comment,
+            quality,
+            is_fastq,
+        }
+    }
+
+    fn __getstate__(
+        &self,
+    ) -> (String, String, Option<String>, Option<String>, bool) {
+        (
+            self.name.clone(),
+            self.sequence.clone(),
+            self.comment.clone(),
+            self.quality.clone(),
+            self.is_fastq,
+        )
+    }
+
+    fn __setstate__(
+        &mut self,
+        state: (String, String, Option<String>, Option<String>, bool),
+    ) {
+        self.name = state.0;
+        self.sequence = state.1;
+        self.comment = state.2;
+        self.quality = state.3;
+        self.is_fastq = state.4;
+    }
+
+    fn __reduce__(
+        slf: Bound<'_, Self>,
+        py: Python<'_>,
+    ) -> PyResult<Py<pyo3::types::PyTuple>> {
+        let state = slf.borrow().__getstate__();
+        let cls = slf.get_type();
+        let empty = pyo3::types::PyTuple::empty(py);
+        Ok((cls, empty, state).into_pyobject(py)?.unbind())
+    }
+
     #[getter]
     fn name(&self) -> &str {
         &self.name

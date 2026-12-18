@@ -1,0 +1,147 @@
+{
+  "pysam_version": "0.24.1",
+  "cache_dir": "/data/shared/pysamx-env/upstream-pysam-0.24.1",
+  "results": [
+    {
+      "file": "AlignedSegment_test.py",
+      "status": "fail",
+      "returncode": 1,
+      "passed": 145,
+      "failed": 37,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "AlignmentFileHeader_test.py",
+      "status": "fail",
+      "returncode": 1,
+      "passed": 38,
+      "failed": 3,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "AlignmentFilePileup_test.py",
+      "status": "fail",
+      "returncode": 1,
+      "passed": 27,
+      "failed": 5,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "AlignmentFile_test.py",
+      "status": "fail",
+      "returncode": 1,
+      "passed": 307,
+      "failed": 59,
+      "errors": 0,
+      "skipped": 3
+    },
+    {
+      "file": "StreamFiledescriptors_test.py",
+      "status": "fail",
+      "returncode": 1,
+      "passed": 0,
+      "failed": 1,
+      "errors": 0,
+      "skipped": 1
+    },
+    {
+      "file": "VariantFile_test.py",
+      "status": "fail",
+      "returncode": 1,
+      "passed": 43,
+      "failed": 20,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "VariantRecord_test.py",
+      "status": "fail",
+      "returncode": 1,
+      "passed": 3,
+      "failed": 9,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "compile_test.py",
+      "status": "fail",
+      "returncode": 1,
+      "passed": 0,
+      "failed": 3,
+      "errors": 0,
+      "skipped": 2
+    },
+    {
+      "file": "faidx_test.py",
+      "status": "fail",
+      "returncode": 1,
+      "passed": 28,
+      "failed": 15,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "linking_test.py",
+      "status": "skip",
+      "returncode": 5,
+      "passed": 0,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 1
+    },
+    {
+      "file": "samtools_test.py",
+      "status": "fail",
+      "returncode": 2,
+      "passed": 0,
+      "failed": 0,
+      "errors": 1,
+      "skipped": 0
+    },
+    {
+      "file": "tabix_test.py",
+      "status": "fail",
+      "returncode": 1,
+      "passed": 79,
+      "failed": 42,
+      "errors": 93,
+      "skipped": 0
+    },
+    {
+      "file": "tabixproxies_test.py",
+      "status": "fail",
+      "returncode": 1,
+      "passed": 13,
+      "failed": 33,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "test_samtools_python.py",
+      "status": "pass",
+      "returncode": 0,
+      "passed": 4,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "file": "typechecking_test.py",
+      "status": "fail",
+      "returncode": 2,
+      "passed": 0,
+      "failed": 0,
+      "errors": 1,
+      "skipped": 0
+    }
+  ],
+  "totals": {
+    "passed": 687,
+    "failed": 227,
+    "errors": 95,
+    "skipped": 7
+  }
+}

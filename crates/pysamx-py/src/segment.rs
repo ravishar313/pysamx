@@ -49,6 +49,7 @@ impl PyAlignedSegment {
         Self { bam, header }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn from_raw(raw: Vec<u8>, header: Option<Arc<Header>>) -> PyResult<Self> {
         let mut bam = Bam::default();
         bam.load(raw).map_err(io_err)?;
@@ -1233,12 +1234,13 @@ impl PyAlignedSegment {
         Ok(out.unbind())
     }
 
-    #[pyo3(signature = (matches_only=false, with_seq=false))]
+    #[pyo3(signature = (matches_only=false, with_seq=false, with_cigar=false))]
     fn get_aligned_pairs(
         &self,
         py: Python<'_>,
         matches_only: bool,
         with_seq: bool,
+        with_cigar: bool,
     ) -> PyResult<Py<PyList>> {
         let out = PyList::empty(py);
         if self.bam.cigar.is_empty() {
@@ -1279,7 +1281,13 @@ impl PyAlignedSegment {
                             };
                             md_idx += 1;
                             let bs = (base_ch as char).to_string();
-                            out.append((qpos, rpos, bs))?;
+                            if with_cigar {
+                                out.append((qpos, rpos, bs, op))?;
+                            } else {
+                                out.append((qpos, rpos, bs))?;
+                            }
+                        } else if with_cigar {
+                            out.append((qpos, rpos, op))?;
                         } else {
                             out.append((qpos, rpos))?;
                         }
@@ -1290,10 +1298,11 @@ impl PyAlignedSegment {
                 1 | 4 => {
                     for _ in 0..len {
                         if !matches_only {
-                            if with_seq {
-                                out.append((qpos, py.None(), py.None()))?;
-                            } else {
-                                out.append((qpos, py.None()))?;
+                            match (with_seq, with_cigar) {
+                                (true, true) => out.append((qpos, py.None(), py.None(), op))?,
+                                (true, false) => out.append((qpos, py.None(), py.None()))?,
+                                (false, true) => out.append((qpos, py.None(), op))?,
+                                (false, false) => out.append((qpos, py.None()))?,
                             }
                         }
                         qpos += 1;
@@ -1313,10 +1322,18 @@ impl PyAlignedSegment {
                             md_idx += 1;
                             if !matches_only {
                                 let bs = (base_ch as char).to_string();
-                                out.append((py.None(), rpos, bs))?;
+                                if with_cigar {
+                                    out.append((py.None(), rpos, bs, op))?;
+                                } else {
+                                    out.append((py.None(), rpos, bs))?;
+                                }
                             }
                         } else if !matches_only {
-                            out.append((py.None(), rpos))?;
+                            if with_cigar {
+                                out.append((py.None(), rpos, op))?;
+                            } else {
+                                out.append((py.None(), rpos))?;
+                            }
                         }
                         rpos += 1;
                     }
@@ -1324,10 +1341,11 @@ impl PyAlignedSegment {
                 3 => {
                     for _ in 0..len {
                         if !matches_only {
-                            if with_seq {
-                                out.append((py.None(), rpos, py.None()))?;
-                            } else {
-                                out.append((py.None(), rpos))?;
+                            match (with_seq, with_cigar) {
+                                (true, true) => out.append((py.None(), rpos, py.None(), op))?,
+                                (true, false) => out.append((py.None(), rpos, py.None()))?,
+                                (false, true) => out.append((py.None(), rpos, op))?,
+                                (false, false) => out.append((py.None(), rpos))?,
                             }
                         }
                         rpos += 1;
@@ -1711,6 +1729,33 @@ impl PyAlignedSegment {
             && self.bam.seq() == o.bam.seq()
             && self.bam.qual() == o.bam.qual()
             && self.bam.aux() == o.bam.aux()
+    }
+
+    #[getter(tags)]
+    fn tags_prop(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        get_tags(py, &self.bam, false)
+    }
+
+    #[setter(tags)]
+    fn set_tags_prop(&mut self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        set_tags(py, &mut self.bam, value)
+    }
+
+    fn opt(&self, py: Python<'_>, tag: &str) -> PyResult<Py<PyAny>> {
+        get_tag(py, &self.bam, tag, false)
+    }
+
+    #[allow(non_snake_case)]
+    #[pyo3(signature = (tag, value, value_type=None, replace=true))]
+    fn setTag(
+        &mut self,
+        py: Python<'_>,
+        tag: &str,
+        value: &Bound<'_, PyAny>,
+        value_type: Option<&str>,
+        replace: bool,
+    ) -> PyResult<()> {
+        set_tag(py, &mut self.bam, tag, value, value_type, replace)
     }
 
     fn __getstate__(&self, py: Python<'_>) -> PyResult<Py<PyTuple>> {

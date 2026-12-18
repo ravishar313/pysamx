@@ -230,10 +230,11 @@ impl Seek for SharedBuffer {
 pub trait ReadSeekSend: Read + Seek + Send {}
 impl<T: Read + Seek + Send> ReadSeekSend for T {}
 
-/// Unified `Send` seekable reader supporting files, in-memory buffers, and custom callbacks
-/// (such as Python file-like objects).
+/// Unified `Send` seekable reader supporting local files, remote `ByteStream`s, in-memory
+/// buffers, and custom callbacks (such as Python file-like objects).
 pub enum SeekableInput {
     File(File),
+    Stream(samx_core::io::ByteStream),
     Buffer(Cursor<Vec<u8>>),
     Shared(SharedBuffer),
     Custom(Box<dyn ReadSeekSend>),
@@ -243,6 +244,7 @@ impl Read for SeekableInput {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::File(f) => f.read(buf),
+            Self::Stream(s) => s.read(buf),
             Self::Buffer(c) => c.read(buf),
             Self::Shared(b) => b.read(buf),
             Self::Custom(r) => r.read(buf),
@@ -254,6 +256,7 @@ impl Seek for SeekableInput {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         match self {
             Self::File(f) => f.seek(pos),
+            Self::Stream(s) => s.seek(pos),
             Self::Buffer(c) => c.seek(pos),
             Self::Shared(b) => b.seek(pos),
             Self::Custom(r) => r.seek(pos),

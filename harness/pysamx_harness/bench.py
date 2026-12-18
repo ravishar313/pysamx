@@ -1,0 +1,1088 @@
+"""Head-to-head benchmarking harness comparing pysam 0.24.1 (Docker oracle) vs native pysamx.
+
+Usage:
+    PYTHONPATH=harness python -m pysamx_harness.bench
+    PYTHONPATH=harness python -m pysamx_harness.bench --quick
+    PYTHONPATH=harness python -m pysamx_harness.bench --runs 5 --warmup 1 --cpuset 40-47
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import platform
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import textwrap
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+LOCK_PATH = REPO_ROOT / "reference" / "lock.json"
+DEFAULT_LARGE_DATA = Path("/data/shared/samx-data/large")
+DEFAULT_SMALL_DATA = REPO_ROOT / "tests" / "data" / "small"
+DEFAULT_FT314_PYTHON = Path("/data/shared/pysamx-env/venv/ft314/bin/python")
+DEFAULT_CPUSET = "40-47"
+
+# Track A benchmark definitions (order preserved in scoreboard).
+TRACK_A_NAMES: tuple[str, ...] = (
+    "bam_scan_bare",
+    "bam_scan_fields",
+    "bam_scan_tags",
+    "bam_fetch_100win",
+    "bam_write_500k",
+    "cram_scan_500k",
+    "pileup_10kb_nobaq",
+    "pileup_10kb_baq",
+    "count_coverage_100kb",
+    "faidx_10k_windows",
+    "fastx_500k_gz",
+    "cli_flagstat_2m",
+    "import_time",
+)
+
+# Worker script executed identically inside Docker (pysam 0.24.1) and natively (pysamx).
+_WORKER_SCRIPT = textwrap.dedent(
+    r"""
+    import json
+    import os
+    import random
+    import resource
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+
+    spec = json.loads(os.environ["PYSAMX_BENCH_SPEC"])
+    target = spec["target"]
+    bench = spec["bench"]
+    data_dir = Path(spec["data_dir"])
+    work_dir = Path(spec["work_dir"])
+    warmup = int(spec["warmup"])
+    runs = int(spec["runs"])
+    threads_arg = spec["threads_arg"]  # None for default, int (e.g. 1) for explicit
+    params = spec["params"]
+
+    if target == "pysamx":
+        import pysamx as mod
+    else:
+        import pysam as mod
+
+    def ru_maxrss_mib() -> float:
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # Linux reports KiB; macOS reports bytes.
+        if sys.platform == "darwin":
+            return rss / (1024.0 * 1024.0)
+        return rss / 1024.0
+
+    def af_kwargs() -> dict:
+        kw = {}
+        if threads_arg is not None:
+            kw["threads"] = int(threads_arg)
+        return kw
+
+    def make_windows(contig: str, start0: int, n_win: int, win_len: int, step: int) -> list[tuple[str, int, int]]:
+        return [(contig, start0 + i * step, start0 + i * step + win_len) for i in range(n_win)]
+
+    def run_once() -> int:
+        if bench == "bam_scan_bare":
+            path = str(data_dir / params["bam"])
+            limit = int(params["limit"])
+            n = 0
+            with mod.AlignmentFile(path, "rb", **af_kwargs()) as f:
+                for _ in f:
+                    n += 1
+                    if limit and n >= limit:
+                        break
+            return n
+
+        if bench == "bam_scan_fields":
+            path = str(data_dir / params["bam"])
+            limit = int(params["limit"])
+            n = 0
+            acc = 0
+            with mod.AlignmentFile(path, "rb", **af_kwargs()) as f:
+                for r in f:
+                    acc += r.reference_start + r.flag + r.mapping_quality
+                    _ = r.query_name
+                    n += 1
+                    if limit and n >= limit:
+                        break
+            return n ^ (acc & 1)
+
+        if bench == "bam_scan_tags":
+            path = str(data_dir / params["bam"])
+            limit = int(params["limit"])
+            n = 0
+            hits = 0
+            with mod.AlignmentFile(path, "rb", **af_kwargs()) as f:
+                for r in f:
+                    try:
+                        _ = r.get_tag("NM")
+                        hits += 1
+                    except KeyError:
+                        pass
+                    if r.has_tag("MD"):
+                        hits += 1
+                    n += 1
+                    if limit and n >= limit:
+                        break
+            return n + (hits & 1)
+
+        if bench == "bam_fetch_100win":
+            path = str(data_dir / params["indexed_bam"])
+            contig = params["contig"]
+            wins = make_windows(contig, int(params["start0"]), int(params["n_win"]), int(params["win_len"]), int(params["step"]))
+            total = 0
+            with mod.AlignmentFile(path, "rb", **af_kwargs()) as f:
+                for c, s, e in wins:
+                    for _ in f.fetch(c, s, e):
+                        total += 1
+            return total
+
+        if bench == "bam_write_500k":
+            src_path = str(data_dir / params["bam"])
+            out_path = str(work_dir / f"write_out_{target}.bam")
+            limit = int(params["limit"])
+            n = 0
+            kw = af_kwargs()
+            with mod.AlignmentFile(src_path, "rb", **kw) as src:
+                with mod.AlignmentFile(out_path, "wb", template=src, **kw) as dst:
+                    for r in src:
+                        dst.write(r)
+                        n += 1
+                        if limit and n >= limit:
+                            break
+            return n
+
+        if bench == "cram_scan_500k":
+            path = str(data_dir / params["cram"])
+            limit = int(params["limit"])
+            kw = af_kwargs()
+            if params.get("cram_ref"):
+                kw["reference_filename"] = str(data_dir / params["cram_ref"])
+            n = 0
+            with mod.AlignmentFile(path, "rc", **kw) as f:
+                for _ in f:
+                    n += 1
+                    if limit and n >= limit:
+                        break
+            return n
+
+        if bench in ("pileup_10kb_nobaq", "pileup_10kb_baq"):
+            path = str(data_dir / params["indexed_bam"])
+            contig = params["contig"]
+            start = int(params["start0"])
+            stop = start + int(params["pileup_len"])
+            do_baq = bench == "pileup_10kb_baq"
+            fa_path = str(data_dir / params["fasta"]) if do_baq and params.get("fasta") else None
+            cols = 0
+            depth_sum = 0
+            with mod.AlignmentFile(path, "rb", **af_kwargs()) as f:
+                if fa_path is not None:
+                    with mod.FastaFile(fa_path) as fa:
+                        for col in f.pileup(
+                            contig,
+                            start,
+                            stop,
+                            truncate=True,
+                            stepper="samtools",
+                            fastafile=fa,
+                            compute_baq=True,
+                        ):
+                            cols += 1
+                            depth_sum += col.nsegments
+                else:
+                    for col in f.pileup(
+                        contig,
+                        start,
+                        stop,
+                        truncate=True,
+                        stepper="samtools",
+                        compute_baq=False,
+                    ):
+                        cols += 1
+                        depth_sum += col.nsegments
+            return cols + (depth_sum & 1)
+
+        if bench == "count_coverage_100kb":
+            path = str(data_dir / params["indexed_bam"])
+            contig = params["contig"]
+            start = int(params["start0"])
+            stop = start + int(params["cov_len"])
+            with mod.AlignmentFile(path, "rb", **af_kwargs()) as f:
+                a, c, g, t = f.count_coverage(contig, start, stop)
+            return int(sum(a) + sum(c) + sum(g) + sum(t))
+
+        if bench == "faidx_10k_windows":
+            fa_path = str(data_dir / params["fasta"])
+            n_win = int(params["n_fa_win"])
+            win_len = int(params["fa_win_len"])
+            rng = random.Random(42)
+            with mod.FastaFile(fa_path) as fa:
+                refs = list(zip(fa.references, fa.lengths))
+                valid = [(r, ln) for r, ln in refs if ln > win_len]
+                if not valid:
+                    valid = refs
+                coords = []
+                for _ in range(n_win):
+                    r, ln = rng.choice(valid)
+                    if ln > win_len:
+                        s = rng.randint(0, ln - win_len)
+                        coords.append((r, s, s + win_len))
+                    else:
+                        coords.append((r, 0, ln))
+                total_len = 0
+                for r, s, e in coords:
+                    total_len += len(fa.fetch(r, s, e))
+            return total_len
+
+        if bench == "fastx_500k_gz":
+            fq_path = str(data_dir / params["fastx"])
+            limit = int(params["limit"])
+            n = 0
+            bp = 0
+            with mod.FastxFile(fq_path) as fx:
+                for rec in fx:
+                    bp += len(rec.sequence)
+                    n += 1
+                    if limit and n >= limit:
+                        break
+            return n + (bp & 1)
+
+        if bench == "cli_flagstat_2m":
+            path = str(data_dir / params["flagstat_bam"])
+            args = []
+            if threads_arg is not None:
+                args.extend(["-@", str(int(threads_arg))])
+            args.append(path)
+            out = mod.flagstat(*args)
+            return len(out) if out is not None else 0
+
+        if bench == "import_time":
+            mod_name = "pysamx" if target == "pysamx" else "pysam"
+            cmd = [sys.executable, "-c", f"import time; t0=time.perf_counter(); import {mod_name}; print(time.perf_counter()-t0)"]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            return int(float(proc.stdout.strip()) * 1e9)
+
+        raise ValueError(f"Unknown benchmark: {bench}")
+
+    # Cold import timing uses fresh subprocess per sample (reported directly in seconds).
+    if bench == "import_time":
+        mod_name = "pysamx" if target == "pysamx" else "pysam"
+        code = f"import time; t0=time.perf_counter(); import {mod_name}; print(time.perf_counter()-t0)"
+        for _ in range(warmup):
+            subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+        times = []
+        for _ in range(runs):
+            p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+            times.append(float(p.stdout.strip()))
+        # Measure RSS of a clean import subprocess too.
+        rss_code = (
+            f"import resource, sys, {mod_name}; "
+            "r=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss; "
+            "print(r/(1024*1024) if sys.platform=='darwin' else r/1024)"
+        )
+        rp = subprocess.run([sys.executable, "-c", rss_code], capture_output=True, text=True, check=True)
+        print(json.dumps({"samples_s": times, "maxrss_mib": float(rp.stdout.strip()), "checksum": len(times)}))
+    else:
+        for _ in range(warmup):
+            run_once()
+        times = []
+        checksum = 0
+        for _ in range(runs):
+            t0 = time.perf_counter()
+            checksum = run_once()
+            times.append(time.perf_counter() - t0)
+        print(json.dumps({"samples_s": times, "maxrss_mib": ru_maxrss_mib(), "checksum": checksum}))
+    """
+)
+
+
+def reference_image() -> str:
+    data = json.loads(LOCK_PATH.read_text(encoding="utf-8"))
+    return str(data["image"])
+
+
+def _cpuset_available(cpuset: str | None) -> bool:
+    """Return True if `taskset` is present and all requested CPUs appear online."""
+    if not cpuset or shutil.which("taskset") is None:
+        return False
+    try:
+        needed: set[int] = set()
+        for part in cpuset.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "-" in part:
+                lo_s, hi_s = part.split("-", 1)
+                needed.update(range(int(lo_s), int(hi_s) + 1))
+            else:
+                needed.add(int(part))
+        if not needed:
+            return False
+        cpu_count = os.cpu_count() or 0
+        return max(needed) < cpu_count
+    except ValueError:
+        return False
+
+
+def _docker_available() -> bool:
+    if shutil.which("docker") is None:
+        return False
+    try:
+        img = reference_image()
+        proc = subprocess.run(
+            ["docker", "image", "inspect", img],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def _stats(samples: list[float]) -> dict[str, Any]:
+    if not samples:
+        return {"median": None, "iqr": None, "min": None, "max": None, "samples": []}
+    ordered = sorted(samples)
+    med = statistics.median(ordered)
+    if len(ordered) >= 4:
+        qs = statistics.quantiles(ordered, n=4, method="inclusive")
+        iqr = qs[2] - qs[0]
+    elif len(ordered) >= 2:
+        iqr = ordered[-1] - ordered[0]
+    else:
+        iqr = 0.0
+    return {
+        "median": round(med, 6),
+        "iqr": round(iqr, 6),
+        "min": round(ordered[0], 6),
+        "max": round(ordered[-1], 6),
+        "samples": [round(x, 6) for x in samples],
+    }
+
+
+def _detect_dataset(override_dir: Path | None, quick: bool) -> dict[str, Any]:
+    """Select large benchmark datasets or fall back cleanly to tests/data/small."""
+    if override_dir is not None:
+        d = override_dir.resolve()
+        tier = "custom" if d != DEFAULT_LARGE_DATA else "large"
+    elif DEFAULT_LARGE_DATA.is_dir() and (DEFAULT_LARGE_DATA / "chr20_2M.bam").is_file():
+        d = DEFAULT_LARGE_DATA
+        tier = "large"
+    else:
+        d = DEFAULT_SMALL_DATA.resolve()
+        tier = "small_fallback"
+
+    if tier in ("large", "custom") and (d / "chr20_2M.bam").is_file():
+        bam_name = "chr20_2M.bam"
+        indexed_bam = "HG002.GRCh38.300x_chr20.bam"
+        if not (d / indexed_bam).is_file():
+            indexed_bam = bam_name
+        cram_name = "chr20_2M.embed.cram" if (d / "chr20_2M.embed.cram").is_file() else None
+        fasta_name = (
+            "GRCh38_full_analysis_set_plus_decoy_hla.fa"
+            if (d / "GRCh38_full_analysis_set_plus_decoy_hla.fa").is_file()
+            else ("chr20.fa" if (d / "chr20.fa").is_file() else None)
+        )
+        fastx_name = "chr20_2M_1.fq.gz" if (d / "chr20_2M_1.fq.gz").is_file() else None
+        bed_name = "chr20_amplicons.bed" if (d / "chr20_amplicons.bed").is_file() else None
+        flagstat_bam = (
+            "chr20_2M.chunk0.bam"
+            if quick and (d / "chr20_2M.chunk0.bam").is_file()
+            else bam_name
+        )
+        # Pick a well-covered chr20 start coordinate from the amplicons BED if present.
+        contig = "chr20"
+        start0 = 30_000_000
+        if bed_name is not None:
+            try:
+                first = (d / bed_name).read_text(encoding="utf-8").splitlines()[0].split("\t")
+                contig = first[0]
+                start0 = int(first[1])
+            except Exception:
+                pass
+        return {
+            "tier": tier,
+            "data_dir": str(d),
+            "bam": bam_name,
+            "indexed_bam": indexed_bam,
+            "flagstat_bam": flagstat_bam,
+            "cram": cram_name,
+            "cram_ref": None,  # embedded reference
+            "fasta": fasta_name,
+            "fastx": fastx_name,
+            "bed": bed_name,
+            "contig": contig,
+            "start0": start0,
+            "limit": 200_000 if quick else 0,
+            "write_limit": 50_000 if quick else 500_000,
+            "cram_limit": 50_000 if quick else 500_000,
+            "fastx_limit": 50_000 if quick else 500_000,
+            "n_win": 20 if quick else 100,
+            "win_len": 10_000,
+            "step": 20_000,
+            "pileup_len": 1_000 if quick else 10_000,
+            "cov_len": 10_000 if quick else 100_000,
+            "n_fa_win": 1_000 if quick else 10_000,
+            "fa_win_len": 250,
+        }
+
+    # Small fallback dataset (tests/data/small)
+    return {
+        "tier": "small_fallback",
+        "data_dir": str(d),
+        "bam": "mpileup/small.bam",
+        "indexed_bam": "mpileup/small.bam",
+        "flagstat_bam": "mpileup/small.bam",
+        "cram": "cramr/ce#sorted.cram" if (d / "cramr/ce#sorted.cram").is_file() else None,
+        "cram_ref": "cramr/ce.fa" if (d / "cramr/ce.fa").is_file() else None,
+        "fasta": "mpileup/mpileup.ref.fa",
+        "fastx": "fastq/longreads.fq.gz" if (d / "fastq/longreads.fq.gz").is_file() else None,
+        "bed": None,
+        "contig": "1",
+        "start0": 0,
+        "limit": 0,
+        "write_limit": 0,
+        "cram_limit": 0,
+        "fastx_limit": 0,
+        "n_win": 5,
+        "win_len": 200,
+        "step": 200,
+        "pileup_len": 500,
+        "cov_len": 500,
+        "n_fa_win": 200 if quick else 1_000,
+        "fa_win_len": 50,
+    }
+
+
+def _params_for_bench(bench: str, ds: dict[str, Any]) -> dict[str, Any]:
+    p = {
+        "bam": ds["bam"],
+        "indexed_bam": ds["indexed_bam"],
+        "flagstat_bam": ds["flagstat_bam"],
+        "cram": ds["cram"],
+        "cram_ref": ds["cram_ref"],
+        "fasta": ds["fasta"],
+        "fastx": ds["fastx"],
+        "contig": ds["contig"],
+        "start0": ds["start0"],
+        "limit": ds["limit"],
+        "n_win": ds["n_win"],
+        "win_len": ds["win_len"],
+        "step": ds["step"],
+        "pileup_len": ds["pileup_len"],
+        "cov_len": ds["cov_len"],
+        "n_fa_win": ds["n_fa_win"],
+        "fa_win_len": ds["fa_win_len"],
+    }
+    if bench == "bam_write_500k":
+        p["limit"] = ds["write_limit"]
+    elif bench == "cram_scan_500k":
+        p["limit"] = ds["cram_limit"]
+    elif bench == "fastx_500k_gz":
+        p["limit"] = ds["fastx_limit"]
+    return p
+
+
+def _run_worker(
+    target: str,
+    bench: str,
+    ds: dict[str, Any],
+    threads_arg: int | None,
+    warmup: int,
+    runs: int,
+    cpuset: str | None,
+    use_taskset: bool,
+    docker_img: str | None,
+    timeout_s: int = 600,
+) -> dict[str, Any]:
+    """Execute one benchmark in an isolated process (or Docker container for pysam)."""
+    with tempfile.TemporaryDirectory(prefix=f"pysamx_bench_{target}_{bench}_") as td:
+        os.chmod(td, 0o777)
+        spec = {
+            "target": target,
+            "bench": bench,
+            "data_dir": "/data" if target == "pysam" else ds["data_dir"],
+            "work_dir": "/work" if target == "pysam" else td,
+            "warmup": warmup,
+            "runs": runs,
+            "threads_arg": threads_arg,
+            "params": _params_for_bench(bench, ds),
+        }
+        spec_json = json.dumps(spec)
+
+        if target == "pysam":
+            assert docker_img is not None
+            cmd: list[str] = ["docker", "run", "--rm"]
+            if use_taskset and cpuset:
+                cmd.extend(["--cpuset-cpus", cpuset])
+            cmd.extend(
+                [
+                    "-v",
+                    f"{ds['data_dir']}:/data:ro",
+                    "-v",
+                    f"{td}:/work",
+                    "-w",
+                    "/work",
+                    "-e",
+                    f"PYSAMX_BENCH_SPEC={spec_json}",
+                    docker_img,
+                    "python",
+                    "-c",
+                    _WORKER_SCRIPT,
+                ]
+            )
+            env = None
+        else:
+            cmd = []
+            if use_taskset and cpuset:
+                cmd.extend(["taskset", "-c", cpuset])
+            cmd.extend([sys.executable, "-c", _WORKER_SCRIPT])
+            env = os.environ.copy()
+            env["PYSAMX_BENCH_SPEC"] = spec_json
+
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_s,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"{target} {bench} (threads={threads_arg}) exited {proc.returncode}:\n"
+                f"STDOUT: {proc.stdout[-800:]}\nSTDERR: {proc.stderr[-800:]}"
+            )
+        lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        if not lines:
+            raise RuntimeError(f"{target} {bench} produced no stdout; stderr={proc.stderr[-500:]}")
+        payload = json.loads(lines[-1])
+        return {
+            "timing": _stats(payload["samples_s"]),
+            "maxrss_mib": round(float(payload["maxrss_mib"]), 2),
+            "checksum": payload.get("checksum"),
+        }
+
+
+def _check_missing_dataset_file(bench: str, ds: dict[str, Any]) -> str | None:
+    if bench == "cram_scan_500k" and not ds.get("cram"):
+        return "CRAM dataset not available"
+    if bench == "pileup_10kb_baq" and not ds.get("fasta"):
+        return "FASTA dataset not available"
+    if bench == "faidx_10k_windows" and not ds.get("fasta"):
+        return "FASTA dataset not available"
+    if bench == "fastx_500k_gz" and not ds.get("fastx"):
+        return "FASTQ dataset not available"
+    return None
+
+
+def _run_track_b(
+    ds: dict[str, Any],
+    warmup: int,
+    runs: int,
+    cpuset: str | None,
+    use_taskset: bool,
+    quick: bool,
+) -> dict[str, Any]:
+    """Run Track B fast-path benchmarks (auto-skipped if not yet exposed by pysamx)."""
+    import pysamx
+
+    results: dict[str, Any] = {}
+    data_dir = Path(ds["data_dir"])
+
+    # 1. Filtered scan (mapq >= 30, primary only — streaming Rust predicate vs Python loop)
+    if hasattr(pysamx, "AlignmentFile"):
+        bam_path = str(data_dir / ds["bam"])
+        code = textwrap.dedent(
+            f"""
+            import json, time, pysamx
+            path = {bam_path!r}
+            def fast():
+                n = 0
+                with pysamx.AlignmentFile(path, "rb") as f:
+                    for _ in f.fetch(until_eof=True, min_mapq=30, exclude_flags=0x900):
+                        n += 1
+                return n
+            def slow():
+                n = 0
+                with pysamx.AlignmentFile(path, "rb") as f:
+                    for r in f:
+                        if r.mapping_quality >= 30 and (r.flag & 0x900) == 0:
+                            n += 1
+                return n
+            for _ in range({warmup}):
+                fast()
+            tf = []
+            for _ in range({runs}):
+                t0 = time.perf_counter(); nf = fast(); tf.append(time.perf_counter() - t0)
+            ts = []
+            for _ in range({runs}):
+                t0 = time.perf_counter(); ns = slow(); ts.append(time.perf_counter() - t0)
+            print(json.dumps({{"fast": tf, "baseline": ts, "n_fast": nf, "n_baseline": ns}}))
+            """
+        )
+        results["filtered_scan"] = _run_track_b_subprocess(code, cpuset, use_taskset)
+    else:
+        results["filtered_scan"] = {"status": "skipped", "reason": "fetch_filtered_file not present"}
+
+    # 2. BAM -> Polars DataFrame (fetch_arrow_file vs Python loop)
+    if hasattr(pysamx, "fetch_arrow_file"):
+        bam_path = str(data_dir / ds["indexed_bam"])
+        contig, start0 = ds["contig"], int(ds["start0"])
+        stop0 = start0 + (10_000 if quick else 100_000)
+        code = textwrap.dedent(
+            f"""
+            import json, time, pysamx
+            import polars as pl
+            path = {bam_path!r}
+            def fast():
+                stream = pysamx.fetch_arrow_file(
+                    path,
+                    contig={contig!r},
+                    start={start0},
+                    stop={stop0},
+                    columns=["qname", "pos", "mapq", "flag"],
+                )
+                return pl.DataFrame(stream).height
+            def slow():
+                qnames, pos, mapq, flags = [], [], [], []
+                with pysamx.AlignmentFile(path, "rb") as f:
+                    for r in f.fetch({contig!r}, {start0}, {stop0}):
+                        qnames.append(r.query_name)
+                        pos.append(r.reference_start)
+                        mapq.append(r.mapping_quality)
+                        flags.append(r.flag)
+                return pl.DataFrame({{"qname": qnames, "pos": pos, "mapq": mapq, "flag": flags}}).height
+            for _ in range({warmup}):
+                fast()
+            tf, ts = [], []
+            for _ in range({runs}):
+                t0 = time.perf_counter(); nf = fast(); tf.append(time.perf_counter() - t0)
+            for _ in range({runs}):
+                t0 = time.perf_counter(); ns = slow(); ts.append(time.perf_counter() - t0)
+            print(json.dumps({{"fast": tf, "baseline": ts, "n_fast": nf, "n_baseline": ns}}))
+            """
+        )
+        results["bam_to_polars"] = _run_track_b_subprocess(code, cpuset, use_taskset)
+    else:
+        results["bam_to_polars"] = {"status": "skipped", "reason": "fetch_arrow_file not present"}
+
+    # 3. 4-base coverage matrix (count_coverage_numpy_file vs count_coverage)
+    if hasattr(pysamx, "count_coverage_numpy_file"):
+        bam_path = str(data_dir / ds["indexed_bam"])
+        contig, start0 = ds["contig"], int(ds["start0"])
+        stop0 = start0 + int(ds["cov_len"])
+        code = textwrap.dedent(
+            f"""
+            import json, time, pysamx
+            path = {bam_path!r}
+            def fast():
+                mat = pysamx.count_coverage_numpy_file(path, {contig!r}, {start0}, {stop0})
+                return int(mat.sum())
+            def slow():
+                with pysamx.AlignmentFile(path, "rb") as f:
+                    a, c, g, t = f.count_coverage({contig!r}, {start0}, {stop0})
+                return int(sum(a) + sum(c) + sum(g) + sum(t))
+            for _ in range({warmup}):
+                fast()
+            tf, ts = [], []
+            for _ in range({runs}):
+                t0 = time.perf_counter(); nf = fast(); tf.append(time.perf_counter() - t0)
+            for _ in range({runs}):
+                t0 = time.perf_counter(); ns = slow(); ts.append(time.perf_counter() - t0)
+            print(json.dumps({{"fast": tf, "baseline": ts, "n_fast": nf, "n_baseline": ns}}))
+            """
+        )
+        results["coverage_numpy"] = _run_track_b_subprocess(code, cpuset, use_taskset)
+    else:
+        results["coverage_numpy"] = {
+            "status": "skipped",
+            "reason": "count_coverage_numpy_file not present",
+        }
+
+    # 4. Multi-region BED query (chr20_amplicons.bed)
+    if hasattr(pysamx, "fetch_regions_file") and ds.get("bed"):
+        bam_path = str(data_dir / ds["indexed_bam"])
+        bed_path = str(data_dir / ds["bed"])
+        max_regions = 50 if quick else 0
+        code = textwrap.dedent(
+            f"""
+            import json, time, pysamx
+            bam_path = {bam_path!r}
+            bed_path = {bed_path!r}
+            regions = []
+            with open(bed_path) as fh:
+                for line in fh:
+                    if not line.strip() or line.startswith("#"):
+                        continue
+                    parts = line.split("\\t")
+                    regions.append((parts[0], int(parts[1]), int(parts[2])))
+                    if {max_regions} and len(regions) >= {max_regions}:
+                        break
+            def fast():
+                return len(pysamx.fetch_regions_file(bam_path, regions))
+            def slow():
+                n = 0
+                with pysamx.AlignmentFile(bam_path, "rb") as f:
+                    for c, s, e in regions:
+                        for _ in f.fetch(c, s, e):
+                            n += 1
+                return n
+            for _ in range({warmup}):
+                fast()
+            tf, ts = [], []
+            for _ in range({runs}):
+                t0 = time.perf_counter(); nf = fast(); tf.append(time.perf_counter() - t0)
+            for _ in range({runs}):
+                t0 = time.perf_counter(); ns = slow(); ts.append(time.perf_counter() - t0)
+            print(json.dumps({{"fast": tf, "baseline": ts, "n_fast": nf, "n_baseline": ns}}))
+            """
+        )
+        results["multi_region_bed"] = _run_track_b_subprocess(code, cpuset, use_taskset)
+    elif not ds.get("bed"):
+        results["multi_region_bed"] = {"status": "skipped", "reason": "BED dataset not available"}
+    else:
+        results["multi_region_bed"] = {
+            "status": "skipped",
+            "reason": "fetch_regions_file not present",
+        }
+
+    # 5. Free-threaded 3.14t 1/2/4/8-thread scaling on disjoint HG002 regions
+    results["ft314_scaling"] = _run_ft314_scaling(ds, cpuset, use_taskset, quick)
+    return results
+
+
+def _run_track_b_subprocess(code: str, cpuset: str | None, use_taskset: bool) -> dict[str, Any]:
+    cmd: list[str] = []
+    if use_taskset and cpuset:
+        cmd.extend(["taskset", "-c", cpuset])
+    cmd.extend([sys.executable, "-c", code])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=300)
+        if proc.returncode != 0:
+            return {
+                "status": "error",
+                "reason": proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else f"exit {proc.returncode}",
+            }
+        data = json.loads(proc.stdout.strip().splitlines()[-1])
+        fast_s = _stats(data["fast"])
+        base_s = _stats(data["baseline"])
+        speedup = (
+            round(base_s["median"] / fast_s["median"], 2)
+            if fast_s["median"] and base_s["median"]
+            else None
+        )
+        return {
+            "status": "ok",
+            "fast": fast_s,
+            "baseline": base_s,
+            "speedup": speedup,
+            "n_fast": data.get("n_fast"),
+            "n_baseline": data.get("n_baseline"),
+        }
+    except Exception as exc:
+        return {"status": "error", "reason": str(exc)}
+
+
+def _run_ft314_scaling(
+    ds: dict[str, Any],
+    cpuset: str | None,
+    use_taskset: bool,
+    quick: bool,
+) -> dict[str, Any]:
+    if not DEFAULT_FT314_PYTHON.is_file():
+        return {"status": "skipped", "reason": f"{DEFAULT_FT314_PYTHON} not found"}
+
+    # Check that pysamx is importable under 3.14t.
+    probe = subprocess.run(
+        [str(DEFAULT_FT314_PYTHON), "-c", "import sys, pysamx; print(getattr(sys, '_is_gil_enabled', lambda: True)())"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode != 0:
+        return {
+            "status": "skipped",
+            "reason": "pysamx not installed in ft314 venv",
+        }
+    gil_enabled = probe.stdout.strip().splitlines()[-1] == "True"
+
+    bam_path = str(Path(ds["data_dir"]) / ds["indexed_bam"])
+    contig = ds["contig"]
+    start0 = int(ds["start0"])
+    win_len = 5_000 if quick else 20_000
+    n_regions = 8
+    regions = [(contig, start0 + i * win_len * 2, start0 + i * win_len * 2 + win_len) for i in range(n_regions)]
+
+    code = textwrap.dedent(
+        f"""
+        import concurrent.futures, json, time, pysamx
+        path = {bam_path!r}
+        regions = {regions!r}
+        def scan_region(reg):
+            c, s, e = reg
+            n = 0
+            with pysamx.AlignmentFile(path, "rb", threads=1) as f:
+                for _ in f.fetch(c, s, e):
+                    n += 1
+            return n
+        out = {{}}
+        for nthreads in (1, 2, 4, 8):
+            t0 = time.perf_counter()
+            if nthreads == 1:
+                total = sum(scan_region(r) for r in regions)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=nthreads) as ex:
+                    total = sum(ex.map(scan_region, regions))
+            out[str(nthreads)] = {{"elapsed_s": round(time.perf_counter() - t0, 6), "reads": total}}
+        print(json.dumps(out))
+        """
+    )
+    cmd: list[str] = []
+    if use_taskset and cpuset:
+        cmd.extend(["taskset", "-c", cpuset])
+    cmd.extend([str(DEFAULT_FT314_PYTHON), "-c", code])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=300)
+        if proc.returncode != 0:
+            return {"status": "error", "reason": proc.stderr.strip()[-400:]}
+        timings = json.loads(proc.stdout.strip().splitlines()[-1])
+        t1 = timings["1"]["elapsed_s"]
+        for k, v in timings.items():
+            v["scaling"] = round(t1 / v["elapsed_s"], 2) if v["elapsed_s"] > 0 else None
+        return {
+            "status": "ok",
+            "gil_enabled": gil_enabled,
+            "threads": timings,
+        }
+    except Exception as exc:
+        return {"status": "error", "reason": str(exc)}
+
+
+def _format_ms(val_s: float | None) -> str:
+    if val_s is None:
+        return "—"
+    if val_s < 1.0:
+        return f"{val_s * 1000:.1f} ms"
+    return f"{val_s:.3f} s"
+
+
+def _write_scoreboard(perf: dict[str, Any], mem: dict[str, Any], out_dir: Path) -> None:
+    lines: list[str] = [
+        "# pysamx vs pysam 0.24.1 Scoreboard",
+        "",
+        f"- **Generated (UTC):** {perf['timestamp_utc']}",
+        f"- **Dataset tier:** `{perf['dataset']['tier']}` (`{perf['dataset']['data_dir']}`)",
+        f"- **Mode:** {'`--quick`' if perf['quick'] else 'full'} (warmup={perf['warmup']}, runs={perf['runs']})",
+        f"- **CPU pinning:** `{perf['cpuset'] or 'none'}` (taskset={perf['taskset_used']})",
+        f"- **Oracle image:** `{perf['oracle_image'] or 'skipped'}`",
+        "",
+        "## Track A — 1:1 pysam parity",
+        "",
+        "| Benchmark | Threads | pysam median (IQR) | pysamx median (IQR) | Speedup | pysam RSS (MiB) | pysamx RSS (MiB) |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for name in TRACK_A_NAMES:
+        entry = perf["track_a"].get(name)
+        if not entry:
+            continue
+        if entry.get("status") == "skipped":
+            lines.append(f"| `{name}` | — | skipped | {entry.get('reason', '')} | — | — | — |")
+            continue
+        for tmode, res in entry.get("modes", {}).items():
+            ps = res.get("pysam", {}).get("timing", {})
+            px = res.get("pysamx", {}).get("timing", {})
+            ps_str = (
+                f"{_format_ms(ps['median'])} ({_format_ms(ps['iqr'])})"
+                if ps.get("median") is not None
+                else "—"
+            )
+            px_str = (
+                f"{_format_ms(px['median'])} ({_format_ms(px['iqr'])})"
+                if px.get("median") is not None
+                else "—"
+            )
+            sp = f"**{res['speedup']:.2f}×**" if res.get("speedup") is not None else "—"
+            mem_entry = mem["track_a"].get(name, {}).get(tmode, {})
+            ps_rss = f"{mem_entry['pysam_mib']:.1f}" if mem_entry.get("pysam_mib") is not None else "—"
+            px_rss = f"{mem_entry['pysamx_mib']:.1f}" if mem_entry.get("pysamx_mib") is not None else "—"
+            lines.append(f"| `{name}` | {tmode} | {ps_str} | {px_str} | {sp} | {ps_rss} | {px_rss} |")
+
+    lines.extend(["", "## Track B — Fast Paths & Free-threaded 3.14t Scaling", ""])
+    lines.append("| Benchmark | Status | Baseline median | Fast-path median | Speedup / Detail |")
+    lines.append("|---|---|---:|---:|---|")
+    for name, res in perf["track_b"].items():
+        st = res.get("status", "skipped")
+        if st == "ok" and name == "ft314_scaling":
+            tinfo = ", ".join(
+                f"{k}t={v['elapsed_s']:.3f}s ({v['scaling']}×)"
+                for k, v in res["threads"].items()
+            )
+            lines.append(f"| `{name}` | ok (gil={res['gil_enabled']}) | — | — | {tinfo} |")
+        elif st == "ok":
+            bmed = _format_ms(res["baseline"]["median"])
+            fmed = _format_ms(res["fast"]["median"])
+            sp = f"**{res['speedup']:.2f}×**" if res.get("speedup") is not None else "—"
+            lines.append(f"| `{name}` | ok | {bmed} | {fmed} | {sp} |")
+        else:
+            lines.append(f"| `{name}` | {st} | — | — | {res.get('reason', '')} |")
+
+    (out_dir / "scoreboard.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--quick", action="store_true", help="Fast smoke run (200k records, 2 runs).")
+    parser.add_argument("--runs", type=int, default=5, help="Timed runs per benchmark (default: 5).")
+    parser.add_argument("--warmup", type=int, default=1, help="Warmup runs per benchmark (default: 1).")
+    parser.add_argument("--cpuset", type=str, default=DEFAULT_CPUSET, help="CPU pinning list (default: 40-47).")
+    parser.add_argument("--data-dir", type=Path, default=None, help="Override benchmark dataset directory.")
+    parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "metrics", help="Output directory (default: metrics/).")
+    parser.add_argument("--only", type=str, default=None, help="Comma-separated substring filter for benchmarks.")
+    parser.add_argument("--skip-oracle", action="store_true", help="Skip Docker pysam 0.24.1 oracle.")
+    parser.add_argument(
+        "--threads-modes",
+        type=str,
+        default="1,default",
+        help="Comma-separated thread modes for Track A: '1', 'default' (default: '1,default').",
+    )
+
+
+def run_benchmarks(args: argparse.Namespace) -> int:
+    runs = 2 if args.quick and args.runs == 5 else args.runs
+    warmup = args.warmup
+    use_taskset = _cpuset_available(args.cpuset)
+    docker_ok = (not args.skip_oracle) and _docker_available()
+    docker_img = reference_image() if docker_ok else None
+    ds = _detect_dataset(args.data_dir, args.quick)
+    only_filters = [x.strip() for x in args.only.split(",") if x.strip()] if args.only else []
+    thread_modes = [x.strip() for x in args.threads_modes.split(",") if x.strip()]
+
+    out_dir = args.out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    print(
+        f"pysamx bench: dataset={ds['tier']} ({ds['data_dir']}), "
+        f"quick={args.quick}, warmup={warmup}, runs={runs}, "
+        f"cpuset={args.cpuset if use_taskset else 'unpinned'}, "
+        f"oracle={docker_img or 'skipped'}"
+    )
+
+    track_a: dict[str, Any] = {}
+    mem_a: dict[str, Any] = {}
+
+    for name in TRACK_A_NAMES:
+        if only_filters and not any(flt in name for flt in only_filters):
+            continue
+        missing = _check_missing_dataset_file(name, ds)
+        if missing:
+            print(f"SKIP {name}: {missing}")
+            track_a[name] = {"status": "skipped", "reason": missing}
+            continue
+
+        # import_time does not depend on threads.
+        modes_for_bench = ["default"] if name == "import_time" else thread_modes
+        mode_results: dict[str, Any] = {}
+        mem_modes: dict[str, Any] = {}
+        for tmode in modes_for_bench:
+            t_arg = 1 if tmode == "1" else None
+            print(f"RUN  {name} [threads={tmode}] ...", flush=True)
+            entry: dict[str, Any] = {}
+            mem_entry: dict[str, Any] = {}
+            if docker_ok:
+                try:
+                    entry["pysam"] = _run_worker(
+                        "pysam", name, ds, t_arg, warmup, runs, args.cpuset, use_taskset, docker_img
+                    )
+                    mem_entry["pysam_mib"] = entry["pysam"]["maxrss_mib"]
+                except Exception as exc:
+                    print(f"  WARN pysam {name}: {exc}", file=sys.stderr)
+                    entry["pysam"] = {"error": str(exc)}
+            try:
+                entry["pysamx"] = _run_worker(
+                    "pysamx", name, ds, t_arg, warmup, runs, args.cpuset, use_taskset, None
+                )
+                mem_entry["pysamx_mib"] = entry["pysamx"]["maxrss_mib"]
+            except Exception as exc:
+                print(f"  WARN pysamx {name}: {exc}", file=sys.stderr)
+                entry["pysamx"] = {"error": str(exc)}
+
+            ps_med = entry.get("pysam", {}).get("timing", {}).get("median")
+            px_med = entry.get("pysamx", {}).get("timing", {}).get("median")
+            if ps_med and px_med:
+                entry["speedup"] = round(ps_med / px_med, 3)
+            ps_rss = mem_entry.get("pysam_mib")
+            px_rss = mem_entry.get("pysamx_mib")
+            if ps_rss and px_rss:
+                mem_entry["ratio_pysam_over_pysamx"] = round(ps_rss / px_rss, 3)
+
+            sp_str = f" ({entry['speedup']:.2f}x)" if "speedup" in entry else ""
+            print(
+                f"  -> pysam={_format_ms(ps_med)} vs pysamx={_format_ms(px_med)}{sp_str} | "
+                f"RSS pysam={ps_rss or '—'} MiB vs pysamx={px_rss or '—'} MiB"
+            )
+            mode_results[tmode] = entry
+            mem_modes[tmode] = mem_entry
+
+        track_a[name] = {"status": "ok", "modes": mode_results}
+        mem_a[name] = mem_modes
+
+    print("\nRunning Track B (fast paths & free-threaded 3.14t) ...", flush=True)
+    track_b = _run_track_b(ds, warmup, runs, args.cpuset, use_taskset, args.quick)
+    for bname, bres in track_b.items():
+        print(f"  Track B {bname}: {bres.get('status')} {bres.get('reason', '')}")
+
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    perf = {
+        "timestamp_utc": now,
+        "host": platform.node(),
+        "platform": platform.platform(),
+        "python": sys.version.split()[0],
+        "quick": args.quick,
+        "warmup": warmup,
+        "runs": runs,
+        "cpuset": args.cpuset if use_taskset else None,
+        "taskset_used": use_taskset,
+        "oracle_image": docker_img,
+        "dataset": ds,
+        "track_a": track_a,
+        "track_b": track_b,
+    }
+    mem = {
+        "timestamp_utc": now,
+        "dataset_tier": ds["tier"],
+        "cpuset": args.cpuset if use_taskset else None,
+        "track_a": mem_a,
+    }
+
+    (out_dir / "perf.json").write_text(json.dumps(perf, indent=2) + "\n", encoding="utf-8")
+    (out_dir / "mem.json").write_text(json.dumps(mem, indent=2) + "\n", encoding="utf-8")
+    _write_scoreboard(perf, mem, out_dir)
+    print(f"\nWrote {out_dir / 'perf.json'}, {out_dir / 'mem.json'}, {out_dir / 'scoreboard.md'}")
+    return 0
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    return run_benchmarks(args)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="pysamx_harness.bench",
+        description="Benchmark native pysamx vs Docker pysam 0.24.1 oracle.",
+    )
+    add_arguments(parser)
+    return run_benchmarks(parser.parse_args(argv))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

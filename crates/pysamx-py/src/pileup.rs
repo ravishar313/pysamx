@@ -12,7 +12,7 @@ use samx_core::faidx::Faidx;
 use samx_core::faidx::index::Format as FaFormat;
 use samx_core::header::Header;
 use samx_core::pileup::bam::{
-    BAM_FPAIRED, BAM_FPROPER_PAIR, BAM_FUNMAP, Bam, SEQ_NT16_TABLE,
+    BAM_FMUNMAP, BAM_FPAIRED, BAM_FPROPER_PAIR, BAM_FUNMAP, Bam, SEQ_NT16_TABLE,
 };
 use samx_core::pileup::baq::{self, Baq};
 use samx_core::pileup::input::{Input, InputOpts, OpenError};
@@ -35,7 +35,8 @@ const DEFAULT_FLAG_FILTER: i32 = 0x704;
 #[pyclass(name = "PileupRead", module = "pysamx")]
 #[derive(Clone)]
 pub struct PyPileupRead {
-    alignment: PyAlignedSegment,
+    bam: Arc<Bam>,
+    header: Option<Arc<Header>>,
     qpos: i32,
     indel: i32,
     level: usize,
@@ -49,7 +50,7 @@ pub struct PyPileupRead {
 impl PyPileupRead {
     #[getter]
     fn alignment(&self) -> PyAlignedSegment {
-        self.alignment.clone()
+        PyAlignedSegment::from_bam((*self.bam).clone(), self.header.clone())
     }
 
     #[getter]
@@ -109,27 +110,40 @@ impl PyPileupRead {
     }
 }
 
+/// Compact per-read entry stored inside `PyPileupColumn` without duplicating `Bam` payloads.
+#[derive(Clone)]
+struct ColEntry {
+    bam: Arc<Bam>,
+    qpos: i32,
+    indel: i32,
+    cigar_ind: i32,
+    is_del: bool,
+    is_refskip: bool,
+    is_head: bool,
+    is_tail: bool,
+}
+
 /// Checks whether a pileup entry passes the column's `min_base_quality` filter.
 #[inline]
-fn passes_min_bq(read: &PyPileupRead, min_bq: u8) -> bool {
+fn passes_min_bq(entry: &ColEntry, min_bq: u8) -> bool {
     if min_bq == 0 {
         return true;
     }
-    let b = read.alignment.bam();
-    if read.qpos < 0 || (read.qpos as usize) >= b.l_qseq() {
+    let b = &entry.bam;
+    if entry.qpos < 0 || (entry.qpos as usize) >= b.l_qseq() {
         return false;
     }
-    b.qual_at(read.qpos as usize) >= min_bq
+    b.qual_at(entry.qpos as usize) >= min_bq
 }
 
 /// A column of reads covering a single reference coordinate (`pysam.PileupColumn`).
 #[pyclass(name = "PileupColumn", module = "pysamx")]
 pub struct PyPileupColumn {
     tid: i32,
-    reference_name: String,
+    reference_name: Arc<str>,
     pos: i64,
-    /// Raw pileup entries together with each entry's `cigar_ind` for indel extraction.
-    entries: Vec<(PyPileupRead, i32)>,
+    header: Arc<Header>,
+    entries: Vec<ColEntry>,
     ref_seq: Option<Arc<Vec<u8>>>,
     min_base_quality: AtomicU8,
 }
@@ -179,8 +193,18 @@ impl PyPileupColumn {
         let min_bq = self.min_base_quality.load(Ordering::Relaxed);
         self.entries
             .iter()
-            .filter(|(r, _)| passes_min_bq(r, min_bq))
-            .map(|(r, _)| r.clone())
+            .filter(|e| passes_min_bq(e, min_bq))
+            .map(|e| PyPileupRead {
+                bam: Arc::clone(&e.bam),
+                header: Some(Arc::clone(&self.header)),
+                qpos: e.qpos,
+                indel: e.indel,
+                level: 0,
+                is_del: e.is_del,
+                is_refskip: e.is_refskip,
+                is_head: e.is_head,
+                is_tail: e.is_tail,
+            })
             .collect()
     }
 
@@ -197,7 +221,7 @@ impl PyPileupColumn {
         let min_bq = self.min_base_quality.load(Ordering::Relaxed);
         self.entries
             .iter()
-            .filter(|(r, _)| passes_min_bq(r, min_bq))
+            .filter(|e| passes_min_bq(e, min_bq))
             .count()
     }
 
@@ -214,11 +238,11 @@ impl PyPileupColumn {
         let mut ins_buf = Vec::new();
         let mut out_list = Vec::with_capacity(self.entries.len());
 
-        for (read, cigar_ind) in &self.entries {
+        for read in &self.entries {
             if !passes_min_bq(read, min_bq) {
                 continue;
             }
-            let b = read.alignment.bam();
+            let b = &read.bam;
             let rev = b.is_rev();
             let mut s = String::new();
 
@@ -266,7 +290,7 @@ impl PyPileupColumn {
                         is_refskip: read.is_refskip,
                         is_head: read.is_head,
                         is_tail: read.is_tail,
-                        cigar_ind: *cigar_ind,
+                        cigar_ind: read.cigar_ind,
                     };
                     if let Some(len) = insertion(&entry, b, &mut ins_buf, &mut del_len) {
                         s.push('+');
@@ -326,13 +350,13 @@ impl PyPileupColumn {
         let min_bq = self.min_base_quality.load(Ordering::Relaxed);
         self.entries
             .iter()
-            .filter(|(r, _)| passes_min_bq(r, min_bq))
-            .map(|(r, _)| {
-                let b = r.alignment.bam();
-                if r.qpos < 0 || (r.qpos as usize) >= b.l_qseq() {
+            .filter(|e| passes_min_bq(e, min_bq))
+            .map(|e| {
+                let b = &e.bam;
+                if e.qpos < 0 || (e.qpos as usize) >= b.l_qseq() {
                     0
                 } else {
-                    i32::from(b.qual_at(r.qpos as usize))
+                    i32::from(b.qual_at(e.qpos as usize))
                 }
             })
             .collect()
@@ -342,8 +366,8 @@ impl PyPileupColumn {
         let min_bq = self.min_base_quality.load(Ordering::Relaxed);
         self.entries
             .iter()
-            .filter(|(r, _)| passes_min_bq(r, min_bq))
-            .map(|(r, _)| i32::from(r.alignment.bam().mapq()))
+            .filter(|e| passes_min_bq(e, min_bq))
+            .map(|e| i32::from(e.bam.mapq()))
             .collect()
     }
 
@@ -351,8 +375,8 @@ impl PyPileupColumn {
         let min_bq = self.min_base_quality.load(Ordering::Relaxed);
         self.entries
             .iter()
-            .filter(|(r, _)| passes_min_bq(r, min_bq))
-            .map(|(r, _)| String::from_utf8_lossy(r.alignment.bam().qname()).into_owned())
+            .filter(|e| passes_min_bq(e, min_bq))
+            .map(|e| String::from_utf8_lossy(e.bam.qname()).into_owned())
             .collect()
     }
 
@@ -360,8 +384,8 @@ impl PyPileupColumn {
         let min_bq = self.min_base_quality.load(Ordering::Relaxed);
         self.entries
             .iter()
-            .filter(|(r, _)| passes_min_bq(r, min_bq))
-            .map(|(r, _)| r.qpos.max(0) as usize)
+            .filter(|e| passes_min_bq(e, min_bq))
+            .map(|e| e.qpos.max(0) as usize)
             .collect()
     }
 
@@ -422,13 +446,40 @@ struct FilterConfig {
     min_base_quality: u8,
 }
 
+/// Per-node cached `Arc<Bam>` reset automatically by `Plp` whenever a new read occupies the slot.
+#[derive(Default)]
+struct NodeCache {
+    bam: Option<Arc<Bam>>,
+    /// Once true, `tweak_overlap_quality` cannot mutate this node anymore, so `bam` can be reused
+    /// directly without checking `qual()`.
+    finalized: bool,
+}
+
+#[inline]
+fn node_might_be_tweaked_later(live: &Bam) -> bool {
+    let flag = live.flag();
+    if (flag & BAM_FMUNMAP) != 0 || (flag & BAM_FPROPER_PAIR) == 0 {
+        return false;
+    }
+    let end = live.pos() + live.rlen();
+    if (live.mtid() >= 0 && live.tid() != live.mtid())
+        || (live.isize().abs() >= 2 * (live.l_qseq() as i64) && live.mpos() >= end)
+    {
+        return false;
+    }
+    live.mpos() >= live.pos() || ((flag & BAM_FPAIRED) != 0 && live.mpos() == -1)
+}
+
 struct PileupState {
     input: Input,
-    plp: Plp<()>,
+    plp: Plp<NodeCache>,
     baq: Baq,
     refs: Option<RefCache>,
     header: Arc<Header>,
+    ref_names: Vec<Arc<str>>,
+    empty_ref_name: Arc<str>,
     cfg: FilterConfig,
+    ignore_overlaps: bool,
     /// `(tid, beg, end)` when a region query is active.
     region_bounds: Option<(i32, i64, i64)>,
     truncate: bool,
@@ -531,41 +582,59 @@ impl PileupState {
             }
 
             let ref_name = self
-                .header
-                .parsed()
-                .reference_sequences()
-                .get_index(tid as usize)
-                .map(|(n, _)| String::from_utf8_lossy(n.as_slice()).into_owned())
-                .unwrap_or_default();
+                .ref_names
+                .get(tid as usize)
+                .map(Arc::clone)
+                .unwrap_or_else(|| Arc::clone(&self.empty_ref_name));
             let ref_seq = self
                 .refs
                 .as_mut()
                 .and_then(|rc| rc.get(&self.header, tid));
 
-            let entries = self
-                .plp
-                .entries()
-                .iter()
-                .map(|e| {
-                    let bam = self.plp.bam(e.node).clone();
-                    let read = PyPileupRead {
-                        alignment: PyAlignedSegment::from_bam(bam, Some(Arc::clone(&self.header))),
-                        qpos: e.qpos,
-                        indel: e.indel,
-                        level: 0,
-                        is_del: e.is_del,
-                        is_refskip: e.is_refskip,
-                        is_head: e.is_head,
-                        is_tail: e.is_tail,
-                    };
-                    (read, e.cigar_ind)
-                })
-                .collect();
+            let n_entries = self.plp.entries().len();
+            let mut entries = Vec::with_capacity(n_entries);
+            let ignore_overlaps = self.ignore_overlaps;
+            for i in 0..n_entries {
+                let e = self.plp.entries()[i];
+                let (live, cache) = self.plp.bam_data_mut(e.node);
+                let bam = match cache.bam.as_ref() {
+                    Some(existing) if cache.finalized => Arc::clone(existing),
+                    Some(existing) => {
+                        if existing.qual() == live.qual() {
+                            Arc::clone(existing)
+                        } else {
+                            // `tweak_overlap_quality` ran on this mate; refresh once and finalize
+                            // (each read is removed from the overlap map as soon as it is tweaked).
+                            let fresh = Arc::new(live.clone());
+                            cache.bam = Some(Arc::clone(&fresh));
+                            cache.finalized = true;
+                            fresh
+                        }
+                    }
+                    None => {
+                        let fresh = Arc::new(live.clone());
+                        cache.bam = Some(Arc::clone(&fresh));
+                        cache.finalized = !ignore_overlaps || !node_might_be_tweaked_later(live);
+                        fresh
+                    }
+                };
+                entries.push(ColEntry {
+                    bam,
+                    qpos: e.qpos,
+                    indel: e.indel,
+                    cigar_ind: e.cigar_ind,
+                    is_del: e.is_del,
+                    is_refskip: e.is_refskip,
+                    is_head: e.is_head,
+                    is_tail: e.is_tail,
+                });
+            }
 
             return Ok(Some(PyPileupColumn {
                 tid,
                 reference_name: ref_name,
                 pos,
+                header: Arc::clone(&self.header),
                 entries,
                 ref_seq,
                 min_base_quality: AtomicU8::new(self.cfg.min_base_quality),
@@ -587,19 +656,21 @@ impl PyIteratorColumn {
         slf
     }
 
-    fn __next__(&self) -> PyResult<Option<PyPileupColumn>> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("pileup iterator lock poisoned"))?;
-        let Some(state) = guard.as_mut() else {
-            return Ok(None);
-        };
-        let next = state.next_column()?;
-        if next.is_none() {
-            *guard = None;
-        }
-        Ok(next)
+    fn __next__(&self, py: Python<'_>) -> PyResult<Option<PyPileupColumn>> {
+        py.detach(|| {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("pileup iterator lock poisoned"))?;
+            let Some(state) = guard.as_mut() else {
+                return Ok(None);
+            };
+            let next = state.next_column()?;
+            if next.is_none() {
+                *guard = None;
+            }
+            Ok(next)
+        })
     }
 
     fn has_reference(&self) -> bool {
@@ -742,6 +813,7 @@ pub(crate) fn open_pileup(
     redo_baq: bool,
     index_filename: Option<&str>,
     reference_filename: Option<&str>,
+    threads: usize,
 ) -> PyResult<PyIteratorColumn> {
     let contig = contig.or(reference);
     let stop = stop.or(end);
@@ -780,7 +852,7 @@ pub(crate) fn open_pileup(
         .or_else(|| fasta_path.as_ref().map(PathBuf::from));
     let input_opts = InputOpts {
         reference: ref_for_cram,
-        threads: 0,
+        threads: threads.saturating_sub(1),
         decode_md: false,
         shared_reference: false,
         filter: None,
@@ -819,12 +891,19 @@ pub(crate) fn open_pileup(
         input.stream_all();
     }
 
-    let mut plp: Plp<()> = Plp::new();
+    let mut plp: Plp<NodeCache> = Plp::new();
     if ignore_overlaps {
         plp.init_overlaps();
     }
     let maxcnt = if max_depth <= 0 { i32::MAX } else { max_depth };
     plp.set_maxcnt(maxcnt);
+
+    let ref_names: Vec<Arc<str>> = header
+        .parsed()
+        .reference_sequences()
+        .keys()
+        .map(|k| Arc::<str>::from(String::from_utf8_lossy(k.as_slice())))
+        .collect();
 
     let cfg = FilterConfig {
         flag_filter: eff_ff,
@@ -844,7 +923,10 @@ pub(crate) fn open_pileup(
             baq: Baq::default(),
             refs,
             header,
+            ref_names,
+            empty_ref_name: Arc::<str>::from(""),
             cfg,
+            ignore_overlaps,
             region_bounds,
             truncate,
             done: false,
@@ -878,6 +960,7 @@ pub(crate) fn open_pileup(
     redo_baq=false,
     index_filename=None,
     reference_filename=None,
+    threads=1,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn pileup_file(
@@ -903,6 +986,7 @@ fn pileup_file(
     redo_baq: bool,
     index_filename: Option<&str>,
     reference_filename: Option<&str>,
+    threads: usize,
 ) -> PyResult<PyIteratorColumn> {
     open_pileup(
         filename,
@@ -927,6 +1011,7 @@ fn pileup_file(
         redo_baq,
         index_filename,
         reference_filename,
+        threads,
     )
 }
 

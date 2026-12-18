@@ -10,8 +10,6 @@ description = "Core Rust engine extensions for pysamx (Tabix, VCF/BCF, Arrow/Num
 [dependencies]
 samx-core = { workspace = true }
 noodles = { workspace = true }
-anyhow = { workspace = true }
-thiserror = { workspace = true }
 memchr = { workspace = true }
 flate2 = { workspace = true }
 libdeflate-sys = { workspace = true }

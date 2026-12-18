@@ -4,14 +4,99 @@
 
 ## Highlights
 
-- **Native Windows, macOS, and Linux wheels** (`pip install pysamx` / `uv add pysamx`) — no C compiler, no `htslib`, no WSL required.
-- **Drop-in `pysam` API parity:** `AlignmentFile`, `AlignmentHeader`, `AlignedSegment`, `PileupColumn`/`PileupRead`, `FastaFile`, `FastxFile`, `BGZFile`, `TabixFile`, `VariantFile`, and `samtools` CLI wrappers (`import pysamx as pysam` or `pysamx.install_as_pysam()`).
-- **Memory-safe & multiprocessing-friendly:** Clean Python exceptions instead of C segfaults, picklable records, native `io.BytesIO` support, and true GIL-free execution on free-threaded Python.
-- **Additive Rust fast paths:** Pushed-down `fetch()`/`pileup()` filtering, zero-copy Arrow (`__arrow_c_stream__`) into Polars/DuckDB/PyArrow, direct NumPy coverage/pileup arrays, and sorted multi-region BED queries.
+- **Zero C toolchain / `libhts` dependency:** Compiled pure Rust (`samx-core` + `noodles`) via PyO3 `0.30.1` (`gil_used = false`). Works natively on Windows, macOS, Linux, and free-threaded Python without WSL or system `htslib`.
+- **Drop-in `pysam` API parity:** `AlignmentFile`, `AlignmentHeader`, `AlignedSegment` (including tags & `MM`/`ML` `modified_bases`), `PileupColumn`/`PileupRead`, `FastaFile`, `FastxFile`/`FastqProxy`, `BGZFile`, `TabixFile` + `tabix_compress`/`tabix_index` + row parsers (`asTuple`, `asBed`, `asGTF`, `asGFF3`, `asVCF`), `VariantFile`/`VariantHeader`/`VariantRecord` (VCF/VCF.gz/BCF), `samtools` CLI wrappers backed by `samx`, and `pysamx.install_as_pysam()` shim.
+- **Memory-safe & Pythonic:** Catchable `ValueError`/`OSError` instead of C segfaults, picklable headers/records (`AlignedSegment`, `AlignmentHeader`, `FastqProxy`, `VariantHeader`, `VariantRecord`), `io.BytesIO` & OS file-descriptor support, remote HTTP/HTTPS Range I/O via `samx-core`, and true GIL-free scaling on Python `3.14t`.
+- **Non-breaking additive Rust fast paths:**
+  - Streaming pushed-down filters on `AlignmentFile.fetch(..., min_mapq=, exclude_flags=, require_flags=, expr=)` (using `samx-core`'s filter expressions on raw BAM bytes before allocating Python objects).
+  - Zero-copy Arrow C Data Interface (`__arrow_c_stream__`) via `fetch_arrow()` / `fetch_arrow_file()` straight into Polars, PyArrow, or DuckDB.
+  - Direct `(4, L)` / `(6, L)` `uint32` NumPy arrays via `count_coverage(..., as_numpy=True)` and `pileup_numpy()`.
+  - Sorted, deduplicated multi-region / BED queries via `fetch_regions()`.
+
+## Quick Examples
+
+### Drop-in `pysam` replacement
+
+```python
+import pysamx as pysam
+# Or globally for third-party libraries:
+# import pysamx; pysamx.install_as_pysam()
+
+with pysam.AlignmentFile("sample.bam", "rb") as bam:
+    for read in bam.fetch("chr1", 10_000, 20_000):
+        if read.mapping_quality >= 30:
+            nm = read.get_tag("NM")
+```
+
+### Additive Rust fast paths
+
+```python
+import polars as pl
+import pysamx
+
+with pysamx.AlignmentFile("sample.bam", "rb") as bam:
+    # 1. Streaming Rust predicate filter (O(1) memory, skips non-matching raw BAM records)
+    hq = list(bam.fetch("chr1", 10_000, 200_000, min_mapq=30, exclude_flags=0x900))
+
+    # 2. Zero-copy Arrow C Data Interface -> Polars DataFrame
+    df = pl.DataFrame(bam.fetch_arrow("chr1", 10_000, 200_000, columns=["qname", "pos", "mapq", "flag"]))
+
+    # 3. Direct (4, L) uint32 NumPy coverage matrix & (6, L) A/C/G/T/N/DEL pileup matrix
+    cov = bam.count_coverage("chr1", 10_000, 110_000, as_numpy=True)
+    plp = bam.pileup_numpy("chr1", 10_000, 110_000, min_base_quality=15)
+
+    # 4. Sorted multi-region / BED fetch (single indexed pass, zero duplicate reads)
+    reads = bam.fetch_regions("targets.bed")
+```
+
+## Benchmarks (`pysamx` vs `pysam 0.24.1`)
+
+Measured on `helium` against the pinned Docker `pysam 0.24.1` oracle on the large benchmark dataset (`/data/shared/samx-data/large`: 2M-read HG002 BAM, 12 GB indexed HG002 BAM, 500k CRAM, 3.1 GB GRCh38 FASTA, 500k gzipped FASTQ), pinned to CPUs `40-47`, 1 warmup + 5 timed runs (median & IQR). Full machine-readable data is in [`metrics/scoreboard.md`](metrics/scoreboard.md), [`metrics/perf.json`](metrics/perf.json), and [`metrics/mem.json`](metrics/mem.json).
+
+### Track A — 1:1 `pysam` API parity
+
+| Benchmark | `threads=1` speedup | `default` threads speedup | `pysam` median (default) | `pysamx` median (default) |
+|---|---:|---:|---:|---:|
+| `bam_scan_bare` (2M reads) | **2.12×** | **5.56×** | 2.715 s | 488.2 ms |
+| `bam_scan_fields` (2M reads) | **1.92×** | **3.50×** | 3.353 s | 957.5 ms |
+| `bam_scan_tags` (2M reads) | **2.08×** | **4.03×** | 3.583 s | 890.2 ms |
+| `bam_fetch_100win` (12 GB HG002) | **2.24×** | **4.19×** | 6.167 s | 1.472 s |
+| `bam_write_500k` | **1.55×** | **4.04×** | 6.923 s | 1.711 s |
+| `cram_scan_500k` | **1.08×** | **1.09×** | 881.0 ms | 805.1 ms |
+| `pileup_10kb_nobaq` | **0.85×** | **0.61×** | 15.1 ms | 24.8 ms |
+| `pileup_10kb_baq` | **0.99×** | **0.94×** | 160.1 ms | 170.0 ms |
+| `count_coverage_100kb` | **8.99×** | **9.54×** | 325.2 ms | 34.1 ms |
+| `faidx_10k_windows` (3.1 GB GRCh38) | **1.00×** | **0.99×** | 74.2 ms | 75.0 ms |
+| `fastx_500k_gz` | **1.59×** | **1.59×** | 972.5 ms | 610.8 ms |
+| `cli_flagstat_2m` | **2.57×** | **7.93×** | 2.284 s | 287.9 ms |
+| `import_time` | — | **1.65×** | 29.3 ms | 17.8 ms |
+
+### Track B — Additive fast paths & free-threaded `3.14t`
+
+| Benchmark | Baseline (`pysamx` Python loop) | Fast path | Speedup |
+|---|---:|---:|---:|
+| `filtered_scan` (streaming `min_mapq=30, exclude_flags=0x900`, 2M reads) | 615.6 ms | 509.4 ms | **1.21×** (~6.5× vs `pysam`) |
+| `bam_to_polars` (4 cols, 100 kb via `__arrow_c_stream__`) | 20.6 ms | 11.4 ms | **1.81×** |
+| `coverage_numpy` (100 kb `(4, L)` `uint32`) | 34.3 ms | 19.1 ms | **1.80×** (~17× vs `pysam`) |
+| `multi_region_bed` (500 BED windows, 12 GB BAM) | 42.871 s | 1.211 s | **35.40×** |
+| `ft314_scaling` (`CPython 3.14.10t`, `gil=False`, 8 HG002 regions) | 1t = 187 ms | 2t = 100 ms (1.87×), 4t = 58 ms (3.24×), 8t = 56 ms (3.32×) | **3.32×** |
+
+## Verification Summary
+
+- **Rust unit tests (`cargo test --workspace`):** 7/7 passed, 0 warnings.
+- **Python suite (`pytest` on CPython 3.12.16):** 100/100 passed — unit, integration, remote HTTP Range I/O, Hypothesis property fuzzing, 2,000-handle / 200k-record zero-leak soak, and `pathlib.Path` zero-growth check.
+- **Static typing (`mypy python/pysamx`):** 0 issues across all Python modules and `.pyi` stubs.
+- **Differential oracle vs Docker `pysam 0.24.1`:** 7/7 parity suites passed (`canary`, `header_segment`, `alignment_file`, `pileup`, `seq_bgz_cli`, `tabix`, `variant_file`).
+- **Bidirectional cross-read vs `pysam 0.24.1`:** 100% parity across BAM, SAM, CRAM, BGZF, Tabix `.tbi`/`.csi`, and VCF.gz/BCF.
+- **Free-threaded `CPython 3.14.10t` (`_is_gil_enabled() == False`):** 64/64 tests passed.
+- **Upstream `pysam 0.24.1` pytest suite (via `pysamx.install_as_pysam()`):** 687 tests passing (`metrics/upstream_pysam_0_24_1.json`), including 307 in `AlignmentFile_test.py`, 145 in `AlignedSegment_test.py`, 38/41 in `AlignmentFileHeader_test.py`, 27/32 in `AlignmentFilePileup_test.py`, 43/63 in `VariantFile_test.py`, 79 in `tabix_test.py`, and 4/4 in `test_samtools_python.py`. Remaining failures/errors are primarily Cython `.pxd`/C-ABI tests, omitted `bcftools` CLI wrappers, and the deprecated legacy `pysam.VCF` text parser (see [`KNOWN_DIFFERENCES.md`](KNOWN_DIFFERENCES.md)).
 
 ## Build & Verify (Dev via `helium`)
 
 ```sh
-scripts/hx 'maturin develop --release && pytest'
+scripts/hx 'cargo test --workspace && maturin develop --release && pytest -q && mypy python/pysamx'
 scripts/hx 'PYTHONPATH=harness python -m pysamx_harness run'
+scripts/hx 'PYTHONPATH=harness python -m pysamx_harness cross-read'
+scripts/hx 'PYTHONPATH=harness python -m pysamx_harness bench'
+scripts/hx 'PYTHONPATH=harness python -m pysamx_harness upstream --skip-build-data'
 ```

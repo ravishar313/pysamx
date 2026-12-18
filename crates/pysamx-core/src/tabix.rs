@@ -1,1 +1,1070 @@
-//! Tabix (`.tbi` / `.csi`) indexed tabular readers and index builders (Phase 2).
+//! Tabix (`.tbi` / `.csi`) indexed tabular readers, index builders, and row parsers.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::Path;
+use std::sync::Arc;
+
+use noodles::bgzf;
+use noodles::core::Position;
+use noodles::csi;
+use noodles::csi::binning_index::BinningIndex;
+use noodles::csi::binning_index::index::Header as IndexHeader;
+use noodles::csi::binning_index::index::header::format::CoordinateSystem;
+use noodles::csi::binning_index::index::header::{Format as IndexFormat, ReferenceSequenceNames};
+use noodles::csi::binning_index::index::reference_sequence::bin::Chunk;
+use noodles::csi::binning_index::index::reference_sequence::index::BinnedIndex;
+use noodles::tabix;
+use samx_core::bgzf_out::BgzfWriter;
+
+/// Maximum coordinate supported by TBI / default CSI (2^29 - 1).
+const DEFAULT_MIN_SHIFT: i32 = 14;
+const DEFAULT_DEPTH: i32 = 5;
+const MAX_DEPTH: i32 = 9;
+const BGZF_HEADER_LEN: usize = 18;
+
+/// Check whether the file at `path` begins with a valid BGZF header (RFC 1952 + `BC` extra field).
+pub fn is_bgzf_file(path: &Path) -> io::Result<bool> {
+    let mut f = File::open(path)?;
+    let mut h = [0u8; BGZF_HEADER_LEN];
+    let mut got = 0;
+    while got < BGZF_HEADER_LEN {
+        match f.read(&mut h[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if got < 2 {
+        return Ok(false);
+    }
+    // Plain gzip starts with 1f 8b; BGZF adds FEXTRA + XLEN==6 + "BC" + SLEN==2.
+    Ok(got == BGZF_HEADER_LEN
+        && h[0] == 31
+        && h[1] == 139
+        && h[2] == 8
+        && (h[3] & 4) != 0
+        && u16::from_le_bytes([h[10], h[11]]) == 6
+        && h[12] == b'B'
+        && h[13] == b'C'
+        && u16::from_le_bytes([h[14], h[15]]) == 2)
+}
+
+/// Check whether the file at `path` is plain gzip (not BGZF).
+fn is_plain_gzip_file(path: &Path) -> io::Result<bool> {
+    let mut f = File::open(path)?;
+    let mut h = [0u8; 2];
+    let n = f.read(&mut h)?;
+    if n < 2 || h != [31, 139] {
+        return Ok(false);
+    }
+    Ok(!is_bgzf_file(path)?)
+}
+
+/// BGZF-compress `filename_in` to `filename_out` using `samx_core::bgzf_out::BgzfWriter`.
+pub fn tabix_compress(filename_in: &Path, filename_out: &Path, force: bool) -> io::Result<()> {
+    if !filename_in.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no such file or directory: '{}'", filename_in.display()),
+        ));
+    }
+    if !force && filename_out.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "file '{}' already exists (use force=True to overwrite)",
+                filename_out.display()
+            ),
+        ));
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, File::open(filename_in)?);
+    let out_file = File::create(filename_out)?;
+    let mut writer = BgzfWriter::new(Box::new(out_file), -1, 1);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write(&buf[..n])?;
+    }
+    writer.finish()?;
+    Ok(())
+}
+
+/// Options for [`tabix_index`].
+#[derive(Clone, Debug)]
+pub struct TabixIndexOptions {
+    pub force: bool,
+    pub seq_col: Option<usize>,
+    pub start_col: Option<usize>,
+    pub end_col: Option<usize>,
+    pub preset: Option<String>,
+    pub meta_char: u8,
+    pub line_skip: u32,
+    pub zerobased: bool,
+    pub min_shift: i32,
+    pub index_path: Option<String>,
+    pub keep_original: bool,
+    pub csi: bool,
+}
+
+impl Default for TabixIndexOptions {
+    fn default() -> Self {
+        Self {
+            force: false,
+            seq_col: None,
+            start_col: None,
+            end_col: None,
+            preset: None,
+            meta_char: b'#',
+            line_skip: 0,
+            zerobased: false,
+            min_shift: -1,
+            index_path: None,
+            keep_original: false,
+            csi: false,
+        }
+    }
+}
+
+/// Parsed tabix header metadata.
+#[derive(Clone, Debug)]
+pub struct TabixMeta {
+    pub format: IndexFormat,
+    pub seq_col: usize,
+    pub start_col: usize,
+    pub end_col: Option<usize>,
+    pub meta_char: u8,
+    pub line_skip: u32,
+    pub is_zerobased: bool,
+}
+
+impl TabixMeta {
+    fn from_index_header(h: &IndexHeader) -> Self {
+        let format = h.format();
+        let is_zerobased = matches!(format, IndexFormat::Generic(CoordinateSystem::Bed));
+        Self {
+            format,
+            seq_col: h.reference_sequence_name_index(),
+            start_col: h.start_position_index(),
+            end_col: h.end_position_index(),
+            meta_char: h.line_comment_prefix(),
+            line_skip: h.line_skip_count(),
+            is_zerobased,
+        }
+    }
+
+    fn to_index_header(&self, names: ReferenceSequenceNames) -> IndexHeader {
+        IndexHeader::builder()
+            .set_format(self.format)
+            .set_reference_sequence_name_index(self.seq_col)
+            .set_start_position_index(self.start_col)
+            .set_end_position_index(self.end_col)
+            .set_line_comment_prefix(self.meta_char)
+            .set_line_skip_count(self.line_skip)
+            .set_reference_sequence_names(names)
+            .build()
+    }
+
+    /// Return `true` if `line` (without trailing newline) is a comment/meta line.
+    #[inline]
+    pub fn is_meta_line(&self, line: &[u8]) -> bool {
+        self.meta_char != 0 && line.first() == Some(&self.meta_char)
+    }
+
+    /// Parse `(contig_bytes, beg_0based, end_0based_excl)` from a record line (without trailing `\r\n`).
+    pub fn parse_interval<'a>(&self, line: &'a [u8]) -> io::Result<(&'a [u8], i64, i64)> {
+        let mut contig: Option<&'a [u8]> = None;
+        let mut raw_start: Option<&'a [u8]> = None;
+        let mut raw_end: Option<&'a [u8]> = None;
+        let mut raw_ref: Option<&'a [u8]> = None;
+        let mut raw_cigar: Option<&'a [u8]> = None;
+        let mut raw_info: Option<&'a [u8]> = None;
+
+        let need_vcf = self.format == IndexFormat::Vcf;
+        let need_sam = self.format == IndexFormat::Sam;
+
+        let mut max_col = self.seq_col.max(self.start_col);
+        if let Some(ec) = self.end_col {
+            max_col = max_col.max(ec);
+        }
+        if need_vcf {
+            max_col = max_col.max(7); // INFO col
+        }
+        if need_sam {
+            max_col = max_col.max(5); // CIGAR col
+        }
+
+        for (i, field) in line.split(|&b| b == b'\t').enumerate() {
+            if i == self.seq_col {
+                contig = Some(field);
+            }
+            if i == self.start_col {
+                raw_start = Some(field);
+            }
+            if self.end_col == Some(i) {
+                raw_end = Some(field);
+            }
+            if need_vcf {
+                if i == 3 {
+                    raw_ref = Some(field);
+                } else if i == 7 {
+                    raw_info = Some(field);
+                }
+            } else if need_sam && i == 5 {
+                raw_cigar = Some(field);
+            }
+            if i >= max_col {
+                break;
+            }
+        }
+
+        let contig = contig.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "missing contig column")
+        })?;
+        let start_val = parse_i64_ascii(raw_start.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "missing start column")
+        })?)?;
+
+        match self.format {
+            IndexFormat::Vcf => {
+                // VCF POS is 1-based; convert to 0-based [beg, end).
+                let beg = (start_val - 1).max(-1);
+                let end = if let Some(info) = raw_info {
+                    parse_vcf_info_end(info)
+                        .filter(|&e| e > beg)
+                        .unwrap_or_else(|| {
+                            let rlen = raw_ref.map_or(1, |r| r.len().max(1) as i64);
+                            beg + rlen
+                        })
+                } else {
+                    let rlen = raw_ref.map_or(1, |r| r.len().max(1) as i64);
+                    beg + rlen
+                };
+                Ok((contig, beg, end.max(beg + 1)))
+            }
+            IndexFormat::Sam => {
+                let beg = start_val - 1;
+                let rlen = raw_cigar.map_or(1, cigar_ref_len).max(1);
+                Ok((contig, beg, beg + rlen))
+            }
+            IndexFormat::Generic(CoordinateSystem::Bed) => {
+                // 0-based half-open [beg, end).
+                let beg = start_val;
+                let end = if let Some(e) = raw_end {
+                    let ev = parse_i64_ascii(e)?;
+                    if ev > beg { ev } else { beg + 1 }
+                } else {
+                    beg + 1
+                };
+                Ok((contig, beg, end))
+            }
+            IndexFormat::Generic(CoordinateSystem::Gff) => {
+                // 1-based inclusive [start, end] -> 0-based half-open [start - 1, end).
+                let beg = start_val - 1;
+                let end = if let Some(e) = raw_end {
+                    let ev = parse_i64_ascii(e)?;
+                    if ev >= start_val { ev } else { beg + 1 }
+                } else {
+                    beg + 1
+                };
+                Ok((contig, beg, end))
+            }
+        }
+    }
+}
+
+fn parse_i64_ascii(bytes: &[u8]) -> io::Result<i64> {
+    let s = std::str::from_utf8(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 coordinate"))?;
+    s.trim().parse::<i64>().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid integer coordinate {s:?}: {e}"),
+        )
+    })
+}
+
+fn parse_vcf_info_end(info: &[u8]) -> Option<i64> {
+    for part in info.split(|&b| b == b';') {
+        if let Some(rest) = part.strip_prefix(b"END=") {
+            if let Ok(s) = std::str::from_utf8(rest) {
+                if let Ok(v) = s.parse::<i64>() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn cigar_ref_len(cigar: &[u8]) -> i64 {
+    if cigar.is_empty() || cigar == b"*" {
+        return 1;
+    }
+    let mut total = 0i64;
+    let mut num = 0i64;
+    for &b in cigar {
+        if b.is_ascii_digit() {
+            num = num * 10 + i64::from(b - b'0');
+        } else {
+            if matches!(b, b'M' | b'D' | b'N' | b'=' | b'X') {
+                total += num;
+            }
+            num = 0;
+        }
+    }
+    total.max(1)
+}
+
+fn strip_line_ending(buf: &mut Vec<u8>) {
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+}
+
+fn resolve_index_meta(opts: &TabixIndexOptions) -> io::Result<TabixMeta> {
+    if let Some(ref preset) = opts.preset {
+        let meta = match preset.as_str() {
+            "gff" => TabixMeta {
+                format: IndexFormat::Generic(CoordinateSystem::Gff),
+                seq_col: 0,
+                start_col: 3,
+                end_col: Some(4),
+                meta_char: b'#',
+                line_skip: opts.line_skip,
+                is_zerobased: false,
+            },
+            "bed" => TabixMeta {
+                format: IndexFormat::Generic(CoordinateSystem::Bed),
+                seq_col: 0,
+                start_col: 1,
+                end_col: Some(2),
+                meta_char: b'#',
+                line_skip: opts.line_skip,
+                is_zerobased: true,
+            },
+            "sam" => TabixMeta {
+                format: IndexFormat::Sam,
+                seq_col: 2,
+                start_col: 3,
+                end_col: None,
+                meta_char: b'@',
+                line_skip: opts.line_skip,
+                is_zerobased: false,
+            },
+            "vcf" => TabixMeta {
+                format: IndexFormat::Vcf,
+                seq_col: 0,
+                start_col: 1,
+                end_col: None,
+                meta_char: b'#',
+                line_skip: opts.line_skip,
+                is_zerobased: false,
+            },
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unknown tabix preset {other:?}; expected 'gff', 'bed', 'sam', or 'vcf'"),
+                ));
+            }
+        };
+        Ok(meta)
+    } else {
+        let (Some(seq_col), Some(start_col)) = (opts.seq_col, opts.start_col) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "neither preset nor seq_col/start_col were given",
+            ));
+        };
+        let end_col = opts.end_col.or(Some(start_col));
+        let coord = if opts.zerobased {
+            CoordinateSystem::Bed
+        } else {
+            CoordinateSystem::Gff
+        };
+        Ok(TabixMeta {
+            format: IndexFormat::Generic(coord),
+            seq_col,
+            start_col,
+            end_col,
+            meta_char: opts.meta_char,
+            line_skip: opts.line_skip,
+            is_zerobased: opts.zerobased,
+        })
+    }
+}
+
+/// Build a `.tbi` or `.csi` index for `filename`, BGZF-compressing uncompressed input to `.gz`.
+///
+/// Returns the path to the BGZF-compressed data file.
+pub fn tabix_index(filename: &Path, opts: &TabixIndexOptions) -> io::Result<String> {
+    if !filename.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no such file or directory: '{}'", filename.display()),
+        ));
+    }
+
+    let meta = resolve_index_meta(opts)?;
+
+    let already_bgzf = is_bgzf_file(filename)?;
+    if !already_bgzf && is_plain_gzip_file(filename)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("'{}' is gzip-compressed but not BGZF", filename.display()),
+        ));
+    }
+
+    let bgzf_path = if already_bgzf {
+        filename.to_path_buf()
+    } else {
+        let gz_name = format!("{}.gz", filename.display());
+        let gz_path = Path::new(&gz_name).to_path_buf();
+        tabix_compress(filename, &gz_path, opts.force)?;
+        gz_path
+    };
+
+    let use_csi = opts.csi || opts.min_shift > 0;
+    let index_path = if let Some(ref p) = opts.index_path {
+        Path::new(p).to_path_buf()
+    } else if use_csi {
+        Path::new(&format!("{}.csi", bgzf_path.display())).to_path_buf()
+    } else {
+        Path::new(&format!("{}.tbi", bgzf_path.display())).to_path_buf()
+    };
+
+    if !opts.force && index_path.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "index file '{}' already exists (use force=True to overwrite)",
+                index_path.display()
+            ),
+        ));
+    }
+
+    // Read records & virtual offsets via noodles::bgzf::io::Reader.
+    let mut reader = bgzf::io::Reader::new(File::open(&bgzf_path)?);
+    let mut line_buf = Vec::with_capacity(4096);
+    let mut lineno: u64 = 0;
+
+    // Collect records so CSI can auto-adjust depth if needed.
+    struct IndexedEntry {
+        tid: usize,
+        start: Position,
+        end: Position,
+        chunk: Chunk,
+    }
+    let mut names = ReferenceSequenceNames::new();
+    let mut entries: Vec<IndexedEntry> = Vec::new();
+    let mut max_end: usize = 0;
+
+    loop {
+        let start_vpos = reader.virtual_position();
+        line_buf.clear();
+        let n = reader.read_until(b'\n', &mut line_buf)?;
+        if n == 0 {
+            break;
+        }
+        let end_vpos = reader.virtual_position();
+        lineno += 1;
+
+        if lineno <= u64::from(meta.line_skip) {
+            continue;
+        }
+        strip_line_ending(&mut line_buf);
+        if line_buf.is_empty() || meta.is_meta_line(&line_buf) {
+            continue;
+        }
+
+        let (contig_bytes, beg0, end0_excl) = meta.parse_interval(&line_buf).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("line {lineno}: {e}"),
+            )
+        })?;
+        let contig_str = std::str::from_utf8(contig_bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("line {lineno}: non-UTF8 contig name"),
+            )
+        })?;
+
+        // Convert 0-based [beg0, end0_excl) to 1-based inclusive Position [start, end] for noodles.
+        let s1 = usize::try_from((beg0 + 1).max(1)).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("line {lineno}: start position out of range"),
+            )
+        })?;
+        let e1 = usize::try_from(end0_excl.max(beg0 + 1).max(1)).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("line {lineno}: end position out of range"),
+            )
+        })?;
+        let start_pos = Position::try_from(s1)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let end_pos = Position::try_from(e1)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+        let (tid, _) = names.insert_full(contig_str.to_string().into());
+        if e1 > max_end {
+            max_end = e1;
+        }
+        entries.push(IndexedEntry {
+            tid,
+            start: start_pos,
+            end: end_pos,
+            chunk: Chunk::new(start_vpos, end_vpos),
+        });
+    }
+
+    let header = meta.to_index_header(names.clone());
+
+    if use_csi {
+        let mut min_shift = if opts.min_shift > 0 {
+            opts.min_shift
+        } else {
+            DEFAULT_MIN_SHIFT
+        };
+        if min_shift > 30 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("min_shift {min_shift} is too large"),
+            ));
+        }
+        let mut depth = DEFAULT_DEPTH;
+        let max_needed = (max_end as i64) + 256;
+        while depth < MAX_DEPTH && max_needed > (1i64 << (min_shift + depth * 3)) {
+            depth += 1;
+        }
+        while max_needed > (1i64 << (min_shift + depth * 3)) && min_shift < 30 {
+            min_shift += 1;
+        }
+        let mut indexer =
+            csi::binning_index::Indexer::<BinnedIndex>::new(min_shift as u8, depth as u8)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid CSI parameters min_shift={min_shift}, depth={depth}"),
+                    )
+                })?
+                .set_header(header);
+        for e in entries {
+            indexer
+                .add_record(Some((e.tid, e.start, e.end, true)), e.chunk)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        }
+        let idx = indexer.build(names.len());
+        csi::fs::write(&index_path, &idx)?;
+    } else {
+        let mut indexer = tabix::index::Indexer::default();
+        indexer.set_header(header);
+        for e in entries {
+            let name = names
+                .get_index(e.tid)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing contig name"))?;
+            let name_str = std::str::from_utf8(name.as_ref())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 contig name"))?;
+            indexer.add_record(name_str, e.start, e.end, e.chunk)?;
+        }
+        let idx = indexer.build();
+        tabix::fs::write(&index_path, &idx)?;
+    }
+
+    if !already_bgzf && !opts.keep_original {
+        let _ = fs::remove_file(filename);
+    }
+
+    Ok(bgzf_path.to_string_lossy().into_owned())
+}
+
+enum LoadedIndex {
+    Tbi(tabix::Index),
+    Csi(csi::Index),
+}
+
+impl LoadedIndex {
+    fn header(&self) -> Option<&IndexHeader> {
+        match self {
+            Self::Tbi(i) => i.header(),
+            Self::Csi(i) => i.header(),
+        }
+    }
+
+    fn query(
+        &self,
+        tid: usize,
+        interval: noodles::core::region::Interval,
+    ) -> io::Result<Vec<Chunk>> {
+        match self {
+            Self::Tbi(i) => i.query(tid, interval),
+            Self::Csi(i) => i.query(tid, interval),
+        }
+    }
+}
+
+/// Core Send+Sync handle for an indexed Tabix file (`.tbi` or `.csi`).
+pub struct TabixHandle {
+    path: String,
+    meta: TabixMeta,
+    contigs: Vec<String>,
+    contig_ids: HashMap<String, usize>,
+    index: Arc<LoadedIndex>,
+}
+
+impl TabixHandle {
+    pub fn open(filename: &Path, index_override: Option<&Path>) -> io::Result<Self> {
+        if !filename.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("could not open tabix file '{}'", filename.display()),
+            ));
+        }
+
+        let (index_path, force_csi) = if let Some(p) = index_override {
+            if !p.exists() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("could not open index file '{}'", p.display()),
+                ));
+            }
+            let is_csi = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("csi"));
+            (p.to_path_buf(), is_csi)
+        } else {
+            let tbi = Path::new(&format!("{}.tbi", filename.display())).to_path_buf();
+            let csi_p = Path::new(&format!("{}.csi", filename.display())).to_path_buf();
+            if tbi.exists() {
+                (tbi, false)
+            } else if csi_p.exists() {
+                (csi_p, true)
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "could not retrieve index file for '{}'",
+                        filename.display()
+                    ),
+                ));
+            }
+        };
+
+        let index = if force_csi {
+            match csi::fs::read(&index_path) {
+                Ok(idx) => LoadedIndex::Csi(idx),
+                Err(_) => LoadedIndex::Tbi(tabix::fs::read(&index_path)?),
+            }
+        } else {
+            match tabix::fs::read(&index_path) {
+                Ok(idx) => LoadedIndex::Tbi(idx),
+                Err(_) => LoadedIndex::Csi(csi::fs::read(&index_path)?),
+            }
+        };
+
+        let header = index.header().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("index '{}' is missing a tabix header", index_path.display()),
+            )
+        })?;
+        let meta = TabixMeta::from_index_header(header);
+
+        let mut contigs = Vec::with_capacity(header.reference_sequence_names().len());
+        let mut contig_ids = HashMap::with_capacity(header.reference_sequence_names().len());
+        for (i, name) in header.reference_sequence_names().iter().enumerate() {
+            let s = String::from_utf8_lossy(name.as_ref()).into_owned();
+            contig_ids.insert(s.clone(), i);
+            contigs.push(s);
+        }
+
+        // Verify data file is BGZF readable.
+        if !is_bgzf_file(filename)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("'{}' is not BGZF compressed", filename.display()),
+            ));
+        }
+
+        Ok(Self {
+            path: filename.to_string_lossy().into_owned(),
+            meta,
+            contigs,
+            contig_ids,
+            index: Arc::new(index),
+        })
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn meta(&self) -> &TabixMeta {
+        &self.meta
+    }
+
+    pub fn contigs(&self) -> &[String] {
+        &self.contigs
+    }
+
+    pub fn has_contig(&self, name: &str) -> bool {
+        self.contig_ids.contains_key(name)
+    }
+
+    /// Read leading comment/meta lines matching `meta_char` without trailing `\r\n`
+    /// (matches `pysam.TabixFile.header`, which stops at the first non-meta line).
+    pub fn read_header_lines(&self) -> io::Result<Vec<Vec<u8>>> {
+        let mut reader = bgzf::io::Reader::new(File::open(&self.path)?);
+        let mut out = Vec::new();
+        let mut buf = Vec::with_capacity(1024);
+        loop {
+            buf.clear();
+            let n = reader.read_until(b'\n', &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            strip_line_ending(&mut buf);
+            if self.meta.is_meta_line(&buf) {
+                out.push(buf.clone());
+            } else {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Parse a htslib/pysam region string (`contig`, `contig:start`, `contig:start-end`)
+    /// into `(contig_name, start_0based, end_0based_excl)`.
+    pub fn parse_region(&self, region: &str) -> io::Result<(String, i64, Option<i64>)> {
+        // If entire string matches a contig name (supports colons in contig names).
+        if self.contig_ids.contains_key(region) {
+            return Ok((region.to_string(), 0, None));
+        }
+        let (name, rest) = if let Some(s) = region.strip_prefix('{') {
+            let (n, r) = s.split_once('}').ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("could not parse region '{region}'"),
+                )
+            })?;
+            let r = r.strip_prefix(':').unwrap_or("");
+            (n, r)
+        } else if let Some((n, r)) = region.rsplit_once(':') {
+            (n, r)
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("could not create iterator for region '{region}'"),
+            ));
+        };
+
+        if !self.contig_ids.contains_key(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("could not create iterator for region '{region}'"),
+            ));
+        }
+        if rest.is_empty() {
+            return Ok((name.to_string(), 0, None));
+        }
+        let cleaned = rest.replace(',', "");
+        if let Some((a, b)) = cleaned.split_once('-') {
+            let s1 = a.parse::<i64>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid region '{region}'"),
+                )
+            })?;
+            let e1 = if b.is_empty() {
+                None
+            } else {
+                Some(b.parse::<i64>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid region '{region}'"),
+                    )
+                })?)
+            };
+            if s1 < 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid region '{region}'"),
+                ));
+            }
+            if let Some(ev) = e1 {
+                if ev < s1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid region '{region}'"),
+                    ));
+                }
+            }
+            Ok((name.to_string(), (s1 - 1).max(0), e1))
+        } else {
+            let s1 = cleaned.parse::<i64>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid region '{region}'"),
+                )
+            })?;
+            if s1 < 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid region '{region}'"),
+                ));
+            }
+            Ok((name.to_string(), (s1 - 1).max(0), None))
+        }
+    }
+
+    /// Create a streaming iterator over all non-header records or a 0-based half-open region.
+    pub fn iter_records(
+        &self,
+        reference: Option<&str>,
+        start: Option<i64>,
+        end: Option<i64>,
+    ) -> io::Result<TabixRecordIter> {
+        let reader = bgzf::io::Reader::new(File::open(&self.path)?);
+        let Some(contig) = reference else {
+            return Ok(TabixRecordIter {
+                reader,
+                meta: self.meta.clone(),
+                mode: IterMode::FullScan { lineno: 0 },
+                buf: Vec::with_capacity(1024),
+            });
+        };
+
+        let s = start.unwrap_or(0);
+        if s < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("start out of range ({s})"),
+            ));
+        }
+        if let Some(e) = end {
+            if e < s {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid coordinates: start ({s}) > stop ({e})"),
+                ));
+            }
+            if e < 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("end out of range ({e})"),
+                ));
+            }
+        }
+
+        let Some(&tid) = self.contig_ids.get(contig) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("could not create iterator for region '{contig}'"),
+            ));
+        };
+
+        // Empty half-open interval [s, s).
+        if end == Some(s) {
+            return Ok(TabixRecordIter {
+                reader,
+                meta: self.meta.clone(),
+                mode: IterMode::Done,
+                buf: Vec::new(),
+            });
+        }
+
+        // Convert 0-based half-open [s, end) to 1-based inclusive noodles Interval.
+        let s1 = usize::try_from(s + 1).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("start out of range ({s})"))
+        })?;
+        let lo = Position::try_from(s1)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        let interval = match end {
+            Some(e) => {
+                let e1 = usize::try_from(e).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, format!("end out of range ({e})"))
+                })?;
+                let hi = Position::try_from(e1)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+                noodles::core::region::Interval::from(lo..=hi)
+            }
+            None => noodles::core::region::Interval::from(lo..),
+        };
+
+        let chunks = self.index.query(tid, interval)?;
+
+        Ok(TabixRecordIter {
+            reader,
+            meta: self.meta.clone(),
+            mode: IterMode::Region {
+                target_contig: contig.as_bytes().to_vec(),
+                query_start: s,
+                query_end: end,
+                chunks,
+                chunk_idx: 0,
+                seeked: false,
+            },
+            buf: Vec::with_capacity(1024),
+        })
+    }
+}
+
+enum IterMode {
+    FullScan {
+        lineno: u64,
+    },
+    Region {
+        target_contig: Vec<u8>,
+        query_start: i64,
+        query_end: Option<i64>,
+        chunks: Vec<Chunk>,
+        chunk_idx: usize,
+        seeked: bool,
+    },
+    Done,
+}
+
+/// Streaming line iterator over a `TabixHandle`.
+pub struct TabixRecordIter {
+    reader: bgzf::io::Reader<File>,
+    meta: TabixMeta,
+    mode: IterMode,
+    buf: Vec<u8>,
+}
+
+impl TabixRecordIter {
+    /// Advance to the next record line (without trailing `\r\n`).
+    pub fn next_line(&mut self) -> io::Result<Option<Vec<u8>>> {
+        loop {
+            match &mut self.mode {
+                IterMode::Done => return Ok(None),
+                IterMode::FullScan { lineno } => {
+                    self.buf.clear();
+                    let n = self.reader.read_until(b'\n', &mut self.buf)?;
+                    if n == 0 {
+                        self.mode = IterMode::Done;
+                        return Ok(None);
+                    }
+                    *lineno += 1;
+                    strip_line_ending(&mut self.buf);
+                    if *lineno <= u64::from(self.meta.line_skip)
+                        || self.buf.is_empty()
+                        || self.meta.is_meta_line(&self.buf)
+                    {
+                        continue;
+                    }
+                    return Ok(Some(self.buf.clone()));
+                }
+                IterMode::Region {
+                    target_contig,
+                    query_start,
+                    query_end,
+                    chunks,
+                    chunk_idx,
+                    seeked,
+                } => {
+                    if *chunk_idx >= chunks.len() {
+                        self.mode = IterMode::Done;
+                        return Ok(None);
+                    }
+                    let chunk = chunks[*chunk_idx];
+                    if !*seeked {
+                        self.reader.seek(chunk.start())?;
+                        *seeked = true;
+                    }
+                    let vpos = self.reader.virtual_position();
+                    if vpos >= chunk.end() {
+                        *chunk_idx += 1;
+                        *seeked = false;
+                        continue;
+                    }
+                    self.buf.clear();
+                    let n = self.reader.read_until(b'\n', &mut self.buf)?;
+                    if n == 0 {
+                        *chunk_idx += 1;
+                        *seeked = false;
+                        continue;
+                    }
+                    strip_line_ending(&mut self.buf);
+                    if self.buf.is_empty() || self.meta.is_meta_line(&self.buf) {
+                        continue;
+                    }
+                    let Ok((contig, beg, end)) = self.meta.parse_interval(&self.buf) else {
+                        continue;
+                    };
+                    if contig != target_contig.as_slice() {
+                        continue;
+                    }
+                    if end <= *query_start {
+                        continue;
+                    }
+                    if let Some(qe) = *query_end {
+                        if beg >= qe {
+                            // Records are coordinate-sorted within a contig; past qe we can finish.
+                            self.mode = IterMode::Done;
+                            return Ok(None);
+                        }
+                    }
+                    return Ok(Some(self.buf.clone()));
+                }
+            }
+        }
+    }
+}
+
+/// Split a raw tab-delimited line into owned UTF-8/lossy string fields.
+pub fn split_fields(line: &[u8], encoding: &str) -> Vec<String> {
+    let _ = encoding;
+    line.split(|&b| b == b'\t')
+        .map(|f| String::from_utf8_lossy(f).into_owned())
+        .collect()
+}
+
+/// Parse GTF attribute string (`key "value"; key2 value2;`) into ordered `(key, value)` pairs.
+pub fn parse_gtf_attributes(attrs: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for entry in attrs.split(';') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((k, rest)) = entry.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let mut v = rest.trim();
+        if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+            v = &v[1..v.len() - 1];
+        }
+        out.push((k.to_string(), v.to_string()));
+    }
+    out
+}
+
+/// Parse GFF3 attribute string (`key=value;key2=value2`) into ordered `(key, value)` pairs.
+pub fn parse_gff3_attributes(attrs: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if attrs == "." {
+        return out;
+    }
+    for entry in attrs.split(';') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = entry.split_once('=') {
+            out.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    out
+}

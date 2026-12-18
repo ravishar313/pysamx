@@ -17,14 +17,14 @@ fn extract_path(obj: &Bound<'_, PyAny>) -> PyResult<String> {
         return String::from_utf8(b.as_bytes().to_vec())
             .map_err(|e| PyValueError::new_err(format!("invalid UTF-8 path: {e}")));
     }
-    let py = obj.py();
-    let fspath = py.import("os")?.call_method1("fspath", (obj,))?;
-    if let Ok(s) = fspath.extract::<String>() {
-        return Ok(s);
-    }
-    if let Ok(b) = fspath.cast::<PyBytes>() {
-        return String::from_utf8(b.as_bytes().to_vec())
-            .map_err(|e| PyValueError::new_err(format!("invalid UTF-8 path: {e}")));
+    if let Ok(fspath) = obj.call_method0("__fspath__") {
+        if let Ok(s) = fspath.extract::<String>() {
+            return Ok(s);
+        }
+        if let Ok(b) = fspath.cast::<PyBytes>() {
+            return String::from_utf8(b.as_bytes().to_vec())
+                .map_err(|e| PyValueError::new_err(format!("invalid UTF-8 path: {e}")));
+        }
     }
     Err(PyValueError::new_err(
         "path must be str, bytes, or os.PathLike",
@@ -61,6 +61,7 @@ impl PyFastaFile {
     #[new]
     #[pyo3(signature = (filename, filepath_index=None, filepath_index_compressed=None))]
     fn new(
+        py: Python<'_>,
         filename: &Bound<'_, PyAny>,
         filepath_index: Option<&Bound<'_, PyAny>>,
         filepath_index_compressed: Option<&Bound<'_, PyAny>>,
@@ -75,7 +76,8 @@ impl PyFastaFile {
             )));
         }
 
-        let faidx = Faidx::load3(&path, fai.as_deref(), gzi.as_deref(), Format::Fasta)
+        let faidx = py
+            .detach(|| Faidx::load3(&path, fai.as_deref(), gzi.as_deref(), Format::Fasta))
             .map_err(|()| PyOSError::new_err(format!("could not open `{path}`")))?;
 
         Ok(Self {
@@ -153,8 +155,8 @@ impl PyFastaFile {
         self.with_faidx(|faidx| Ok(faidx.index.id(reference.as_bytes()).is_some()))
     }
 
-    fn __getitem__(&self, reference: &str) -> PyResult<String> {
-        self.fetch(Some(reference), None, None, None)
+    fn __getitem__(&self, py: Python<'_>, reference: &str) -> PyResult<String> {
+        self.fetch(py, Some(reference), None, None, None)
     }
 
     fn get_reference_length(&self, reference: &str) -> PyResult<u64> {
@@ -170,6 +172,7 @@ impl PyFastaFile {
     #[pyo3(signature = (reference=None, start=None, end=None, region=None))]
     fn fetch(
         &self,
+        py: Python<'_>,
         reference: Option<&str>,
         start: Option<i64>,
         end: Option<i64>,
@@ -181,84 +184,86 @@ impl PyFastaFile {
             ));
         }
 
-        self.with_faidx(|faidx| {
-            let (id, beg, stop) = if let Some(reg) = region {
-                if let Some(id) = faidx.index.id(reg.as_bytes()) {
-                    let len = faidx.index.entries[id].len as i64;
-                    (id, 0, len)
-                } else if let Some((id, b, e)) = faidx.parse_region(reg.as_bytes()) {
-                    let len = faidx.index.entries[id].len as i64;
-                    let b = b.clamp(0, len);
-                    let e = e.clamp(0, len);
-                    (id, b, e)
-                } else {
-                    // Distinguish missing sequence (KeyError) from invalid coordinates (ValueError).
-                    let name_part = if let Some(rest) = reg.strip_prefix('{') {
-                        rest.split_once('}').map(|(n, _)| n).unwrap_or(reg)
-                    } else if let Some((n, _)) = reg.rsplit_once(':') {
-                        n
+        py.detach(|| {
+            self.with_faidx(|faidx| {
+                let (id, beg, stop) = if let Some(reg) = region {
+                    if let Some(id) = faidx.index.id(reg.as_bytes()) {
+                        let len = faidx.index.entries[id].len as i64;
+                        (id, 0, len)
+                    } else if let Some((id, b, e)) = faidx.parse_region(reg.as_bytes()) {
+                        let len = faidx.index.entries[id].len as i64;
+                        let b = b.clamp(0, len);
+                        let e = e.clamp(0, len);
+                        (id, b, e)
                     } else {
-                        reg
-                    };
-                    if faidx.index.id(name_part.as_bytes()).is_some() {
-                        return Err(PyValueError::new_err(format!("invalid region '{reg}'")));
-                    }
-                    return Err(PyKeyError::new_err(format!(
-                        "sequence '{name_part}' not present"
-                    )));
-                }
-            } else {
-                let ref_name = reference.expect("checked above");
-                if let Some(s) = start {
-                    if s < 0 {
-                        return Err(PyValueError::new_err(format!("start out of range ({s})")));
-                    }
-                }
-                if let (Some(s), Some(e)) = (start, end) {
-                    if e < s {
-                        return Err(PyValueError::new_err(format!(
-                            "invalid coordinates: start ({s}) > stop ({e})"
+                        // Distinguish missing sequence (KeyError) from invalid coordinates (ValueError).
+                        let name_part = if let Some(rest) = reg.strip_prefix('{') {
+                            rest.split_once('}').map(|(n, _)| n).unwrap_or(reg)
+                        } else if let Some((n, _)) = reg.rsplit_once(':') {
+                            n
+                        } else {
+                            reg
+                        };
+                        if faidx.index.id(name_part.as_bytes()).is_some() {
+                            return Err(PyValueError::new_err(format!("invalid region '{reg}'")));
+                        }
+                        return Err(PyKeyError::new_err(format!(
+                            "sequence '{name_part}' not present"
                         )));
                     }
-                }
-                if start.is_none() {
-                    if let Some(e) = end {
-                        if e < 0 {
+                } else {
+                    let ref_name = reference.expect("checked above");
+                    if let Some(s) = start {
+                        if s < 0 {
+                            return Err(PyValueError::new_err(format!("start out of range ({s})")));
+                        }
+                    }
+                    if let (Some(s), Some(e)) = (start, end) {
+                        if e < s {
                             return Err(PyValueError::new_err(format!(
-                                "invalid coordinates: start (0) > stop ({e})"
+                                "invalid coordinates: start ({s}) > stop ({e})"
                             )));
                         }
                     }
-                }
-                let Some(id) = faidx.index.id(ref_name.as_bytes()) else {
-                    return Err(PyKeyError::new_err(format!(
-                        "sequence '{ref_name}' not present"
-                    )));
-                };
-                let len = faidx.index.entries[id].len as i64;
-                let b = start.unwrap_or(0).clamp(0, len);
-                let e = end.unwrap_or(len).clamp(0, len);
-                (id, b, e)
-            };
-
-            if beg >= stop {
-                return Ok(String::new());
-            }
-
-            let name = faidx.index.name(id).to_vec();
-            let bytes = faidx
-                .fetch_seq64(&name, beg, stop - 1)
-                .map_err(|err| match err {
-                    FetchError::NotFound => PyKeyError::new_err(format!(
-                        "sequence '{}' not present",
-                        String::from_utf8_lossy(&name)
-                    )),
-                    FetchError::Failed => {
-                        PyOSError::new_err(format!("error fetching sequence from '{}'", self.filename))
+                    if start.is_none() {
+                        if let Some(e) = end {
+                            if e < 0 {
+                                return Err(PyValueError::new_err(format!(
+                                    "invalid coordinates: start (0) > stop ({e})"
+                                )));
+                            }
+                        }
                     }
-                })?;
+                    let Some(id) = faidx.index.id(ref_name.as_bytes()) else {
+                        return Err(PyKeyError::new_err(format!(
+                            "sequence '{ref_name}' not present"
+                        )));
+                    };
+                    let len = faidx.index.entries[id].len as i64;
+                    let b = start.unwrap_or(0).clamp(0, len);
+                    let e = end.unwrap_or(len).clamp(0, len);
+                    (id, b, e)
+                };
 
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
+                if beg >= stop {
+                    return Ok(String::new());
+                }
+
+                let name = faidx.index.name(id).to_vec();
+                let bytes = faidx
+                    .fetch_seq64(&name, beg, stop - 1)
+                    .map_err(|err| match err {
+                        FetchError::NotFound => PyKeyError::new_err(format!(
+                            "sequence '{}' not present",
+                            String::from_utf8_lossy(&name)
+                        )),
+                        FetchError::Failed => {
+                            PyOSError::new_err(format!("error fetching sequence from '{}'", self.filename))
+                        }
+                    })?;
+
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            })
         })
     }
 }

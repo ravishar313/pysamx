@@ -28,6 +28,7 @@ impl PyAlignmentHeader {
         Self { inner }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn as_core(&self) -> &Header {
         &self.inner
     }
@@ -383,6 +384,39 @@ impl PyAlignmentHeader {
 
     fn is_valid_reference_name(&self, reference: &str) -> bool {
         self.get_tid(reference) >= 0
+    }
+
+    fn as_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        self.to_dict(py)
+    }
+
+    fn keys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let d = self.to_dict(py)?;
+        Ok(d.bind(py).call_method0("keys")?.unbind())
+    }
+
+    fn values(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let d = self.to_dict(py)?;
+        Ok(d.bind(py).call_method0("values")?.unbind())
+    }
+
+    fn items(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let d = self.to_dict(py)?;
+        Ok(d.bind(py).call_method0("items")?.unbind())
+    }
+
+    #[pyo3(signature = (key, default=None))]
+    fn get(
+        &self,
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+        default: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let d = self.to_dict(py)?;
+        match d.bind(py).get_item(key)? {
+            Some(v) => Ok(v.unbind()),
+            None => Ok(default.unwrap_or_else(|| py.None())),
+        }
     }
 
     fn __contains__(&self, py: Python<'_>, item: &Bound<'_, PyAny>) -> PyResult<bool> {
