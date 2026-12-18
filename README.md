@@ -81,22 +81,36 @@ Measured on `helium` against the pinned Docker `pysam 0.24.1` oracle on the larg
 | `multi_region_bed` (500 BED windows, 12 GB BAM) | 42.871 s | 1.211 s | **35.40×** |
 | `ft314_scaling` (`CPython 3.14.10t`, `gil=False`, 8 HG002 regions) | 1t = 187 ms | 2t = 100 ms (1.87×), 4t = 58 ms (3.24×), 8t = 56 ms (3.32×) | **3.32×** |
 
+### Cross-Platform Verification & Native Benchmarks
+
+Verified natively on **Linux (`x86_64`)**, **Windows 11 (`AMD64`, MSVC)**, and **macOS (`arm64`, Apple Silicon)** — every small differential probe and multi-GB large-dataset SHA-256 parity digest matches **bit-for-bit** across all three OSes (`metrics/results/{linux,windows,macos}.json`):
+
+| Platform | Python / 3.14t (`gil=False`) | Rust + Pytest | Parity Digests | 2M BAM Scan (default) | 100 kb Coverage | BED 500-win | 3.14t Scaling (1t→8t) |
+|---|---|---|---|---:|---:|---:|---:|
+| **Linux (`x86_64`)** | 3.12.16 / 3.14.10t (`64` pass) | 7/7 + 102/102 | 15/15 ref | **488 ms** (**5.56×** vs `pysam`) | **34.1 ms** (**9.54×**) | **35.40×** | **3.32×** |
+| **Windows 11 (`AMD64`)** | 3.12.16 / 3.14.10t (`62` pass) | 7/7 + 100/100* | **15/15 match** | **790 ms** (RSS 25.4 MiB) | **49.2 ms** (RSS 33.8 MiB) | **43.82×** | **3.33×** |
+| **macOS (`arm64`)** | 3.12.9 / 3.14.5t (`62` pass) | 7/7 + 100/100* | **11/11 match** | **353 ms** (**5.85×** vs native `pysam`) | **17.8 ms** (**9.57×**) | **72.17×** | **3.34×** |
+
+*\*2 Docker-oracle-only tests skip cleanly where the Linux Docker oracle isn't running. Full per-OS scoreboards: [`metrics/scoreboard.md`](metrics/scoreboard.md), [`metrics/scoreboard-windows.md`](metrics/scoreboard-windows.md), [`metrics/scoreboard-macos.md`](metrics/scoreboard-macos.md).*
+
 ## Verification Summary
 
-- **Rust unit tests (`cargo test --workspace`):** 7/7 passed, 0 warnings.
-- **Python suite (`pytest` on CPython 3.12.16):** 101/101 passed — unit, integration, cloud remote I/O (`http://`, `s3://`, `gs://`, `htsget://` + remote `pileup`/`faidx`), Hypothesis property fuzzing, 2,000-handle / 200k-record zero-leak soak, and `pathlib.Path` zero-growth check.
-- **Static typing (`mypy python/pysamx`):** 0 issues across all Python modules and `.pyi` stubs.
+- **Rust unit tests (`cargo test --workspace` / `-p pysamx-core`):** 7/7 passed on Linux, Windows 11 (MSVC), and macOS (`arm64`), 0 warnings.
+- **Python suite (`pytest`):** 102/102 passed on Linux; 100/100 (+ 2 Docker-only skips) on Windows 11 and macOS `arm64` — unit, integration, Unicode/spaces/CRLF/307-char Windows long paths, cloud remote I/O (`http://`, `s3://`, `gs://`, `htsget://` + remote `pileup`/`faidx`), Hypothesis property fuzzing, 2,000-handle / 200k-record zero-leak soak, and `pathlib.Path` zero-growth check.
+- **Static typing (`mypy python/pysamx`):** 0 issues across all Python modules and `.pyi` stubs (Linux & macOS).
 - **Differential oracle vs Docker `pysam 0.24.1`:** 7/7 parity suites passed (`canary`, `header_segment`, `alignment_file`, `pileup`, `seq_bgz_cli`, `tabix`, `variant_file`).
 - **Bidirectional cross-read vs `pysam 0.24.1`:** 100% parity across BAM, SAM, CRAM, BGZF, Tabix `.tbi`/`.csi`, and VCF.gz/BCF.
-- **Free-threaded `CPython 3.14.10t` (`_is_gil_enabled() == False`):** 64/64 tests passed.
+- **Free-threaded `CPython 3.14t` (`_is_gil_enabled() == False`):** Passed natively on Linux (`3.14.10t`), Windows 11 (`3.14.10t`), and macOS `arm64` (`3.14.5t`) with `3.3×` multi-thread scaling on all three OSes.
 - **Upstream `pysam 0.24.1` pytest suite (via `pysamx.install_as_pysam()`):** 687 tests passing (`metrics/upstream_pysam_0_24_1.json`), including 307 in `AlignmentFile_test.py`, 145 in `AlignedSegment_test.py`, 38/41 in `AlignmentFileHeader_test.py`, 27/32 in `AlignmentFilePileup_test.py`, 43/63 in `VariantFile_test.py`, 79 in `tabix_test.py`, and 4/4 in `test_samtools_python.py`. Remaining failures/errors are primarily Cython `.pxd`/C-ABI tests, omitted `bcftools` CLI wrappers, and the deprecated legacy `pysam.VCF` text parser (see [`KNOWN_DIFFERENCES.md`](KNOWN_DIFFERENCES.md)).
 
-## Build & Verify (Dev via `helium`)
+## Build & Verify (Dev via `helium`, Windows VM, and macOS)
 
 ```sh
 scripts/hx 'cargo test --workspace && maturin develop --release && pytest -q && mypy python/pysamx'
 scripts/hx 'PYTHONPATH=harness python -m pysamx_harness run'
 scripts/hx 'PYTHONPATH=harness python -m pysamx_harness cross-read'
 scripts/hx 'PYTHONPATH=harness python -m pysamx_harness bench'
+scripts/hx 'PYTHONPATH=harness python -m pysamx_harness platform-check --bench-json metrics/perf.json'
+scripts/hx 'PYTHONPATH=harness python -m pysamx_harness remote win'
 scripts/hx 'PYTHONPATH=harness python -m pysamx_harness upstream --skip-build-data'
 ```

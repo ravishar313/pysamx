@@ -8,12 +8,16 @@ import io
 import math
 import pickle
 import random
-import resource
 import sys
 import tempfile
 import tracemalloc
 from pathlib import Path
 from typing import Any
+
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None  # type: ignore[assignment]
 
 from hypothesis import HealthCheck, given, settings, strategies as st
 
@@ -369,6 +373,35 @@ def _current_rss_bytes() -> int:
     if statm.is_file():
         rss_pages = int(statm.read_text(encoding="ascii").split()[1])
         return rss_pages * 4096
+    if sys.platform == "win32":
+        import ctypes
+
+        class _PMC(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_ulong),
+                ("PageFaultCount", ctypes.c_ulong),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        psapi = ctypes.windll.psapi  # type: ignore[attr-defined]
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+        psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+        pmc = _PMC()
+        pmc.cb = ctypes.sizeof(_PMC)
+        hproc = k32.GetCurrentProcess()
+        if psapi.GetProcessMemoryInfo(hproc, ctypes.byref(pmc), pmc.cb):
+            return int(pmc.WorkingSetSize)
+        return 0
+    assert resource is not None
     ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return int(ru if sys.platform == "darwin" else ru * 1024)
 

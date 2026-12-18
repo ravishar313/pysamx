@@ -1,0 +1,9 @@
+# Copy to harness/remote_hosts.toml (gitignored) to drive remote verification hosts with:
+#   PYTHONPATH=harness python -m pysamx_harness remote win -- <command>
+#
+# [win]
+# ssh = ["-p", "2223", "-i", "/data/shared/samx-env/ssh/id_ed25519", "samx@localhost"]
+# shell = "powershell"
+# platform = "windows"
+# dir = "C:\\pysamx\\work"
+# prelude = "$env:PATH = $env:USERPROFILE + '\\.cargo\\bin;' + $env:USERPROFILE + '\\.local\\bin;' + $env:PATH"

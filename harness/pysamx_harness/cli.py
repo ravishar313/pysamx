@@ -262,7 +262,7 @@ print(json.dumps({
 
 
 def main(argv: list[str] | None = None) -> int:
-    from pysamx_harness import bench, upstream
+    from pysamx_harness import bench, remote, upstream
 
     parser = argparse.ArgumentParser(prog="pysamx_harness")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -284,6 +284,14 @@ def main(argv: list[str] | None = None) -> int:
     p_up = sub.add_parser("upstream", help="Run upstream pysam v0.24.1 pytest suite via install_as_pysam()")
     upstream.add_arguments(p_up)
     p_up.set_defaults(func=upstream.cmd_upstream)
+
+    p_pchk = sub.add_parser("platform-check", help="Run native platform tests + cross-platform parity digests")
+    remote.add_platform_check_arguments(p_pchk)
+    p_pchk.set_defaults(func=remote.cmd_platform_check)
+
+    p_rem = sub.add_parser("remote", help="Sync tree and run a command on a remote host (e.g. Windows VM)")
+    remote.add_remote_arguments(p_rem)
+    p_rem.set_defaults(func=remote.cmd_remote)
 
     ns = parser.parse_args(argv)
     return int(ns.func(ns))

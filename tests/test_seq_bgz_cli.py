@@ -7,6 +7,7 @@ import gzip
 import os
 import shutil
 import stat
+import sys
 from pathlib import Path
 
 import pytest
@@ -396,9 +397,13 @@ def test_cli_commands_registered_and_run(tmp_path: Path) -> None:
 
 
 def test_cli_env_override_and_missing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    fake = tmp_path / "fake_samx"
-    fake.write_text("#!/bin/sh\necho fake_ok\n", encoding="utf-8")
-    fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+    if sys.platform == "win32":
+        fake = tmp_path / "fake_samx.cmd"
+        fake.write_text("@echo off\r\necho fake_ok\r\n", encoding="utf-8")
+    else:
+        fake = tmp_path / "fake_samx"
+        fake.write_text("#!/bin/sh\necho fake_ok\n", encoding="utf-8")
+        fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
     monkeypatch.setenv("PYSAMX_SAMX_BIN", str(fake))
     assert find_samx_binary() == str(fake)
-    assert _cli.flagstat("ignored") == "fake_ok\n"
+    assert _cli.flagstat("ignored").strip() == "fake_ok"

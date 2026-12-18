@@ -1,0 +1,108 @@
+{
+  "timestamp_utc": "2026-12-18T22:02:34.481361+00:00",
+  "dataset_tier": "large",
+  "cpuset": null,
+  "track_a": {
+    "bam_scan_bare": {
+      "1": {
+        "pysamx_mib": 19.12
+      },
+      "default": {
+        "pysamx_mib": 25.39
+      }
+    },
+    "bam_scan_fields": {
+      "1": {
+        "pysamx_mib": 0.0
+      },
+      "default": {
+        "pysamx_mib": 0.0
+      }
+    },
+    "bam_scan_tags": {
+      "1": {
+        "pysamx_mib": 0.0
+      },
+      "default": {
+        "pysamx_mib": 0.0
+      }
+    },
+    "bam_fetch_100win": {
+      "1": {
+        "pysamx_mib": 0.0
+      },
+      "default": {
+        "pysamx_mib": 32.16
+      }
+    },
+    "bam_write_500k": {
+      "1": {
+        "pysamx_mib": 0.0
+      },
+      "default": {
+        "pysamx_mib": 0.0
+      }
+    },
+    "cram_scan_500k": {
+      "1": {
+        "pysamx_mib": 0.0
+      },
+      "default": {
+        "pysamx_mib": 0.0
+      }
+    },
+    "pileup_10kb_nobaq": {
+      "1": {
+        "pysamx_mib": 0.0
+      },
+      "default": {
+        "pysamx_mib": 0.0
+      }
+    },
+    "pileup_10kb_baq": {
+      "1": {
+        "pysamx_mib": 91.86
+      },
+      "default": {
+        "pysamx_mib": 0.0
+      }
+    },
+    "count_coverage_100kb": {
+      "1": {
+        "pysamx_mib": 0.0
+      },
+      "default": {
+        "pysamx_mib": 33.84
+      }
+    },
+    "faidx_10k_windows": {
+      "1": {
+        "pysamx_mib": 0.0
+      },
+      "default": {
+        "pysamx_mib": 0.0
+      }
+    },
+    "fastx_500k_gz": {
+      "1": {
+        "pysamx_mib": 0.0
+      },
+      "default": {
+        "pysamx_mib": 0.0
+      }
+    },
+    "cli_flagstat_2m": {
+      "1": {
+        "pysamx_mib": 0.0
+      },
+      "default": {
+        "pysamx_mib": 0.0
+      }
+    },
+    "import_time": {
+      "default": {
+        "pysamx_mib": 16.86
+      }
+    }
+  }
+}

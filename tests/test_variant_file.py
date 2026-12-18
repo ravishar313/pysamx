@@ -52,7 +52,13 @@ def _oracle_image() -> str | None:
         return None
     if shutil.which("docker") is None:
         return None
-    return json.loads(lock.read_text(encoding="utf-8"))["image"]
+    image = json.loads(lock.read_text(encoding="utf-8"))["image"]
+    probe = subprocess.run(
+        ["docker", "image", "inspect", image],
+        capture_output=True,
+        check=False,
+    )
+    return image if probe.returncode == 0 else None
 
 
 def _run_oracle(image: str, workdir: Path, script: str) -> dict:

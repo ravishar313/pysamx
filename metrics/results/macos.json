@@ -1,0 +1,27 @@
+{
+  "arch": "arm64",
+  "bench_summary": "scan=353ms (5.85\u00d7), cov=17.8ms (9.57\u00d7)",
+  "cargo_test_ok": true,
+  "digests": {
+    "large/chr20_2M_bam": "2013896:26348531ecfa024c",
+    "large/chr20_cram_100k": "100000:72ac35dbb4a91d20",
+    "large/faidx_10kb": "3782e7d764081270",
+    "large/fastx_100k": "100000:76bca586fbd026b8",
+    "small/diff_alignment_file": "e85f519351017f5b",
+    "small/diff_canary": "2d66118b47828018",
+    "small/diff_header_segment": "68b9a481e803fe5a",
+    "small/diff_pileup": "8a60b64e7fbf3933",
+    "small/diff_seq_bgz_cli": "939d49abffbab850",
+    "small/diff_tabix": "338c3fb5d4c016b9",
+    "small/diff_variant_file": "f42443d60b0e7330"
+  },
+  "ft314_summary": "62 passed (gil=False)",
+  "mismatches": {},
+  "os": "macOS-27.2.1-arm64-arm-64bit",
+  "parity_ok": true,
+  "platform": "macos",
+  "pytest_ok": true,
+  "pytest_passed": 100,
+  "python": "3.12.9",
+  "timestamp_utc": "2026-12-18T22:05:18.745228+00:00"
+}

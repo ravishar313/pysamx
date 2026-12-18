@@ -24,7 +24,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LOCK_PATH = REPO_ROOT / "reference" / "lock.json"
-DEFAULT_LARGE_DATA = Path("/data/shared/samx-data/large")
+DEFAULT_LARGE_DATA = Path(r"C:\large") if sys.platform == "win32" else Path("/data/shared/samx-data/large")
 DEFAULT_SMALL_DATA = REPO_ROOT / "tests" / "data" / "small"
 DEFAULT_FT314_PYTHON = Path("/data/shared/pysamx-env/venv/ft314/bin/python")
 DEFAULT_CPUSET = "40-47"
@@ -52,11 +52,14 @@ _WORKER_SCRIPT = textwrap.dedent(
     import json
     import os
     import random
-    import resource
     import subprocess
     import sys
     import time
     from pathlib import Path
+    try:
+        import resource
+    except ImportError:
+        resource = None
 
     spec = json.loads(os.environ["PYSAMX_BENCH_SPEC"])
     target = spec["target"]
@@ -74,6 +77,32 @@ _WORKER_SCRIPT = textwrap.dedent(
         import pysam as mod
 
     def ru_maxrss_mib() -> float:
+        if sys.platform == "win32":
+            import ctypes
+            class _PMC(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_ulong),
+                    ("PageFaultCount", ctypes.c_ulong),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+            k32 = ctypes.windll.kernel32
+            psapi = ctypes.windll.psapi
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+            psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+            pmc = _PMC()
+            pmc.cb = ctypes.sizeof(_PMC)
+            h = k32.GetCurrentProcess()
+            if psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+                return pmc.PeakWorkingSetSize / (1024.0 * 1024.0)
+            return 0.0
         rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         # Linux reports KiB; macOS reports bytes.
         if sys.platform == "darwin":
@@ -283,11 +312,26 @@ _WORKER_SCRIPT = textwrap.dedent(
             p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
             times.append(float(p.stdout.strip()))
         # Measure RSS of a clean import subprocess too.
-        rss_code = (
-            f"import resource, sys, {mod_name}; "
-            "r=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss; "
-            "print(r/(1024*1024) if sys.platform=='darwin' else r/1024)"
-        )
+        if sys.platform == "win32":
+            rss_code = (
+                f"import ctypes, {mod_name}\n"
+                "class P(ctypes.Structure):\n"
+                "    _fields_=[('cb',ctypes.c_ulong),('a',ctypes.c_ulong),('peak',ctypes.c_size_t),"
+                "('b',ctypes.c_size_t),('c',ctypes.c_size_t),('d',ctypes.c_size_t),"
+                "('e',ctypes.c_size_t),('f',ctypes.c_size_t),('g',ctypes.c_size_t),('h',ctypes.c_size_t)]\n"
+                "k32=ctypes.windll.kernel32; psapi=ctypes.windll.psapi\n"
+                "k32.GetCurrentProcess.restype=ctypes.c_void_p\n"
+                "psapi.GetProcessMemoryInfo.argtypes=[ctypes.c_void_p,ctypes.c_void_p,ctypes.c_ulong]\n"
+                "p=P(); p.cb=ctypes.sizeof(P)\n"
+                "psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(p), p.cb)\n"
+                "print(p.peak/(1024*1024))\n"
+            )
+        else:
+            rss_code = (
+                f"import resource, sys, {mod_name}; "
+                "r=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss; "
+                "print(r/(1024*1024) if sys.platform=='darwin' else r/1024)"
+            )
         rp = subprocess.run([sys.executable, "-c", rss_code], capture_output=True, text=True, check=True)
         print(json.dumps({"samples_s": times, "maxrss_mib": float(rp.stdout.strip()), "checksum": len(times)}))
     else:
@@ -503,16 +547,19 @@ def _run_worker(
     cpuset: str | None,
     use_taskset: bool,
     docker_img: str | None,
+    oracle_python: Path | None = None,
     timeout_s: int = 600,
 ) -> dict[str, Any]:
-    """Execute one benchmark in an isolated process (or Docker container for pysam)."""
+    """Execute one benchmark in an isolated process (Docker or native python for pysam)."""
     with tempfile.TemporaryDirectory(prefix=f"pysamx_bench_{target}_{bench}_") as td:
-        os.chmod(td, 0o777)
+        if sys.platform != "win32":
+            os.chmod(td, 0o777)
+        use_docker = target == "pysam" and oracle_python is None
         spec = {
             "target": target,
             "bench": bench,
-            "data_dir": "/data" if target == "pysam" else ds["data_dir"],
-            "work_dir": "/work" if target == "pysam" else td,
+            "data_dir": "/data" if use_docker else ds["data_dir"],
+            "work_dir": "/work" if use_docker else td,
             "warmup": warmup,
             "runs": runs,
             "threads_arg": threads_arg,
@@ -520,7 +567,7 @@ def _run_worker(
         }
         spec_json = json.dumps(spec)
 
-        if target == "pysam":
+        if use_docker:
             assert docker_img is not None
             cmd: list[str] = ["docker", "run", "--rm"]
             if use_taskset and cpuset:
@@ -543,10 +590,11 @@ def _run_worker(
             )
             env = None
         else:
+            py_exe = str(oracle_python) if (target == "pysam" and oracle_python is not None) else sys.executable
             cmd = []
             if use_taskset and cpuset:
                 cmd.extend(["taskset", "-c", cpuset])
-            cmd.extend([sys.executable, "-c", _WORKER_SCRIPT])
+            cmd.extend([py_exe, "-c", _WORKER_SCRIPT])
             env = os.environ.copy()
             env["PYSAMX_BENCH_SPEC"] = spec_json
 
@@ -593,6 +641,7 @@ def _run_track_b(
     cpuset: str | None,
     use_taskset: bool,
     quick: bool,
+    ft314_python: Path | None = None,
 ) -> dict[str, Any]:
     """Run Track B fast-path benchmarks (auto-skipped if not yet exposed by pysamx)."""
     import pysamx
@@ -758,7 +807,7 @@ def _run_track_b(
         }
 
     # 5. Free-threaded 3.14t 1/2/4/8-thread scaling on disjoint HG002 regions
-    results["ft314_scaling"] = _run_ft314_scaling(ds, cpuset, use_taskset, quick)
+    results["ft314_scaling"] = _run_ft314_scaling(ds, cpuset, use_taskset, quick, ft314_python)
     return results
 
 
@@ -799,13 +848,15 @@ def _run_ft314_scaling(
     cpuset: str | None,
     use_taskset: bool,
     quick: bool,
+    ft314_python: Path | None = None,
 ) -> dict[str, Any]:
-    if not DEFAULT_FT314_PYTHON.is_file():
-        return {"status": "skipped", "reason": f"{DEFAULT_FT314_PYTHON} not found"}
+    py314 = ft314_python if ft314_python is not None else DEFAULT_FT314_PYTHON
+    if not py314.is_file():
+        return {"status": "skipped", "reason": f"{py314} not found"}
 
     # Check that pysamx is importable under 3.14t.
     probe = subprocess.run(
-        [str(DEFAULT_FT314_PYTHON), "-c", "import sys, pysamx; print(getattr(sys, '_is_gil_enabled', lambda: True)())"],
+        [str(py314), "-c", "import sys, pysamx; print(getattr(sys, '_is_gil_enabled', lambda: True)())"],
         capture_output=True,
         text=True,
         check=False,
@@ -851,7 +902,7 @@ def _run_ft314_scaling(
     cmd: list[str] = []
     if use_taskset and cpuset:
         cmd.extend(["taskset", "-c", cpuset])
-    cmd.extend([str(DEFAULT_FT314_PYTHON), "-c", code])
+    cmd.extend([str(py314), "-c", code])
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=300)
         if proc.returncode != 0:
@@ -877,7 +928,7 @@ def _format_ms(val_s: float | None) -> str:
     return f"{val_s:.3f} s"
 
 
-def _write_scoreboard(perf: dict[str, Any], mem: dict[str, Any], out_dir: Path) -> None:
+def _write_scoreboard(perf: dict[str, Any], mem: dict[str, Any], out_dir: Path, suffix: str = "") -> None:
     lines: list[str] = [
         "# pysamx vs pysam 0.24.1 Scoreboard",
         "",
@@ -937,7 +988,28 @@ def _write_scoreboard(perf: dict[str, Any], mem: dict[str, Any], out_dir: Path) 
         else:
             lines.append(f"| `{name}` | {st} | — | — | {res.get('reason', '')} |")
 
-    (out_dir / "scoreboard.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    res_dir = out_dir / "results"
+    if res_dir.is_dir():
+        plat_files = sorted(res_dir.glob("*.json"))
+        if plat_files:
+            lines.extend(["", "## Cross-Platform Verification", ""])
+            lines.append("| Platform | Arch / Python | Rust tests | Pytest | 3.14t | Parity Hash | Native Bench |")
+            lines.append("|---|---|---:|---:|---|---|---|")
+            for pf in plat_files:
+                try:
+                    d = json.loads(pf.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                plat = d.get("platform", pf.stem)
+                arch_py = f"{d.get('arch', '?')} / Py {d.get('python', '?')}"
+                rust_s = "pass" if d.get("cargo_test_ok") else "fail"
+                py_s = f"{d.get('pytest_passed', '?')} passed" if d.get("pytest_ok") else "fail"
+                ft_s = d.get("ft314_summary", "—")
+                h_s = "match" if d.get("parity_ok") else ("—" if d.get("parity_ok") is None else "MISMATCH")
+                b_s = d.get("bench_summary", "—")
+                lines.append(f"| `{plat}` | {arch_py} | {rust_s} | {py_s} | {ft_s} | {h_s} | {b_s} |")
+
+    (out_dir / f"scoreboard{suffix}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -950,6 +1022,24 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--only", type=str, default=None, help="Comma-separated substring filter for benchmarks.")
     parser.add_argument("--skip-oracle", action="store_true", help="Skip Docker pysam 0.24.1 oracle.")
     parser.add_argument(
+        "--oracle-python",
+        type=Path,
+        default=None,
+        help="Native Python executable with pysam 0.24.1 installed (alternative to Docker oracle, e.g. macOS).",
+    )
+    parser.add_argument(
+        "--ft314-python",
+        type=Path,
+        default=None,
+        help="Free-threaded Python 3.14t executable for Track B scaling.",
+    )
+    parser.add_argument(
+        "--suffix",
+        type=str,
+        default="",
+        help="Optional output filename suffix (e.g. '-windows' -> perf-windows.json, scoreboard-windows.md).",
+    )
+    parser.add_argument(
         "--threads-modes",
         type=str,
         default="1,default",
@@ -961,11 +1051,19 @@ def run_benchmarks(args: argparse.Namespace) -> int:
     runs = 2 if args.quick and args.runs == 5 else args.runs
     warmup = args.warmup
     use_taskset = _cpuset_available(args.cpuset)
-    docker_ok = (not args.skip_oracle) and _docker_available()
-    docker_img = reference_image() if docker_ok else None
+    oracle_py: Path | None = args.oracle_python
+    if oracle_py is not None:
+        oracle_ok = oracle_py.is_file()
+        oracle_label = f"native:{oracle_py}"
+        docker_img = None
+    else:
+        oracle_ok = (not args.skip_oracle) and _docker_available()
+        docker_img = reference_image() if oracle_ok else None
+        oracle_label = docker_img or "skipped"
     ds = _detect_dataset(args.data_dir, args.quick)
     only_filters = [x.strip() for x in args.only.split(",") if x.strip()] if args.only else []
     thread_modes = [x.strip() for x in args.threads_modes.split(",") if x.strip()]
+    suffix: str = args.suffix or ""
 
     out_dir = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -974,7 +1072,7 @@ def run_benchmarks(args: argparse.Namespace) -> int:
         f"pysamx bench: dataset={ds['tier']} ({ds['data_dir']}), "
         f"quick={args.quick}, warmup={warmup}, runs={runs}, "
         f"cpuset={args.cpuset if use_taskset else 'unpinned'}, "
-        f"oracle={docker_img or 'skipped'}"
+        f"oracle={oracle_label}"
     )
 
     track_a: dict[str, Any] = {}
@@ -998,10 +1096,19 @@ def run_benchmarks(args: argparse.Namespace) -> int:
             print(f"RUN  {name} [threads={tmode}] ...", flush=True)
             entry: dict[str, Any] = {}
             mem_entry: dict[str, Any] = {}
-            if docker_ok:
+            if oracle_ok:
                 try:
                     entry["pysam"] = _run_worker(
-                        "pysam", name, ds, t_arg, warmup, runs, args.cpuset, use_taskset, docker_img
+                        "pysam",
+                        name,
+                        ds,
+                        t_arg,
+                        warmup,
+                        runs,
+                        args.cpuset,
+                        use_taskset,
+                        docker_img,
+                        oracle_python=oracle_py,
                     )
                     mem_entry["pysam_mib"] = entry["pysam"]["maxrss_mib"]
                 except Exception as exc:
@@ -1037,7 +1144,9 @@ def run_benchmarks(args: argparse.Namespace) -> int:
         mem_a[name] = mem_modes
 
     print("\nRunning Track B (fast paths & free-threaded 3.14t) ...", flush=True)
-    track_b = _run_track_b(ds, warmup, runs, args.cpuset, use_taskset, args.quick)
+    track_b = _run_track_b(
+        ds, warmup, runs, args.cpuset, use_taskset, args.quick, ft314_python=args.ft314_python
+    )
     for bname, bres in track_b.items():
         print(f"  Track B {bname}: {bres.get('status')} {bres.get('reason', '')}")
 
@@ -1052,7 +1161,7 @@ def run_benchmarks(args: argparse.Namespace) -> int:
         "runs": runs,
         "cpuset": args.cpuset if use_taskset else None,
         "taskset_used": use_taskset,
-        "oracle_image": docker_img,
+        "oracle_image": oracle_label if oracle_ok else None,
         "dataset": ds,
         "track_a": track_a,
         "track_b": track_b,
@@ -1064,10 +1173,10 @@ def run_benchmarks(args: argparse.Namespace) -> int:
         "track_a": mem_a,
     }
 
-    (out_dir / "perf.json").write_text(json.dumps(perf, indent=2) + "\n", encoding="utf-8")
-    (out_dir / "mem.json").write_text(json.dumps(mem, indent=2) + "\n", encoding="utf-8")
-    _write_scoreboard(perf, mem, out_dir)
-    print(f"\nWrote {out_dir / 'perf.json'}, {out_dir / 'mem.json'}, {out_dir / 'scoreboard.md'}")
+    (out_dir / f"perf{suffix}.json").write_text(json.dumps(perf, indent=2) + "\n", encoding="utf-8")
+    (out_dir / f"mem{suffix}.json").write_text(json.dumps(mem, indent=2) + "\n", encoding="utf-8")
+    _write_scoreboard(perf, mem, out_dir, suffix=suffix)
+    print(f"\nWrote {out_dir / f'perf{suffix}.json'}, {out_dir / f'mem{suffix}.json'}, {out_dir / f'scoreboard{suffix}.md'}")
     return 0
 
 

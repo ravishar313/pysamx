@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -283,6 +284,8 @@ with pysam.TabixFile('/work/ocsi.bed.gz', index='/work/ocsi.bed.gz.csi') as t:
     out['csi_hits'] = [r.name for r in t.fetch('chr1', 10, 120, parser=pysam.asBed())]
 print(json.dumps(out))
 """
+    if shutil.which("docker") is None:
+        pytest.skip("docker not available")
     proc = subprocess.run(
         ["docker", "run", "--rm", "-v", f"{tmp_path}:/work:ro", image, "python", "-c", script],
         capture_output=True,

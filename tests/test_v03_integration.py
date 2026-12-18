@@ -8,6 +8,8 @@ import gc
 import io
 import os
 import pickle
+import shutil
+import sys
 import tracemalloc
 from pathlib import Path
 
@@ -165,19 +167,25 @@ def test_pathlib_open_close_no_tracemalloc_growth() -> None:
 def test_upstream_compat_helpers(tmp_path: Path) -> None:
     """Cover fd/file-object opening, legacy aliases, compat helpers, FastqProxy pickle,
     GTF/GFF3 to_dict, and VariantHeader convenience helpers."""
-    # 1. OS file descriptor & Python text-mode file object (matches upstream pysam tests)
-    fd = os.open(SMALL_BAM, os.O_RDONLY)
-    try:
-        with pysamx.AlignmentFile(fd, "rb") as by_fd:
-            fd_reads = list(by_fd.fetch(until_eof=True))
-    finally:
-        os.close(fd)
-    assert len(fd_reads) > 0
+    # 1. Binary Python file object (all OSes) + Unix OS fd & text-mode file object
+    with open(SMALL_BAM, "rb") as bin_fh:
+        with pysamx.AlignmentFile(bin_fh, "rb") as by_bin:
+            bin_reads = list(by_bin.fetch(until_eof=True))
+    assert len(bin_reads) > 0
 
-    with open(SMALL_BAM, "r") as text_fh:
-        with pysamx.AlignmentFile(text_fh, "rb") as by_fh:
-            fh_reads = list(by_fh.fetch(until_eof=True))
-    assert len(fh_reads) == len(fd_reads)
+    if sys.platform != "win32":
+        fd = os.open(SMALL_BAM, os.O_RDONLY)
+        try:
+            with pysamx.AlignmentFile(fd, "rb") as by_fd:
+                fd_reads = list(by_fd.fetch(until_eof=True))
+        finally:
+            os.close(fd)
+        assert len(fd_reads) == len(bin_reads)
+
+        with open(SMALL_BAM, "r") as text_fh:
+            with pysamx.AlignmentFile(text_fh, "rb") as by_fh:
+                fh_reads = list(by_fh.fetch(until_eof=True))
+        assert len(fh_reads) == len(bin_reads)
 
     # 2. filename= kwarg, legacy properties/aliases, AlignmentHeader mapping methods,
     #    AlignedSegment tags/opt/setTag/get_aligned_pairs(with_cigar=True)
@@ -248,3 +256,51 @@ def test_upstream_compat_helpers(tmp_path: Path) -> None:
         assert not vf.is_remote
         assert vh.version.startswith("VCFv")
         assert vh.version.endswith(vf.version)
+
+
+def test_cross_platform_unicode_spaces_and_crlf(tmp_path: Path) -> None:
+    """Verify spaces, non-ASCII Unicode paths, and CRLF text inputs work on Windows/macOS/Linux."""
+    uni_dir = tmp_path / "dir with spaces ü 出力"
+    uni_dir.mkdir(parents=True)
+    bam_copy = uni_dir / "sample ü.bam"
+    bai_copy = uni_dir / "sample ü.bam.bai"
+    shutil.copyfile(SMALL_BAM, bam_copy)
+    shutil.copyfile(Path(str(SMALL_BAM) + ".bai"), bai_copy)
+
+    with pysamx.AlignmentFile(bam_copy, "rb") as bam:
+        assert bam.has_index()
+        assert not bam.is_remote
+        reads = list(bam.fetch("17", 10, 80))
+        assert len(reads) > 0
+        df = pl.DataFrame(bam.fetch_arrow("17", 10, 80, columns=["qname", "pos", "mapq"]))
+        assert df.height == len(reads)
+        cov = bam.count_coverage("17", 10, 80, as_numpy=True)
+        assert cov.shape == (4, 70)
+
+    # CRLF FASTA, BED+Tabix, and VCF under Unicode directory
+    fa_path = uni_dir / "ref.fa"
+    fa_path.write_bytes(b">chr1\r\nACGTACGTAC\r\nGTTAGCTA\r\n")
+    with pysamx.FastaFile(fa_path) as fa:
+        assert fa.fetch("chr1", 0, 18) == "ACGTACGTACGTTAGCTA"
+
+    bed_path = uni_dir / "regs.bed"
+    bed_path.write_bytes(b"chr1\t10\t20\tfeat1\r\nchr1\t30\t40\tfeat2\r\n")
+    gz_bed = pysamx.tabix_index(str(bed_path), preset="bed", force=True)
+    with pysamx.TabixFile(gz_bed) as tbx:
+        rows = list(tbx.fetch("chr1", 0, 50, parser=pysamx.asBed()))
+        assert [(r.contig, r.start, r.end, r.name) for r in rows] == [
+            ("chr1", 10, 20, "feat1"),
+            ("chr1", 30, 40, "feat2"),
+        ]
+
+    vcf_path = uni_dir / "crlf.vcf"
+    vcf_path.write_bytes(
+        b"##fileformat=VCFv4.2\r\n"
+        b"##contig=<ID=chr1,length=1000>\r\n"
+        b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\r\n"
+        b"chr1\t100\t.\tA\tG\t50\tPASS\t.\r\n"
+    )
+    with pysamx.VariantFile(vcf_path, "r") as vf:
+        recs = list(vf)
+        assert len(recs) == 1
+        assert (recs[0].chrom, recs[0].pos, recs[0].ref, recs[0].alts) == ("chr1", 100, "A", ("G",))

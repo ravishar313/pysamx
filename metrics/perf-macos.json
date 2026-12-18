@@ -1,0 +1,1069 @@
+{
+  "timestamp_utc": "2026-12-18T22:05:12.636127+00:00",
+  "host": "MacBook-Pro-2.local",
+  "platform": "macOS-27.2.1-arm64-arm-64bit",
+  "python": "3.12.9",
+  "quick": false,
+  "warmup": 1,
+  "runs": 3,
+  "cpuset": null,
+  "taskset_used": false,
+  "oracle_image": "native:/tmp/pysamx-mac-pysam/bin/python",
+  "dataset": {
+    "tier": "custom",
+    "data_dir": "/private/tmp/pysamx-mac-data",
+    "bam": "chr20_2M.bam",
+    "indexed_bam": "chr20_2M.bam",
+    "flagstat_bam": "chr20_2M.bam",
+    "cram": "chr20_2M.embed.cram",
+    "cram_ref": null,
+    "fasta": "chr20.fa",
+    "fastx": "chr20_2M_1.fq.gz",
+    "bed": "chr20_amplicons.bed",
+    "contig": "chr20",
+    "start0": 30000000,
+    "limit": 0,
+    "write_limit": 500000,
+    "cram_limit": 500000,
+    "fastx_limit": 500000,
+    "n_win": 100,
+    "win_len": 10000,
+    "step": 20000,
+    "pileup_len": 10000,
+    "cov_len": 100000,
+    "n_fa_win": 10000,
+    "fa_win_len": 250
+  },
+  "track_a": {
+    "bam_scan_bare": {
+      "status": "ok",
+      "modes": {
+        "1": {
+          "pysam": {
+            "timing": {
+              "median": 3.323268,
+              "iqr": 0.833982,
+              "min": 2.581021,
+              "max": 3.415003,
+              "samples": [
+                2.581021,
+                3.415003,
+                3.323268
+              ]
+            },
+            "maxrss_mib": 28.33,
+            "checksum": 2013896
+          },
+          "pysamx": {
+            "timing": {
+              "median": 2.352862,
+              "iqr": 0.306648,
+              "min": 2.277544,
+              "max": 2.584192,
+              "samples": [
+                2.277544,
+                2.352862,
+                2.584192
+              ]
+            },
+            "maxrss_mib": 29.17,
+            "checksum": 2013896
+          },
+          "speedup": 1.412
+        },
+        "default": {
+          "pysam": {
+            "timing": {
+              "median": 2.064971,
+              "iqr": 1.634621,
+              "min": 1.985189,
+              "max": 3.61981,
+              "samples": [
+                3.61981,
+                1.985189,
+                2.064971
+              ]
+            },
+            "maxrss_mib": 27.69,
+            "checksum": 2013896
+          },
+          "pysamx": {
+            "timing": {
+              "median": 0.353224,
+              "iqr": 0.006053,
+              "min": 0.349067,
+              "max": 0.35512,
+              "samples": [
+                0.349067,
+                0.35512,
+                0.353224
+              ]
+            },
+            "maxrss_mib": 36.98,
+            "checksum": 2013896
+          },
+          "speedup": 5.846
+        }
+      }
+    },
+    "bam_scan_fields": {
+      "status": "ok",
+      "modes": {
+        "1": {
+          "pysam": {
+            "timing": {
+              "median": 1.559901,
+              "iqr": 0.044262,
+              "min": 1.525286,
+              "max": 1.569548,
+              "samples": [
+                1.525286,
+                1.569548,
+                1.559901
+              ]
+            },
+            "maxrss_mib": 26.73,
+            "checksum": 2013896
+          },
+          "pysamx": {
+            "timing": {
+              "median": 1.275261,
+              "iqr": 1.014157,
+              "min": 1.274863,
+              "max": 2.289021,
+              "samples": [
+                2.289021,
+                1.274863,
+                1.275261
+              ]
+            },
+            "maxrss_mib": 26.14,
+            "checksum": 2013896
+          },
+          "speedup": 1.223
+        },
+        "default": {
+          "pysam": {
+            "timing": {
+              "median": 1.557497,
+              "iqr": 0.051906,
+              "min": 1.541524,
+              "max": 1.59343,
+              "samples": [
+                1.557497,
+                1.541524,
+                1.59343
+              ]
+            },
+            "maxrss_mib": 26.77,
+            "checksum": 2013896
+          },
+          "pysamx": {
+            "timing": {
+              "median": 0.65633,
+              "iqr": 0.010828,
+              "min": 0.652986,
+              "max": 0.663814,
+              "samples": [
+                0.65633,
+                0.663814,
+                0.652986
+              ]
+            },
+            "maxrss_mib": 32.88,
+            "checksum": 2013896
+          },
+          "speedup": 2.373
+        }
+      }
+    },
+    "bam_scan_tags": {
+      "status": "ok",
+      "modes": {
+        "1": {
+          "pysam": {
+            "timing": {
+              "median": 1.630147,
+              "iqr": 0.011178,
+              "min": 1.626389,
+              "max": 1.637567,
+              "samples": [
+                1.626389,
+                1.637567,
+                1.630147
+              ]
+            },
+            "maxrss_mib": 26.7,
+            "checksum": 2013896
+          },
+          "pysamx": {
+            "timing": {
+              "median": 1.240203,
+              "iqr": 0.028687,
+              "min": 1.213547,
+              "max": 1.242234,
+              "samples": [
+                1.213547,
+                1.240203,
+                1.242234
+              ]
+            },
+            "maxrss_mib": 25.78,
+            "checksum": 2013896
+          },
+          "speedup": 1.314
+        },
+        "default": {
+          "pysam": {
+            "timing": {
+              "median": 1.635971,
+              "iqr": 0.033726,
+              "min": 1.611406,
+              "max": 1.645132,
+              "samples": [
+                1.645132,
+                1.611406,
+                1.635971
+              ]
+            },
+            "maxrss_mib": 26.8,
+            "checksum": 2013896
+          },
+          "pysamx": {
+            "timing": {
+              "median": 0.608307,
+              "iqr": 0.02325,
+              "min": 0.585544,
+              "max": 0.608794,
+              "samples": [
+                0.585544,
+                0.608794,
+                0.608307
+              ]
+            },
+            "maxrss_mib": 32.78,
+            "checksum": 2013896
+          },
+          "speedup": 2.689
+        }
+      }
+    },
+    "bam_fetch_100win": {
+      "status": "ok",
+      "modes": {
+        "1": {
+          "pysam": {
+            "timing": {
+              "median": 1.001296,
+              "iqr": 0.002504,
+              "min": 1.000492,
+              "max": 1.002996,
+              "samples": [
+                1.002996,
+                1.000492,
+                1.001296
+              ]
+            },
+            "maxrss_mib": 27.59,
+            "checksum": 1002088
+          },
+          "pysamx": {
+            "timing": {
+              "median": 0.776122,
+              "iqr": 0.013646,
+              "min": 0.762861,
+              "max": 0.776507,
+              "samples": [
+                0.776507,
+                0.776122,
+                0.762861
+              ]
+            },
+            "maxrss_mib": 27.44,
+            "checksum": 1002088
+          },
+          "speedup": 1.29
+        },
+        "default": {
+          "pysam": {
+            "timing": {
+              "median": 1.006619,
+              "iqr": 0.022524,
+              "min": 0.986077,
+              "max": 1.008601,
+              "samples": [
+                0.986077,
+                1.006619,
+                1.008601
+              ]
+            },
+            "maxrss_mib": 27.45,
+            "checksum": 1002088
+          },
+          "pysamx": {
+            "timing": {
+              "median": 0.695394,
+              "iqr": 0.007532,
+              "min": 0.690626,
+              "max": 0.698158,
+              "samples": [
+                0.695394,
+                0.698158,
+                0.690626
+              ]
+            },
+            "maxrss_mib": 48.73,
+            "checksum": 1002088
+          },
+          "speedup": 1.448
+        }
+      }
+    },
+    "bam_write_500k": {
+      "status": "ok",
+      "modes": {
+        "1": {
+          "pysam": {
+            "timing": {
+              "median": 5.843956,
+              "iqr": 0.019616,
+              "min": 5.830113,
+              "max": 5.849729,
+              "samples": [
+                5.830113,
+                5.843956,
+                5.849729
+              ]
+            },
+            "maxrss_mib": 28.25,
+            "checksum": 500000
+          },
+          "pysamx": {
+            "timing": {
+              "median": 4.552356,
+              "iqr": 1.405079,
+              "min": 4.523778,
+              "max": 5.928857,
+              "samples": [
+                4.523778,
+                4.552356,
+                5.928857
+              ]
+            },
+            "maxrss_mib": 26.78,
+            "checksum": 500000
+          },
+          "speedup": 1.284
+        },
+        "default": {
+          "pysam": {
+            "timing": {
+              "median": 12.176721,
+              "iqr": 7.407774,
+              "min": 6.408834,
+              "max": 13.816608,
+              "samples": [
+                6.408834,
+                12.176721,
+                13.816608
+              ]
+            },
+            "maxrss_mib": 29.42,
+            "checksum": 500000
+          },
+          "pysamx": {
+            "timing": {
+              "median": 2.536183,
+              "iqr": 0.166015,
+              "min": 2.492505,
+              "max": 2.65852,
+              "samples": [
+                2.536183,
+                2.65852,
+                2.492505
+              ]
+            },
+            "maxrss_mib": 42.27,
+            "checksum": 500000
+          },
+          "speedup": 4.801
+        }
+      }
+    },
+    "cram_scan_500k": {
+      "status": "ok",
+      "modes": {
+        "1": {
+          "pysam": {
+            "timing": {
+              "median": 0.562606,
+              "iqr": 0.005327,
+              "min": 0.560531,
+              "max": 0.565858,
+              "samples": [
+                0.562606,
+                0.560531,
+                0.565858
+              ]
+            },
+            "maxrss_mib": 44.89,
+            "checksum": 500000
+          },
+          "pysamx": {
+            "timing": {
+              "median": 0.515282,
+              "iqr": 0.001473,
+              "min": 0.514848,
+              "max": 0.516321,
+              "samples": [
+                0.515282,
+                0.516321,
+                0.514848
+              ]
+            },
+            "maxrss_mib": 58.39,
+            "checksum": 500000
+          },
+          "speedup": 1.092
+        },
+        "default": {
+          "pysam": {
+            "timing": {
+              "median": 0.556254,
+              "iqr": 0.008722,
+              "min": 0.552282,
+              "max": 0.561004,
+              "samples": [
+                0.561004,
+                0.552282,
+                0.556254
+              ]
+            },
+            "maxrss_mib": 59.09,
+            "checksum": 500000
+          },
+          "pysamx": {
+            "timing": {
+              "median": 0.512138,
+              "iqr": 0.005828,
+              "min": 0.511495,
+              "max": 0.517322,
+              "samples": [
+                0.517322,
+                0.512138,
+                0.511495
+              ]
+            },
+            "maxrss_mib": 61.39,
+            "checksum": 500000
+          },
+          "speedup": 1.086
+        }
+      }
+    },
+    "pileup_10kb_nobaq": {
+      "status": "ok",
+      "modes": {
+        "1": {
+          "pysam": {
+            "timing": {
+              "median": 0.007106,
+              "iqr": 0.000211,
+              "min": 0.007014,
+              "max": 0.007225,
+              "samples": [
+                0.007225,
+                0.007106,
+                0.007014
+              ]
+            },
+            "maxrss_mib": 28.56,
+            "checksum": 8931
+          },
+          "pysamx": {
+            "timing": {
+              "median": 0.009304,
+              "iqr": 0.000182,
+              "min": 0.009209,
+              "max": 0.009391,
+              "samples": [
+                0.009304,
+                0.009391,
+                0.009209
+              ]
+            },
+            "maxrss_mib": 34.83,
+            "checksum": 8931
+          },
+          "speedup": 0.764
+        },
+        "default": {
+          "pysam": {
+            "timing": {
+              "median": 0.007028,
+              "iqr": 0.000226,
+              "min": 0.006959,
+              "max": 0.007184,
+              "samples": [
+                0.007184,
+                0.007028,
+                0.006959
+              ]
+            },
+            "maxrss_mib": 28.45,
+            "checksum": 8931
+          },
+          "pysamx": {
+            "timing": {
+              "median": 0.011039,
+              "iqr": 6.6e-05,
+              "min": 0.010978,
+              "max": 0.011043,
+              "samples": [
+                0.011043,
+                0.010978,
+                0.011039
+              ]
+            },
+            "maxrss_mib": 52.34,
+            "checksum": 8931
+          },
+          "speedup": 0.637
+        }
+      }
+    },
+    "pileup_10kb_baq": {
+      "status": "ok",
+      "modes": {
+        "1": {
+          "pysam": {
+            "timing": {
+              "median": 0.084122,
+              "iqr": 0.001047,
+              "min": 0.083793,
+              "max": 0.08484,
+              "samples": [
+                0.084122,
+                0.083793,
+                0.08484
+              ]
+            },
+            "maxrss_mib": 90.42,
+            "checksum": 8931
+          },
+          "pysamx": {
+            "timing": {
+              "median": 0.070671,
+              "iqr": 0.000587,
+              "min": 0.07026,
+              "max": 0.070846,
+              "samples": [
+                0.07026,
+                0.070846,
+                0.070671
+              ]
+            },
+            "maxrss_mib": 99.48,
+            "checksum": 8931
+          },
+          "speedup": 1.19
+        },
+        "default": {
+          "pysam": {
+            "timing": {
+              "median": 0.083967,
+              "iqr": 0.000469,
+              "min": 0.083958,
+              "max": 0.084427,
+              "samples": [
+                0.084427,
+                0.083958,
+                0.083967
+              ]
+            },
+            "maxrss_mib": 90.25,
+            "checksum": 8931
+          },
+          "pysamx": {
+            "timing": {
+              "median": 0.071758,
+              "iqr": 0.001237,
+              "min": 0.071575,
+              "max": 0.072813,
+              "samples": [
+                0.071575,
+                0.072813,
+                0.071758
+              ]
+            },
+            "maxrss_mib": 113.41,
+            "checksum": 8931
+          },
+          "speedup": 1.17
+        }
+      }
+    },
+    "count_coverage_100kb": {
+      "status": "ok",
+      "modes": {
+        "1": {
+          "pysam": {
+            "timing": {
+              "median": 0.176739,
+              "iqr": 0.00235,
+              "min": 0.175783,
+              "max": 0.178133,
+              "samples": [
+                0.178133,
+                0.176739,
+                0.175783
+              ]
+            },
+            "maxrss_mib": 30.44,
+            "checksum": 2748334
+          },
+          "pysamx": {
+            "timing": {
+              "median": 0.023044,
+              "iqr": 0.000138,
+              "min": 0.022991,
+              "max": 0.023129,
+              "samples": [
+                0.023129,
+                0.023044,
+                0.022991
+              ]
+            },
+            "maxrss_mib": 31.05,
+            "checksum": 2748334
+          },
+          "speedup": 7.67
+        },
+        "default": {
+          "pysam": {
+            "timing": {
+              "median": 0.170131,
+              "iqr": 0.001316,
+              "min": 0.169995,
+              "max": 0.171311,
+              "samples": [
+                0.171311,
+                0.169995,
+                0.170131
+              ]
+            },
+            "maxrss_mib": 30.52,
+            "checksum": 2748334
+          },
+          "pysamx": {
+            "timing": {
+              "median": 0.017783,
+              "iqr": 0.000245,
+              "min": 0.017752,
+              "max": 0.017997,
+              "samples": [
+                0.017783,
+                0.017997,
+                0.017752
+              ]
+            },
+            "maxrss_mib": 41.95,
+            "checksum": 2748334
+          },
+          "speedup": 9.567
+        }
+      }
+    },
+    "faidx_10k_windows": {
+      "status": "ok",
+      "modes": {
+        "1": {
+          "pysam": {
+            "timing": {
+              "median": 0.047974,
+              "iqr": 0.002734,
+              "min": 0.047267,
+              "max": 0.05,
+              "samples": [
+                0.05,
+                0.047974,
+                0.047267
+              ]
+            },
+            "maxrss_mib": 26.95,
+            "checksum": 2500000
+          },
+          "pysamx": {
+            "timing": {
+              "median": 0.057742,
+              "iqr": 0.002434,
+              "min": 0.056472,
+              "max": 0.058906,
+              "samples": [
+                0.058906,
+                0.057742,
+                0.056472
+              ]
+            },
+            "maxrss_mib": 24.22,
+            "checksum": 2500000
+          },
+          "speedup": 0.831
+        },
+        "default": {
+          "pysam": {
+            "timing": {
+              "median": 0.047529,
+              "iqr": 0.001412,
+              "min": 0.047401,
+              "max": 0.048813,
+              "samples": [
+                0.048813,
+                0.047529,
+                0.047401
+              ]
+            },
+            "maxrss_mib": 26.97,
+            "checksum": 2500000
+          },
+          "pysamx": {
+            "timing": {
+              "median": 0.055909,
+              "iqr": 0.001447,
+              "min": 0.055605,
+              "max": 0.057052,
+              "samples": [
+                0.057052,
+                0.055909,
+                0.055605
+              ]
+            },
+            "maxrss_mib": 24.09,
+            "checksum": 2500000
+          },
+          "speedup": 0.85
+        }
+      }
+    },
+    "fastx_500k_gz": {
+      "status": "ok",
+      "modes": {
+        "1": {
+          "pysam": {
+            "timing": {
+              "median": 0.538106,
+              "iqr": 0.011519,
+              "min": 0.533738,
+              "max": 0.545257,
+              "samples": [
+                0.533738,
+                0.538106,
+                0.545257
+              ]
+            },
+            "maxrss_mib": 25.78,
+            "checksum": 500000
+          },
+          "pysamx": {
+            "timing": {
+              "median": 0.547625,
+              "iqr": 0.003677,
+              "min": 0.547609,
+              "max": 0.551286,
+              "samples": [
+                0.547609,
+                0.551286,
+                0.547625
+              ]
+            },
+            "maxrss_mib": 22.94,
+            "checksum": 500000
+          },
+          "speedup": 0.983
+        },
+        "default": {
+          "pysam": {
+            "timing": {
+              "median": 0.540378,
+              "iqr": 0.006828,
+              "min": 0.53385,
+              "max": 0.540679,
+              "samples": [
+                0.53385,
+                0.540378,
+                0.540679
+              ]
+            },
+            "maxrss_mib": 25.7,
+            "checksum": 500000
+          },
+          "pysamx": {
+            "timing": {
+              "median": 0.54479,
+              "iqr": 0.00712,
+              "min": 0.541423,
+              "max": 0.548543,
+              "samples": [
+                0.541423,
+                0.548543,
+                0.54479
+              ]
+            },
+            "maxrss_mib": 22.83,
+            "checksum": 500000
+          },
+          "speedup": 0.992
+        }
+      }
+    },
+    "cli_flagstat_2m": {
+      "status": "ok",
+      "modes": {
+        "1": {
+          "pysam": {
+            "timing": {
+              "median": 0.917952,
+              "iqr": 0.006542,
+              "min": 0.913949,
+              "max": 0.920491,
+              "samples": [
+                0.917952,
+                0.920491,
+                0.913949
+              ]
+            },
+            "maxrss_mib": 27.16,
+            "checksum": 520
+          },
+          "pysamx": {
+            "timing": {
+              "median": 0.761829,
+              "iqr": 0.001916,
+              "min": 0.76142,
+              "max": 0.763336,
+              "samples": [
+                0.761829,
+                0.763336,
+                0.76142
+              ]
+            },
+            "maxrss_mib": 22.44,
+            "checksum": 520
+          },
+          "speedup": 1.205
+        },
+        "default": {
+          "pysam": {
+            "timing": {
+              "median": 0.961669,
+              "iqr": 0.002361,
+              "min": 0.961294,
+              "max": 0.963655,
+              "samples": [
+                0.963655,
+                0.961294,
+                0.961669
+              ]
+            },
+            "maxrss_mib": 26.47,
+            "checksum": 520
+          },
+          "pysamx": {
+            "timing": {
+              "median": 0.257159,
+              "iqr": 0.00129,
+              "min": 0.256854,
+              "max": 0.258143,
+              "samples": [
+                0.257159,
+                0.256854,
+                0.258143
+              ]
+            },
+            "maxrss_mib": 22.41,
+            "checksum": 520
+          },
+          "speedup": 3.74
+        }
+      }
+    },
+    "import_time": {
+      "status": "ok",
+      "modes": {
+        "default": {
+          "pysam": {
+            "timing": {
+              "median": 0.019316,
+              "iqr": 0.000916,
+              "min": 0.018641,
+              "max": 0.019558,
+              "samples": [
+                0.018641,
+                0.019316,
+                0.019558
+              ]
+            },
+            "maxrss_mib": 23.36,
+            "checksum": 3
+          },
+          "pysamx": {
+            "timing": {
+              "median": 0.010571,
+              "iqr": 0.000308,
+              "min": 0.010462,
+              "max": 0.01077,
+              "samples": [
+                0.010571,
+                0.010462,
+                0.01077
+              ]
+            },
+            "maxrss_mib": 20.7,
+            "checksum": 3
+          },
+          "speedup": 1.827
+        }
+      }
+    }
+  },
+  "track_b": {
+    "filtered_scan": {
+      "status": "ok",
+      "fast": {
+        "median": 0.359736,
+        "iqr": 0.013095,
+        "min": 0.35665,
+        "max": 0.369745,
+        "samples": [
+          0.359736,
+          0.369745,
+          0.35665
+        ]
+      },
+      "baseline": {
+        "median": 0.401876,
+        "iqr": 0.020644,
+        "min": 0.400783,
+        "max": 0.421427,
+        "samples": [
+          0.421427,
+          0.400783,
+          0.401876
+        ]
+      },
+      "speedup": 1.12,
+      "n_fast": 1858822,
+      "n_baseline": 1858822
+    },
+    "bam_to_polars": {
+      "status": "ok",
+      "fast": {
+        "median": 0.007548,
+        "iqr": 9.3e-05,
+        "min": 0.007496,
+        "max": 0.00759,
+        "samples": [
+          0.007548,
+          0.00759,
+          0.007496
+        ]
+      },
+      "baseline": {
+        "median": 0.011498,
+        "iqr": 0.002332,
+        "min": 0.011313,
+        "max": 0.013645,
+        "samples": [
+          0.013645,
+          0.011498,
+          0.011313
+        ]
+      },
+      "speedup": 1.52,
+      "n_fast": 21079,
+      "n_baseline": 21079
+    },
+    "coverage_numpy": {
+      "status": "ok",
+      "fast": {
+        "median": 0.009989,
+        "iqr": 0.000294,
+        "min": 0.009863,
+        "max": 0.010157,
+        "samples": [
+          0.010157,
+          0.009989,
+          0.009863
+        ]
+      },
+      "baseline": {
+        "median": 0.018116,
+        "iqr": 0.000293,
+        "min": 0.017934,
+        "max": 0.018227,
+        "samples": [
+          0.018227,
+          0.018116,
+          0.017934
+        ]
+      },
+      "speedup": 1.81,
+      "n_fast": 2748334,
+      "n_baseline": 2748334
+    },
+    "multi_region_bed": {
+      "status": "ok",
+      "fast": {
+        "median": 0.453495,
+        "iqr": 0.066199,
+        "min": 0.431599,
+        "max": 0.497798,
+        "samples": [
+          0.497798,
+          0.453495,
+          0.431599
+        ]
+      },
+      "baseline": {
+        "median": 32.728436,
+        "iqr": 6.161276,
+        "min": 29.483392,
+        "max": 35.644667,
+        "samples": [
+          32.728436,
+          35.644667,
+          29.483392
+        ]
+      },
+      "speedup": 72.17,
+      "n_fast": 1614757,
+      "n_baseline": 2222237
+    },
+    "ft314_scaling": {
+      "status": "ok",
+      "gil_enabled": false,
+      "threads": {
+        "1": {
+          "elapsed_s": 0.142077,
+          "reads": 197243,
+          "scaling": 1.0
+        },
+        "2": {
+          "elapsed_s": 0.089943,
+          "reads": 197243,
+          "scaling": 1.58
+        },
+        "4": {
+          "elapsed_s": 0.04484,
+          "reads": 197243,
+          "scaling": 3.17
+        },
+        "8": {
+          "elapsed_s": 0.04249,
+          "reads": 197243,
+          "scaling": 3.34
+        }
+      }
+    }
+  }
+}

@@ -45,3 +45,11 @@
 | `coverage_numpy` | ok | 34.3 ms | 19.1 ms | **1.80×** |
 | `multi_region_bed` | ok | 42.871 s | 1.211 s | **35.40×** |
 | `ft314_scaling` | ok (gil=False) | — | — | 1t=0.187s (1.0×), 2t=0.100s (1.87×), 4t=0.058s (3.24×), 8t=0.056s (3.32×) |
+
+## Cross-Platform Verification
+
+| Platform | Arch / Python | Rust tests | Pytest | 3.14t | Parity Hash | Native Bench |
+|---|---|---:|---:|---|---|---|
+| `linux` | x86_64 / Py 3.12.16 | pass | 102 passed | 64 passed (gil=False) | match | scan=488ms (5.56×), cov=34.1ms (9.54×) |
+| `macos` | arm64 / Py 3.12.9 | pass | 100 passed | 62 passed (gil=False) | match | scan=353ms (5.85×), cov=17.8ms (9.57×) |
+| `windows` | AMD64 / Py 3.12.16 | pass | 100 passed | 62 passed (gil=False) | match | scan=790ms, cov=49.2ms |
