@@ -147,9 +147,11 @@ impl CoverageAccumulator {
         let n_cigar = usize::from(u16::from_le_bytes([buf[12], buf[13]]));
         let l_qseq = raw.l_qseq();
         let seq_start = 32 + l_qname + 4 * n_cigar;
-        let seq_packed = buf.get(seq_start..seq_start + l_qseq.div_ceil(2)).unwrap_or(&[]);
+        let seq_packed = buf
+            .get(seq_start..seq_start + l_qseq.div_ceil(2))
+            .unwrap_or(&[]);
 
-        for chunk in cigar.chunks_exact(4) {
+        for chunk in cigar.as_chunks::<4>().0 {
             let cw = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let op = cw & 0xf;
             let len = (cw >> 4) as usize;
@@ -162,12 +164,12 @@ impl CoverageAccumulator {
                             let q_ok = if self.quality_threshold == 0 {
                                 true
                             } else {
-                                quals.get(qp).is_some_and(|&qv| qv >= self.quality_threshold)
+                                quals
+                                    .get(qp)
+                                    .is_some_and(|&qv| qv >= self.quality_threshold)
                             };
-                            if q_ok {
-                                if let Some(row) = base_row_acgt(raw_seqi(seq_packed, qp)) {
-                                    self.matrix.inc(row, (rp - self.beg) as usize);
-                                }
+                            if q_ok && let Some(row) = base_row_acgt(raw_seqi(seq_packed, qp)) {
+                                self.matrix.inc(row, (rp - self.beg) as usize);
                             }
                         }
                     }
@@ -202,12 +204,12 @@ impl CoverageAccumulator {
                             let q_ok = if self.quality_threshold == 0 {
                                 true
                             } else {
-                                quals.get(qp).is_some_and(|&qv| qv >= self.quality_threshold)
+                                quals
+                                    .get(qp)
+                                    .is_some_and(|&qv| qv >= self.quality_threshold)
                             };
-                            if q_ok {
-                                if let Some(row) = base_row_acgt(bam.seqi(qp)) {
-                                    self.matrix.inc(row, (rp - self.beg) as usize);
-                                }
+                            if q_ok && let Some(row) = base_row_acgt(bam.seqi(qp)) {
+                                self.matrix.inc(row, (rp - self.beg) as usize);
                             }
                         }
                     }
@@ -274,9 +276,11 @@ impl PileupMatrixAccumulator {
         let n_cigar = usize::from(u16::from_le_bytes([buf[12], buf[13]]));
         let l_qseq = raw.l_qseq();
         let seq_start = 32 + l_qname + 4 * n_cigar;
-        let seq_packed = buf.get(seq_start..seq_start + l_qseq.div_ceil(2)).unwrap_or(&[]);
+        let seq_packed = buf
+            .get(seq_start..seq_start + l_qseq.div_ceil(2))
+            .unwrap_or(&[]);
 
-        for chunk in cigar.chunks_exact(4) {
+        for chunk in cigar.as_chunks::<4>().0 {
             let cw = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let op = cw & 0xf;
             let len = (cw >> 4) as usize;
@@ -406,7 +410,7 @@ mod tests {
     #[test]
     fn coverage_and_pileup_counts_match() {
         // 2M 1D 2M over ACGT starting at pos 10: pos 10=A, 11=C, 12=DEL, 13=G, 14=T
-        let cigar = [(2u32 << 4) | 0, (1u32 << 4) | 2, (2u32 << 4) | 0];
+        let cigar = [(2u32 << 4), (1u32 << 4) | 2, (2u32 << 4)];
         let raw = make_bam(10, 30, 0, &cigar, b"ACGT", &[30, 10, 40, 25]);
         let mut cov = CoverageAccumulator::new(10, 15, 15, 0x704);
         cov.push_raw(&raw).unwrap();

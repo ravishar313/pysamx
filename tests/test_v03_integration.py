@@ -220,9 +220,11 @@ def test_upstream_compat_helpers(tmp_path: Path) -> None:
     assert pysamx.array_to_qualitystring(qarr) == "IIHH"
     assert pysamx.reverse_complement("ACGTN") == "NACGT"
 
-    # 4. FastqProxy construction & pickle roundtrip + FastqFile alias
+    # 4. FastxRecord construction & pickle roundtrip + FastqProxy direct-init guard + FastqFile alias
     assert pysamx.FastqFile is pysamx.FastxFile
-    entry = pysamx.FastqProxy("read1", "ACGT", "comment", "IIII")
+    with pytest.raises(ValueError):
+        pysamx.FastqProxy()
+    entry = pysamx.FastxRecord("read1", "ACGT", "comment", "IIII")
     restored = pickle.loads(pickle.dumps(entry))
     assert (restored.name, restored.sequence, restored.comment, restored.quality) == (
         "read1",
@@ -255,7 +257,8 @@ def test_upstream_compat_helpers(tmp_path: Path) -> None:
     with pysamx.VariantFile(vcf_path, "w", header=vh) as vf:
         assert not vf.is_remote
         assert vh.version.startswith("VCFv")
-        assert vh.version.endswith(vf.version)
+        assert isinstance(vf.version, tuple) and len(vf.version) == 2
+        assert vh.version == f"VCFv{vf.version[0]}.{vf.version[1]}"
 
 
 def test_cross_platform_unicode_spaces_and_crlf(tmp_path: Path) -> None:

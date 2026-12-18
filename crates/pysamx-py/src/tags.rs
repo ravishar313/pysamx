@@ -12,11 +12,13 @@ use samx_core::sort::record::{aux_get, skip_aux};
 static ARRAY_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
 pub(crate) fn array_type(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
-    ARRAY_TYPE.get_or_try_init(py, || {
-        let mod_ = py.import("array")?;
-        let cls = mod_.getattr("array")?.cast_into::<PyType>()?;
-        Ok(cls.unbind())
-    }).map(|t| t.bind(py))
+    ARRAY_TYPE
+        .get_or_try_init(py, || {
+            let mod_ = py.import("array")?;
+            let cls = mod_.getattr("array")?.cast_into::<PyType>()?;
+            Ok(cls.unbind())
+        })
+        .map(|t| t.bind(py))
 }
 
 /// Construct a Python `array.array(typecode)` populated from raw little-endian bytes.
@@ -68,8 +70,8 @@ fn typecode_to_b_subtype(tc: &str) -> Option<u8> {
         "B" => Some(b'C'),
         "h" => Some(b's'),
         "H" => Some(b'S'),
-        "i" | "l" => Some(b'i'),
-        "I" | "L" => Some(b'I'),
+        "i" => Some(b'i'),
+        "I" => Some(b'I'),
         "f" => Some(b'f'),
         _ => None,
     }
@@ -259,35 +261,31 @@ pub(crate) fn format_aux_sam(tag: &[u8; 2], v: &[u8]) -> PyResult<String> {
                     }
                 }
                 b's' => {
-                    for ch in body[..n * 2].chunks_exact(2) {
+                    for ch in body[..n * 2].as_chunks::<2>().0 {
                         out.push(',');
                         out.push_str(&i16::from_le_bytes([ch[0], ch[1]]).to_string());
                     }
                 }
                 b'S' => {
-                    for ch in body[..n * 2].chunks_exact(2) {
+                    for ch in body[..n * 2].as_chunks::<2>().0 {
                         out.push(',');
                         out.push_str(&u16::from_le_bytes([ch[0], ch[1]]).to_string());
                     }
                 }
                 b'i' => {
-                    for ch in body[..n * 4].chunks_exact(4) {
+                    for ch in body[..n * 4].as_chunks::<4>().0 {
                         out.push(',');
-                        out.push_str(
-                            &i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]).to_string(),
-                        );
+                        out.push_str(&i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]).to_string());
                     }
                 }
                 b'I' => {
-                    for ch in body[..n * 4].chunks_exact(4) {
+                    for ch in body[..n * 4].as_chunks::<4>().0 {
                         out.push(',');
-                        out.push_str(
-                            &u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]).to_string(),
-                        );
+                        out.push_str(&u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]).to_string());
                     }
                 }
                 b'f' => {
-                    for ch in body[..n * 4].chunks_exact(4) {
+                    for ch in body[..n * 4].as_chunks::<4>().0 {
                         let fv = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
                         out.push(',');
                         out.push_str(&format_sam_float(fv));
@@ -324,7 +322,7 @@ fn format_sam_float(v: f32) -> String {
     if !v.is_finite() {
         return format!("{v}");
     }
-    let raw = if abs >= 1e-4 && abs < 1e6 {
+    let raw = if (1e-4..1e6).contains(&abs) {
         format!("{v:.6}")
     } else {
         format!("{v:.5e}")
@@ -379,7 +377,7 @@ fn encode_b_array(
             PyValueError::new_err(format!("unsupported array typecode for BAM tag: {tc:?}"))
         })?;
         let target_sub = explicit_subtype.unwrap_or(native_sub);
-        if target_sub == native_sub && !matches!(tc.as_str(), "l" | "L") {
+        if target_sub == native_sub {
             let len: usize = value.len()?;
             let raw_bytes: Vec<u8> = value.call_method0("tobytes")?.extract()?;
             let mut out = Vec::with_capacity(5 + raw_bytes.len());
@@ -388,7 +386,7 @@ fn encode_b_array(
             out.extend_from_slice(&raw_bytes);
             return Ok(out);
         }
-        // Fall through to element-wise conversion if subtype differs or `l`/`L` on LP64.
+        // Fall through to element-wise conversion if subtype differs.
         let items: Vec<Bound<'_, PyAny>> = value.try_iter()?.collect::<PyResult<_>>()?;
         return encode_b_elements(&items, target_sub);
     }
@@ -495,6 +493,25 @@ fn encode_b_elements(items: &[Bound<'_, PyAny>], subtype: u8) -> PyResult<Vec<u8
     Ok(out)
 }
 
+/// Extract an integer from `value`, truncating Python `float` values to match pysam's
+/// `set_tag(tag, float_val, value_type='i')` behavior.
+fn extract_int_coerce<T: TryFrom<i64>>(value: &Bound<'_, PyAny>) -> PyResult<T> {
+    let iv: i64 = if value.is_instance_of::<PyFloat>() {
+        let f: f64 = value.extract()?;
+        if !f.is_finite() {
+            return Err(PyValueError::new_err(
+                "cannot convert non-finite float to integer tag",
+            ));
+        }
+        f as i64
+    } else {
+        value.extract()?
+    };
+    T::try_from(iv).map_err(|_| {
+        PyValueError::new_err(format!("integer value {iv} out of range for BAM aux tag"))
+    })
+}
+
 /// Encode `(value, value_type)` into `(bam_type_byte, payload_bytes)`.
 pub(crate) fn encode_aux_value(
     py: Python<'_>,
@@ -504,7 +521,7 @@ pub(crate) fn encode_aux_value(
     if let Some(vt) = value_type {
         let vb = vt.as_bytes();
         match vb {
-            [b'A'] => {
+            [b'A'] | [b'a'] => {
                 let s: String = if value.is_instance_of::<PyBytes>() {
                     String::from_utf8_lossy(value.cast::<PyBytes>()?.as_bytes()).into_owned()
                 } else {
@@ -518,27 +535,27 @@ pub(crate) fn encode_aux_value(
                 Ok((b'A', vec![s.as_bytes()[0]]))
             }
             [b'c'] => {
-                let v: i8 = value.extract()?;
+                let v: i8 = extract_int_coerce(value)?;
                 Ok((b'c', vec![v as u8]))
             }
             [b'C'] => {
-                let v: u8 = value.extract()?;
+                let v: u8 = extract_int_coerce(value)?;
                 Ok((b'C', vec![v]))
             }
             [b's'] => {
-                let v: i16 = value.extract()?;
+                let v: i16 = extract_int_coerce(value)?;
                 Ok((b's', v.to_le_bytes().to_vec()))
             }
             [b'S'] => {
-                let v: u16 = value.extract()?;
+                let v: u16 = extract_int_coerce(value)?;
                 Ok((b'S', v.to_le_bytes().to_vec()))
             }
             [b'i'] => {
-                let v: i32 = value.extract()?;
+                let v: i32 = extract_int_coerce(value)?;
                 Ok((b'i', v.to_le_bytes().to_vec()))
             }
             [b'I'] => {
-                let v: u32 = value.extract()?;
+                let v: u32 = extract_int_coerce(value)?;
                 Ok((b'I', v.to_le_bytes().to_vec()))
             }
             [b'f'] => {
@@ -569,9 +586,7 @@ pub(crate) fn encode_aux_value(
                 let payload = encode_b_array(py, value, Some(*sub))?;
                 Ok((b'B', payload))
             }
-            _ => Err(PyValueError::new_err(format!(
-                "invalid value_type: {vt:?}"
-            ))),
+            _ => Err(PyValueError::new_err(format!("invalid value_type: {vt:?}"))),
         }
     } else if value.is_instance_of::<PyBool>() {
         let v: bool = value.extract()?;
@@ -658,18 +673,14 @@ pub(crate) fn set_tag(
     Ok(())
 }
 
-pub(crate) fn get_tags(
-    py: Python<'_>,
-    bam: &Bam,
-    with_value_type: bool,
-) -> PyResult<Py<PyList>> {
+pub(crate) fn get_tags(py: Python<'_>, bam: &Bam, with_value_type: bool) -> PyResult<Py<PyList>> {
     let aux = bam.aux();
     let out = PyList::empty(py);
     let mut s = 0usize;
     while aux.len().saturating_sub(s) >= 3 {
         let tag_str = format!("{}{}", aux[s] as char, aux[s + 1] as char);
-        let end = skip_aux(aux, s + 2)
-            .ok_or_else(|| PyValueError::new_err("corrupted aux data"))?;
+        let end =
+            skip_aux(aux, s + 2).ok_or_else(|| PyValueError::new_err("corrupted aux data"))?;
         let (val, typ) = decode_aux_value(py, &aux[s + 2..end])?;
         if with_value_type {
             // Match pysam 0.24.1: `get_tags(with_value_type=True)` reports `"B"` for array tags,
@@ -688,16 +699,15 @@ pub(crate) fn get_tags(
     Ok(out.unbind())
 }
 
-pub(crate) fn set_tags(
-    py: Python<'_>,
-    bam: &mut Bam,
-    tags: &Bound<'_, PyAny>,
-) -> PyResult<()> {
+pub(crate) fn set_tags(py: Python<'_>, bam: &mut Bam, tags: &Bound<'_, PyAny>) -> PyResult<()> {
     // Clear existing aux bytes first, matching pysam's `set_tags`.
     let aux_len = bam.aux().len();
     if aux_len > 0 {
         let new_len = bam.data.len() - aux_len;
         bam.data.truncate(new_len);
+    }
+    if tags.is_none() {
+        return Ok(());
     }
     for entry in tags.try_iter()? {
         let entry = entry?;
@@ -732,8 +742,8 @@ pub(crate) fn all_aux_sam_fields(bam: &Bam) -> PyResult<Vec<String>> {
     let mut s = 0usize;
     while aux.len().saturating_sub(s) >= 3 {
         let tag = [aux[s], aux[s + 1]];
-        let end = skip_aux(aux, s + 2)
-            .ok_or_else(|| PyValueError::new_err("corrupted aux data"))?;
+        let end =
+            skip_aux(aux, s + 2).ok_or_else(|| PyValueError::new_err("corrupted aux data"))?;
         out.push(format_aux_sam(&tag, &aux[s + 2..end])?);
         s = end;
     }

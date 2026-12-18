@@ -32,7 +32,15 @@ classifiers = [
 ]
 dependencies = []
 
+[project.urls]
+Homepage = "https://github.com/ravishar313/pysamx"
+Repository = "https://github.com/ravishar313/pysamx"
+Issues = "https://github.com/ravishar313/pysamx/issues"
+
 [project.optional-dependencies]
+cli = [
+  "samx>=0.2.0",
+]
 dev = [
   "pytest>=8.0",
   "hypothesis>=6.100",

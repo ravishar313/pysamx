@@ -23,7 +23,6 @@ strip = true
 samx-core = { git = "https://github.com/ravishar313/samx.git", rev = "1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c" }
 noodles = { version = "0.121.0", features = ["sam", "bam", "cram", "bgzf", "core", "csi", "fasta", "fastq", "tabix", "vcf", "bcf", "bed", "gff", "gtf"] }
 pyo3 = "0.30.1"
-anyhow = "1.0"
 memchr = "2.8"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 libdeflate-sys = "1.27.1"

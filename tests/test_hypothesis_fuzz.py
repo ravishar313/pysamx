@@ -170,7 +170,15 @@ def _assert_segments_equivalent(
     assert actual.mapping_quality == expected.mapping_quality
     assert actual.cigartuples == expected.cigartuples
     assert actual.query_sequence == expected.query_sequence
-    assert actual.query_qualities == expected.query_qualities
+    # SAM spec ambiguity: a 1-bp read with Phred 9 (`chr(9+33) == '*'`) serializes as
+    # `QUAL=*` in SAM text, which every SAM parser (including htslib/pysam) reads as missing.
+    if not (
+        sam_text
+        and expected.query_sequence is not None
+        and len(expected.query_sequence) == 1
+        and expected.query_qualities == array.array("B", [9])
+    ):
+        assert actual.query_qualities == expected.query_qualities
     assert actual.next_reference_id == expected.next_reference_id
     assert actual.next_reference_start == expected.next_reference_start
     assert actual.template_length == expected.template_length

@@ -292,12 +292,12 @@ fn parse_mode(mode: &str) -> PyResult<BgzfMode> {
         "w" | "wb" => Ok(BgzfMode::Write(-1)),
         _ => {
             let rest = mode.strip_prefix("wb").or_else(|| mode.strip_prefix('w'));
-            if let Some(digit) = rest {
-                if digit.len() == 1 {
-                    let b = digit.as_bytes()[0];
-                    if b.is_ascii_digit() {
-                        return Ok(BgzfMode::Write(i32::from(b - b'0')));
-                    }
+            if let Some(digit) = rest
+                && digit.len() == 1
+            {
+                let b = digit.as_bytes()[0];
+                if b.is_ascii_digit() {
+                    return Ok(BgzfMode::Write(i32::from(b - b'0')));
                 }
             }
             Err(PyValueError::new_err(format!("invalid mode: {mode:?}")))
@@ -319,10 +319,10 @@ enum BgzfInner {
 
 impl Drop for BgzfInner {
     fn drop(&mut self) {
-        if let BgzfInner::Write { writer, .. } = self {
-            if let Some(w) = writer.take() {
-                let _ = w.finish();
-            }
+        if let BgzfInner::Write { writer, .. } = self
+            && let Some(w) = writer.take()
+        {
+            let _ = w.finish();
         }
     }
 }
@@ -488,7 +488,9 @@ impl PyBGZFile {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let state = guard.as_mut().ok_or_else(closed_err)?;
         let BgzfInner::Read { reader, .. } = state else {
-            return Err(PyOSError::new_err("seek not supported on write-only BGZFile"));
+            return Err(PyOSError::new_err(
+                "seek not supported on write-only BGZFile",
+            ));
         };
         reader.seek_virtual(offset).map_err(io_err)?;
         Ok(0)
@@ -521,10 +523,10 @@ impl PyBGZFile {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.take()
         };
-        if let Some(BgzfInner::Write { ref mut writer, .. }) = state {
-            if let Some(w) = writer.take() {
-                w.finish().map_err(io_err)?;
-            }
+        if let Some(BgzfInner::Write { ref mut writer, .. }) = state
+            && let Some(w) = writer.take()
+        {
+            w.finish().map_err(io_err)?;
         }
         Ok(())
     }

@@ -51,6 +51,27 @@ def _stringify_arg(arg: Any) -> str:
     return str(arg)
 
 
+_INDEX_VALUE_FLAGS = frozenset(
+    ("-m", "--min-shift", "-o", "--output", "--output-file", "-@", "--threads")
+)
+
+
+def _check_index_input_exists(str_args: list[str]) -> None:
+    """Match pysam's `libcutils._pysam_dispatch` pre-check for `samtools index`."""
+    skip_next = False
+    for arg in str_args:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg.startswith("-"):
+            if arg in _INDEX_VALUE_FLAGS:
+                skip_next = True
+            continue
+        if "://" not in arg and arg != "-" and not os.path.exists(arg):
+            raise OSError(f"No such file or directory: '{arg}'")
+        break
+
+
 def _run_samtools(
     cli_name: str,
     args: tuple[Any, ...],
@@ -58,9 +79,15 @@ def _run_samtools(
     catch_stdout: bool = True,
     save_stdout: str | os.PathLike[str] | None = None,
     split_lines: bool = False,
+    raw: bool = False,
 ) -> str | bytes | list[str] | None:
+    del raw  # No output parsers are attached; stdout is always returned raw.
+    str_args = [_stringify_arg(a) for a in args]
+    if cli_name == "index" and str_args:
+        _check_index_input_exists(str_args)
+
     bin_path = find_samx_binary()
-    cmd = [bin_path, cli_name, *(_stringify_arg(a) for a in args)]
+    cmd = [bin_path, cli_name, *str_args]
 
     if save_stdout is not None:
         out_path = os.fspath(save_stdout)
@@ -126,6 +153,7 @@ def _make_command(py_name: str, cli_name: str) -> Callable[..., Any]:
         catch_stdout: bool = True,
         save_stdout: str | os.PathLike[str] | None = None,
         split_lines: bool = False,
+        raw: bool = False,
     ) -> str | bytes | list[str] | None:
         return _run_samtools(
             cli_name,
@@ -133,6 +161,7 @@ def _make_command(py_name: str, cli_name: str) -> Callable[..., Any]:
             catch_stdout=catch_stdout,
             save_stdout=save_stdout,
             split_lines=split_lines,
+            raw=raw,
         )
 
     _cmd.__name__ = py_name

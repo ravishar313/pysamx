@@ -1,0 +1,159 @@
+name: PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish built wheels and sdist to PyPI (requires Trusted Publisher configured for environment `pypi`)
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64
+            runner: ubuntu-22.04
+            manylinux: 2_28
+          - target: aarch64
+            runner: ubuntu-22.04-arm
+            manylinux: 2_28
+          - target: x86_64
+            runner: ubuntu-22.04
+            manylinux: musllinux_1_2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build wheels (CPython 3.9–3.14 + 3.13t/3.14t)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist -i python3.9 python3.10 python3.11 python3.12 python3.13 python3.14
+          manylinux: ${{ matrix.manylinux }}
+      - name: Build free-threaded wheels (3.13t, 3.14t)
+        if: matrix.manylinux != 'musllinux_1_2'
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist -i python3.13t python3.14t
+          manylinux: ${{ matrix.manylinux }}
+      - name: Smoke-test wheel
+        if: matrix.manylinux != 'musllinux_1_2'
+        run: |
+          python -m venv /tmp/venv
+          /tmp/venv/bin/pip install --no-deps dist/*cp312-*.whl
+          /tmp/venv/bin/python -c "import pysamx; print(pysamx.__version__, pysamx.AlignedSegment)"
+      - name: Upload wheels
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux-${{ matrix.target }}-${{ matrix.manylinux }}
+          path: dist/*.whl
+
+  macos:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14", "3.14t"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build arm64 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: aarch64-apple-darwin
+          args: --release --out dist --interpreter python
+      - name: Build x86_64 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x86_64-apple-darwin
+          args: --release --out dist --interpreter python
+      - name: Smoke-test arm64 wheel
+        run: |
+          python -m venv /tmp/venv
+          /tmp/venv/bin/pip install --no-deps dist/*arm64*.whl
+          /tmp/venv/bin/python -c "import pysamx; print(pysamx.__version__, pysamx.AlignedSegment)"
+      - name: Upload wheels
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-${{ matrix.python-version }}
+          path: dist/*.whl
+
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14", "3.14t"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Build x64 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x64
+          args: --release --out dist --interpreter python
+      - name: Smoke-test wheel
+        shell: pwsh
+        run: |
+          python -m venv C:\venv
+          $whl = (Get-ChildItem dist\*.whl)[0].FullName
+          C:\venv\Scripts\pip.exe install --no-deps $whl
+          C:\venv\Scripts\python.exe -c "import pysamx; print(pysamx.__version__, pysamx.AlignedSegment)"
+      - name: Upload wheels
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-windows-${{ matrix.python-version }}
+          path: dist/*.whl
+
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - name: Upload sdist
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-sdist
+          path: dist/*.tar.gz
+
+  publish:
+    name: Publish to PyPI
+    if: inputs.publish == true
+    needs: [linux, macos, windows, sdist]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - name: Download all distributions
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+      - name: List distributions
+        run: ls -lh dist/
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

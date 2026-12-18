@@ -1,5 +1,5 @@
 {
-  "timestamp_utc": "2026-12-18T22:02:34.481361+00:00",
+  "timestamp_utc": "2026-12-18T23:07:21.145898+00:00",
   "dataset_tier": "large",
   "cpuset": null,
   "track_a": {
@@ -53,18 +53,18 @@
     },
     "pileup_10kb_nobaq": {
       "1": {
-        "pysamx_mib": 0.0
+        "pysamx_mib": 19.76
       },
       "default": {
-        "pysamx_mib": 0.0
+        "pysamx_mib": 26.34
       }
     },
     "pileup_10kb_baq": {
       "1": {
-        "pysamx_mib": 91.86
+        "pysamx_mib": 82.38
       },
       "default": {
-        "pysamx_mib": 0.0
+        "pysamx_mib": 89.15
       }
     },
     "count_coverage_100kb": {

@@ -4,7 +4,7 @@
 //! and guard mutable handle state behind `Mutex<Option<...>>`, raising clean
 //! `ValueError("I/O operation on closed file")` on closed handles instead of panicking.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,8 @@ use noodles::csi::BinningIndex;
 use noodles::sam::alignment::RecordBuf;
 use noodles::{bgzf, cram, sam};
 use pyo3::exceptions::{
-    PyAttributeError, PyFileNotFoundError, PyKeyError, PyTypeError, PyValueError,
+    PyAttributeError, PyFileNotFoundError, PyIndexError, PyKeyError, PyOSError, PyTypeError,
+    PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyBytes, PyDict, PyList, PyTuple};
@@ -22,9 +23,7 @@ use pysamx_core::io_bridge::{SeekableInput, SharedBuffer, StreamFormat};
 use samx_core::cram_write::CramOptions;
 use samx_core::header::Header;
 use samx_core::io::{AlignmentWriter, OutFormat, ReaderOptions, WriterOptions};
-use samx_core::pileup::bam::{
-    BAM_CDEL, BAM_CDIFF, BAM_CEQUAL, BAM_CMATCH, BAM_CREF_SKIP, Bam,
-};
+use samx_core::pileup::bam::{BAM_CDEL, BAM_CDIFF, BAM_CEQUAL, BAM_CMATCH, BAM_CREF_SKIP, Bam};
 use samx_core::raw::cram::CramRaw;
 use samx_core::rawbam::{RawBamQuery, RawBamReader, load_index as load_bam_index, query_chunks};
 use samx_core::region::{IndexedReader, Region, find_index, parse as parse_region};
@@ -37,9 +36,57 @@ const CLOSED_ERR: &str = "I/O operation on closed file";
 /// Flags filtered by `read_callback="all"` in pysam (`FUNMAP | FSECONDARY | FQCFAIL | FDUP`).
 const PYSAM_ALL_FILTER_MASK: u16 = 0x704;
 const POS_MAX_U64: u64 = i64::MAX as u64;
+const MAX_REMOTE_BAM_BYTES: u64 = 256 << 20;
 
 fn closed_err() -> PyErr {
     PyValueError::new_err(CLOSED_ERR)
+}
+
+/// Map mid-stream BAM/CRAM/SAM read errors to `OSError` (`IOError`), matching pysam's
+/// `TestTruncatedBAM` and `TestCorruptBAM` expectations.
+fn stream_io_err(e: io::Error) -> PyErr {
+    match e.kind() {
+        io::ErrorKind::NotFound => PyFileNotFoundError::new_err(e.to_string()),
+        _ => PyOSError::new_err(e.to_string()),
+    }
+}
+
+fn is_non_seekable_remote_err(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::Unsupported
+        || e.to_string().contains("not seekable")
+        || e.to_string().contains("Range")
+}
+
+fn extract_coord(obj: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<Option<i64>> {
+    let Some(obj) = obj else {
+        return Ok(None);
+    };
+    if obj.is_none() {
+        return Ok(None);
+    }
+    let val: i128 = obj
+        .extract()
+        .map_err(|_| PyValueError::new_err(format!("{name} out of range")))?;
+    if val < i64::from(i32::MIN) as i128 || val > i64::from(i32::MAX) as i128 {
+        return Err(PyValueError::new_err(format!(
+            "{name} ({val}) out of range"
+        )));
+    }
+    Ok(Some(val as i64))
+}
+
+fn has_bgzf_eof_block(path: &str) -> io::Result<bool> {
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    if len < samx_core::faidx::bgzf::EOF_BLOCK.len() as u64 {
+        return Ok(false);
+    }
+    f.seek(SeekFrom::End(
+        -(samx_core::faidx::bgzf::EOF_BLOCK.len() as i64),
+    ))?;
+    let mut tail = [0u8; 28];
+    f.read_exact(&mut tail)?;
+    Ok(tail == samx_core::faidx::bgzf::EOF_BLOCK)
 }
 
 fn default_threads(explicit: Option<usize>) -> usize {
@@ -202,7 +249,9 @@ enum Target {
 fn dup_fd_to_file(py: Python<'_>, fd: i32) -> PyResult<std::fs::File> {
     use std::os::unix::io::{FromRawFd, RawFd};
     if fd < 0 {
-        return Err(PyValueError::new_err(format!("invalid file descriptor: {fd}")));
+        return Err(PyValueError::new_err(format!(
+            "invalid file descriptor: {fd}"
+        )));
     }
     let dup_fd: RawFd = py.import("os")?.call_method1("dup", (fd,))?.extract()?;
     // SAFETY: `os.dup` returned a newly allocated, owned file descriptor.
@@ -226,7 +275,8 @@ fn extract_target(py: Python<'_>, obj: &Bound<'_, PyAny>, is_write: bool) -> PyR
         return Ok(Target::Path(s));
     }
     // Check os.PathLike (`pathlib.Path`) directly without importing `os` on every call.
-    if let Ok(fspath) = obj.call_method0("__fspath__") {
+    if obj.hasattr("__fspath__")? {
+        let fspath = obj.call_method0("__fspath__")?;
         if let Ok(s) = fspath.extract::<String>() {
             return Ok(Target::Path(s));
         }
@@ -238,10 +288,10 @@ fn extract_target(py: Python<'_>, obj: &Bound<'_, PyAny>, is_write: bool) -> PyR
     }
     // Integer OS file descriptor (e.g. `os.open(...)` or `fh.fileno()`).
     #[cfg(unix)]
-    if !obj.is_instance_of::<pyo3::types::PyBool>() {
-        if let Ok(fd) = obj.extract::<i32>() {
-            return Ok(Target::Fd(dup_fd_to_file(py, fd)?));
-        }
+    if !obj.is_instance_of::<pyo3::types::PyBool>()
+        && let Ok(fd) = obj.extract::<i32>()
+    {
+        return Ok(Target::Fd(dup_fd_to_file(py, fd)?));
     }
     // In-memory `io.BytesIO` fast path for reads.
     if !is_write {
@@ -255,16 +305,15 @@ fn extract_target(py: Python<'_>, obj: &Bound<'_, PyAny>, is_write: bool) -> PyR
     }
     // Real OS-backed Python file objects (including text-mode `open(bam, "r")` passed to `mode="rb"`).
     #[cfg(unix)]
-    if let Ok(fd_obj) = obj.call_method0("fileno") {
-        if let Ok(fd) = fd_obj.extract::<i32>() {
-            if fd >= 0 {
-                if is_write {
-                    let _ = obj.call_method0("flush");
-                }
-                if let Ok(file) = dup_fd_to_file(py, fd) {
-                    return Ok(Target::Fd(file));
-                }
-            }
+    if let Ok(fd_obj) = obj.call_method0("fileno")
+        && let Ok(fd) = fd_obj.extract::<i32>()
+        && fd >= 0
+    {
+        if is_write {
+            let _ = obj.call_method0("flush");
+        }
+        if let Ok(file) = dup_fd_to_file(py, fd) {
+            return Ok(Target::Fd(file));
         }
     }
     let required_attr = if is_write { "write" } else { "read" };
@@ -352,7 +401,10 @@ fn read_cram_header<R: Read>(r: &mut cram::io::Reader<R>) -> io::Result<Header> 
     Header::from_text(text)
 }
 
-fn header_from_parsed_and_text(text: Vec<u8>, refs: Vec<samx_core::rawbam::RefSeq>) -> io::Result<Header> {
+fn header_from_parsed_and_text(
+    text: Vec<u8>,
+    refs: Vec<samx_core::rawbam::RefSeq>,
+) -> io::Result<Header> {
     use sam::header::record::value::{Map, map::ReferenceSequence};
     let mut parsed_refs = sam::header::ReferenceSequences::new();
     for r in refs {
@@ -365,19 +417,19 @@ fn header_from_parsed_and_text(text: Vec<u8>, refs: Vec<samx_core::rawbam::RefSe
 
 fn header_dict_to_sam_text(py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<Vec<u8>> {
     let mut out = String::new();
-    if let Some(hd) = dict.get_item("HD")? {
-        if let Ok(hd_map) = hd.cast::<PyDict>() {
-            out.push_str("@HD");
-            for (k, v) in hd_map.iter() {
-                let ks: String = k.extract()?;
-                let vs: String = v.str()?.extract()?;
-                out.push('\t');
-                out.push_str(&ks);
-                out.push(':');
-                out.push_str(&vs);
-            }
-            out.push('\n');
+    if let Some(hd) = dict.get_item("HD")?
+        && let Ok(hd_map) = hd.cast::<PyDict>()
+    {
+        out.push_str("@HD");
+        for (k, v) in hd_map.iter() {
+            let ks: String = k.extract()?;
+            let vs: String = v.str()?.extract()?;
+            out.push('\t');
+            out.push_str(&ks);
+            out.push(':');
+            out.push_str(&vs);
         }
+        out.push('\n');
     }
     for section in ["SQ", "RG", "PG"] {
         if let Some(items) = dict.get_item(section)? {
@@ -476,7 +528,8 @@ fn build_write_header(
                     let needle_end = format!("\tSN:{name}\n");
                     let text_str = String::from_utf8_lossy(&combined);
                     if !text_str.contains(&needle) && !text_str.contains(&needle_end) {
-                        combined.extend_from_slice(format!("@SQ\tSN:{name}\tLN:{len}\n").as_bytes());
+                        combined
+                            .extend_from_slice(format!("@SQ\tSN:{name}\tLN:{len}\n").as_bytes());
                     }
                 }
                 return Header::from_text(combined).map(Arc::new).map_err(io_err);
@@ -503,10 +556,10 @@ fn build_write_header(
 
 fn sam_version_from_header(header: &Header) -> String {
     for line in header.text().split(|&b| b == b'\n') {
-        if line.starts_with(b"@HD\t") {
-            if let Some(vn) = samx_core::header::line_tag(line, b"VN") {
-                return String::from_utf8_lossy(vn).into_owned();
-            }
+        if line.starts_with(b"@HD\t")
+            && let Some(vn) = samx_core::header::line_tag(line, b"VN")
+        {
+            return String::from_utf8_lossy(vn).into_owned();
         }
     }
     "1.6".to_string()
@@ -741,6 +794,9 @@ fn open_seq_reader(
         (Some(StreamFormat::Bam), StreamFormat::Empty) => StreamFormat::Bam,
         (Some(StreamFormat::Cram), StreamFormat::Empty) => StreamFormat::Cram,
         (Some(StreamFormat::Bam), StreamFormat::Bam) => StreamFormat::Bam,
+        // Match htslib/pysam: `mode="rb"` auto-detects SAM files.
+        (Some(StreamFormat::Bam), StreamFormat::Sam) => StreamFormat::Sam,
+        (Some(StreamFormat::Bam), StreamFormat::SamGz) => StreamFormat::SamGz,
         (Some(StreamFormat::Cram), StreamFormat::Cram) => StreamFormat::Cram,
         (Some(StreamFormat::Bam), other) => {
             return Err(io::Error::new(
@@ -850,7 +906,9 @@ fn open_input_from_source(
         Ok(SeekableInput::Buffer(buf.independent_cursor(0)))
     } else if let Some(obj) = py_file {
         let cloned = Python::attach(|py| obj.clone_ref(py));
-        Ok(SeekableInput::Custom(Box::new(PyFileReader { obj: cloned })))
+        Ok(SeekableInput::Custom(Box::new(PyFileReader {
+            obj: cloned,
+        })))
     } else {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -911,6 +969,7 @@ enum IterSource {
         state: Arc<Mutex<Option<HandleState>>>,
         header: Arc<Header>,
         remaining: Option<usize>,
+        skip_unplaced: bool,
     },
     /// Independent sequential reader (used for `multiple_iterators=True` or `head`).
     OwnedSeq {
@@ -924,6 +983,7 @@ enum IterSource {
     BamQuery {
         query: SendRawBamQuery,
         buf: Vec<u8>,
+        pending: Option<Bam>,
         header: Arc<Header>,
     },
     /// Pre-collected batch of `Bam` records (CRAM / SAM.gz / unmapped indexed queries).
@@ -1015,24 +1075,37 @@ impl PyAlignmentIterator {
                 let Some(bam) = items.pop_front() else {
                     return Ok(None);
                 };
-                if let Some(f) = flt {
-                    if !f.matches_bam(&bam).map_err(io_err)? {
-                        continue;
-                    }
+                if let Some(f) = flt
+                    && !f.matches_bam(&bam).map_err(io_err)?
+                {
+                    continue;
                 }
                 return Ok(Some(bam));
             },
-            IterSource::BamQuery { query, buf, .. } => loop {
-                if !query.0.read_record(buf).map_err(io_err)? {
-                    return Ok(None);
-                }
-                if let Some(f) = flt {
-                    if !f.matches_raw(buf).map_err(io_err)? {
+            IterSource::BamQuery {
+                query,
+                buf,
+                pending,
+                ..
+            } => loop {
+                if let Some(bam) = pending.take() {
+                    if let Some(f) = flt
+                        && !f.matches_bam(&bam).map_err(stream_io_err)?
+                    {
                         continue;
                     }
+                    return Ok(Some(bam));
+                }
+                if !query.0.read_record(buf).map_err(stream_io_err)? {
+                    return Ok(None);
+                }
+                if let Some(f) = flt
+                    && !f.matches_raw(buf).map_err(stream_io_err)?
+                {
+                    continue;
                 }
                 let mut bam = Bam::default();
-                bam.load(std::mem::take(buf)).map_err(io_err)?;
+                bam.load(std::mem::take(buf)).map_err(stream_io_err)?;
                 return Ok(Some(bam));
             },
             IterSource::OwnedSeq {
@@ -1046,7 +1119,10 @@ impl PyAlignmentIterator {
                     return Ok(None);
                 }
                 loop {
-                    let Some(bam) = reader.next_bam_filtered(header, flt).map_err(io_err)? else {
+                    let Some(bam) = reader
+                        .next_bam_filtered(header, flt)
+                        .map_err(stream_io_err)?
+                    else {
                         return Ok(None);
                     };
                     if *filter_unmapped && bam.tid() >= 0 {
@@ -1071,6 +1147,7 @@ impl PyAlignmentIterator {
                 state,
                 header,
                 remaining,
+                skip_unplaced,
             } => {
                 if remaining == &Some(0) {
                     return Ok(None);
@@ -1079,13 +1156,21 @@ impl PyAlignmentIterator {
                 let Some(HandleState::Reader(reader)) = pguard.as_mut() else {
                     return Err(closed_err());
                 };
-                let next = reader.next_bam_filtered(header, flt).map_err(io_err)?;
-                if next.is_some() {
+                loop {
+                    let next = reader
+                        .next_bam_filtered(header, flt)
+                        .map_err(stream_io_err)?;
+                    let Some(bam) = next else {
+                        return Ok(None);
+                    };
+                    if *skip_unplaced && bam.tid() < 0 {
+                        continue;
+                    }
                     if let Some(r) = remaining.as_mut() {
                         *r = r.saturating_sub(1);
                     }
+                    return Ok(Some(bam));
                 }
-                Ok(next)
             }
         }
     }
@@ -1195,7 +1280,7 @@ fn resolve_fetch(
     } else if let Some(t) = tid {
         let n_refs = header.parsed().reference_sequences().len() as i32;
         if t < 0 || t >= n_refs {
-            return Err(PyValueError::new_err(format!(
+            return Err(PyIndexError::new_err(format!(
                 "reference_id {t} out of range 0<=tid<{n_refs}"
             )));
         }
@@ -1213,7 +1298,12 @@ fn resolve_fetch(
         Some(s) => s,
         None => i64::MAX,
     };
-    if beg >= end0 {
+    if beg > end0 {
+        return Err(PyValueError::new_err(format!(
+            "invalid coordinates: start ({beg}) > stop ({end0})"
+        )));
+    }
+    if beg == end0 {
         return Ok(ResolvedFetch::Empty);
     }
     Ok(ResolvedFetch::Span {
@@ -1253,7 +1343,12 @@ fn parse_read_callback(cb: Option<&Bound<'_, PyAny>>) -> PyResult<ReadCallback> 
     ))
 }
 
-fn callback_accepts(py: Python<'_>, cb: &ReadCallback, bam: &Bam, header: &Arc<Header>) -> PyResult<bool> {
+fn callback_accepts(
+    py: Python<'_>,
+    cb: &ReadCallback,
+    bam: &Bam,
+    header: &Arc<Header>,
+) -> PyResult<bool> {
     match cb {
         ReadCallback::All => Ok((bam.flag() & PYSAM_ALL_FILTER_MASK) == 0),
         ReadCallback::NoFilter => Ok(true),
@@ -1280,12 +1375,14 @@ pub struct PyAlignmentFile {
     reference_filename: Option<String>,
     threads: usize,
     bytes_buf: Option<SharedBuffer>,
+    remote_cache: Mutex<Option<Vec<u8>>>,
     py_file: Option<Py<PyAny>>,
     state: Arc<Mutex<Option<HandleState>>>,
 }
 
 impl PyAlignmentFile {
     /// Internal helper used by `pileup.rs` to wire `AlignmentFile.pileup()` cleanly.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn pileup_source(
         &self,
     ) -> PyResult<(
@@ -1312,7 +1409,10 @@ impl PyAlignmentFile {
     }
 
     fn is_closed(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
     }
 
     fn is_remote(&self) -> bool {
@@ -1353,6 +1453,7 @@ impl PyAlignmentFile {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn load_bam_stats(&self) -> PyResult<(Vec<(String, u64, u64)>, u64)> {
         let ref_names: Vec<String> = self
             .header
@@ -1392,6 +1493,49 @@ impl PyAlignmentFile {
                 "AlignmentFile.mapped only available in bam files",
             )),
         }
+    }
+
+    fn get_or_download_http_buffer(&self, url: &str) -> PyResult<SharedBuffer> {
+        let mut cache = self.remote_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref data) = *cache {
+            return Ok(SharedBuffer::from_vec_at(data.clone(), 0));
+        }
+        let data = samx_core::io::read_bytes(url, MAX_REMOTE_BAM_BYTES).map_err(io_err)?;
+        let buf = SharedBuffer::from_vec_at(data.clone(), 0);
+        *cache = Some(data);
+        Ok(buf)
+    }
+
+    fn build_http_fallback_iterator(
+        &self,
+        url: &str,
+        resolved: ResolvedFetch,
+    ) -> PyResult<PyAlignmentIterator> {
+        let buf = self.get_or_download_http_buffer(url)?;
+        let (reader, _, _) = open_seq_reader(
+            SeekableInput::Buffer(buf.independent_cursor(0)),
+            Some(self.format),
+            self.reference_filename.as_deref(),
+            url,
+            extra_threads(self.threads),
+        )
+        .map_err(stream_io_err)?;
+        let (filter_unmapped, filter_span) = match resolved {
+            ResolvedFetch::All => (false, None),
+            ResolvedFetch::Unmapped => (true, None),
+            ResolvedFetch::Span { tid, beg, end } => (false, Some((tid, beg, end))),
+            ResolvedFetch::Empty => unreachable!(),
+        };
+        Ok(PyAlignmentIterator::from_source(
+            IterSource::OwnedSeq {
+                reader,
+                header: Arc::clone(&self.header),
+                remaining: None,
+                filter_unmapped,
+                filter_span,
+            },
+            None,
+        ))
     }
 
     fn build_fetch_iterator(
@@ -1448,8 +1592,6 @@ impl PyAlignmentFile {
                 ));
             }
             if !matches!(resolved, ResolvedFetch::All) {
-                // Sequential scan from current handle position with optional filter.
-                // Take the handle out only? No, use SharedParent unless filtered.
                 return Err(PyValueError::new_err(
                     "fetching a region with until_eof=True requires multiple_iterators=True or no contig filter",
                 ));
@@ -1459,6 +1601,7 @@ impl PyAlignmentFile {
                     state: Arc::clone(&self.state),
                     header: Arc::clone(&self.header),
                     remaining: None,
+                    skip_unplaced: false,
                 },
                 parent_guard,
             ));
@@ -1494,16 +1637,28 @@ impl PyAlignmentFile {
                 ));
             }
             // If file has no index, `pysam` raises ValueError on `fetch()` without `until_eof=True`.
-            if self.effective_index_path().is_none() && self.format != StreamFormat::Sam {
+            let has_idx = self.effective_index_path().is_some();
+            if !has_idx && self.format != StreamFormat::Sam {
                 return Err(PyValueError::new_err(
                     "fetch called on bamfile without index",
                 ));
+            }
+            // On local indexed BAM/CRAM files, `fetch()` without contig seeks to `HTS_IDX_START`
+            // (resetting to start of data) and skips unplaced unmapped reads (`tid < 0`).
+            // Do not call `reset()` on remote streams: non-Range HTTP streams cannot rewind.
+            let skip_unplaced = has_idx && self.format != StreamFormat::Sam;
+            if skip_unplaced && !self.is_remote() {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(HandleState::Reader(reader)) = guard.as_mut() {
+                    let _ = reader.reset();
+                }
             }
             return Ok(PyAlignmentIterator::from_source(
                 IterSource::SharedParent {
                     state: Arc::clone(&self.state),
                     header: Arc::clone(&self.header),
                     remaining: None,
+                    skip_unplaced,
                 },
                 parent_guard,
             ));
@@ -1516,6 +1671,7 @@ impl PyAlignmentFile {
             ));
         };
         let is_remote = samx_core::remote::is_url(path);
+        let is_http = path.starts_with("http://") || path.starts_with("https://");
         if !is_remote && self.effective_index_path().is_none() {
             return Err(PyValueError::new_err(
                 "fetch called on bamfile without index",
@@ -1526,21 +1682,67 @@ impl PyAlignmentFile {
             (StreamFormat::Bam, ResolvedFetch::Span { tid, beg, end })
                 if !path.starts_with("htsget://") =>
             {
-                let index = load_bam_index(path, self.index_path.as_deref()).map_err(|e| {
-                    if is_remote && e.kind() == io::ErrorKind::NotFound {
-                        PyValueError::new_err("fetch called on bamfile without index")
-                    } else {
-                        io_err(e)
+                let index = match load_bam_index(path, self.index_path.as_deref()) {
+                    Ok(idx) => idx,
+                    Err(e) if is_http && is_non_seekable_remote_err(&e) => {
+                        return self.build_http_fallback_iterator(
+                            path,
+                            ResolvedFetch::Span { tid, beg, end },
+                        );
                     }
-                })?;
-                let chunks =
-                    query_chunks(index.as_ref(), tid as usize, beg as u64, end as u64)
-                        .map_err(io_err)?;
-                let query = RawBamQuery::new(path, extra_t, chunks, tid, beg, end).map_err(io_err)?;
+                    Err(e) => {
+                        return Err(if is_remote && e.kind() == io::ErrorKind::NotFound {
+                            PyValueError::new_err("fetch called on bamfile without index")
+                        } else {
+                            io_err(e)
+                        });
+                    }
+                };
+                let chunks = query_chunks(index.as_ref(), tid as usize, beg as u64, end as u64)
+                    .map_err(io_err)?;
+                let mut query = match RawBamQuery::new(path, extra_t, chunks, tid, beg, end) {
+                    Ok(q) => q,
+                    Err(e) if is_http && is_non_seekable_remote_err(&e) => {
+                        return self.build_http_fallback_iterator(
+                            path,
+                            ResolvedFetch::Span { tid, beg, end },
+                        );
+                    }
+                    Err(e) => return Err(io_err(e)),
+                };
+                // For HTTP(S) URLs, `RemoteReader` defers the seek error until the first record
+                // read when the server ignores `Range` headers; probe one record so we can fall
+                // back seamlessly to buffered reads without losing the first record.
+                let mut buf = Vec::new();
+                let pending = if is_http {
+                    match query.read_record(&mut buf) {
+                        Ok(true) => {
+                            let mut bam = Bam::default();
+                            bam.load(std::mem::take(&mut buf)).map_err(stream_io_err)?;
+                            Some(bam)
+                        }
+                        Ok(false) => {
+                            return Ok(PyAlignmentIterator::from_source(
+                                IterSource::Empty,
+                                parent_guard,
+                            ));
+                        }
+                        Err(e) if is_non_seekable_remote_err(&e) => {
+                            return self.build_http_fallback_iterator(
+                                path,
+                                ResolvedFetch::Span { tid, beg, end },
+                            );
+                        }
+                        Err(e) => return Err(stream_io_err(e)),
+                    }
+                } else {
+                    None
+                };
                 Ok(PyAlignmentIterator::from_source(
                     IterSource::BamQuery {
                         query: SendRawBamQuery(query),
-                        buf: Vec::new(),
+                        buf,
+                        pending,
                         header: Arc::clone(&self.header),
                     },
                     parent_guard,
@@ -1552,19 +1754,24 @@ impl PyAlignmentFile {
                     threads: extra_t,
                     ..Default::default()
                 };
-                let mut reader = IndexedReader::open_with_header(
+                let mut reader = match IndexedReader::open_with_header(
                     path,
                     self.index_path.as_deref(),
                     &opts,
                     Some(&self.header),
-                )
-                .map_err(|e| {
-                    if is_remote && e.kind() == io::ErrorKind::NotFound {
-                        PyValueError::new_err("fetch called on bamfile without index")
-                    } else {
-                        io_err(e)
+                ) {
+                    Ok(r) => r,
+                    Err(e) if is_http && is_non_seekable_remote_err(&e) => {
+                        return self.build_http_fallback_iterator(path, target);
                     }
-                })?;
+                    Err(e) => {
+                        return Err(if is_remote && e.kind() == io::ErrorKind::NotFound {
+                            PyValueError::new_err("fetch called on bamfile without index")
+                        } else {
+                            io_err(e)
+                        });
+                    }
+                };
                 let region = match target {
                     ResolvedFetch::All => Region::All,
                     ResolvedFetch::Unmapped => Region::Unmapped,
@@ -1681,7 +1888,9 @@ fn extract_opt_path(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<String>> 
             return Ok(Some(String::from_utf8_lossy(&b).into_owned()));
         }
     }
-    Err(PyTypeError::new_err("expected str, bytes, os.PathLike, or None"))
+    Err(PyTypeError::new_err(
+        "expected str, bytes, os.PathLike, or None",
+    ))
 }
 
 #[pymethods]
@@ -1697,11 +1906,14 @@ impl PyAlignmentFile {
         text = None,
         header = None,
         add_sq_text = true,
+        add_sam_header = true,
         check_header = true,
         check_sq = true,
         index_filename = None,
         filepath_index = None,
         require_index = false,
+        referencenames = None,
+        referencelengths = None,
         threads = None,
         duplicate_filehandle = true,
         ignore_truncation = false,
@@ -1720,22 +1932,33 @@ impl PyAlignmentFile {
         text: Option<&Bound<'_, PyAny>>,
         header: Option<&Bound<'_, PyAny>>,
         add_sq_text: bool,
+        add_sam_header: bool,
         check_header: bool,
         check_sq: bool,
         index_filename: Option<&Bound<'_, PyAny>>,
         filepath_index: Option<&Bound<'_, PyAny>>,
         require_index: bool,
+        referencenames: Option<&Bound<'_, PyAny>>,
+        referencelengths: Option<&Bound<'_, PyAny>>,
         threads: Option<usize>,
         duplicate_filehandle: bool,
         ignore_truncation: bool,
         compression_level: Option<i32>,
         filename: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let _ = (check_header, check_sq, duplicate_filehandle, ignore_truncation);
+        let _ = duplicate_filehandle;
+        let reference_names = reference_names
+            .filter(|o| !o.is_none())
+            .or_else(|| referencenames.filter(|o| !o.is_none()));
+        let reference_lengths = reference_lengths
+            .filter(|o| !o.is_none())
+            .or_else(|| referencelengths.filter(|o| !o.is_none()));
         let target_obj = filepath_or_object
             .filter(|o| !o.is_none())
             .or_else(|| filename.filter(|o| !o.is_none()))
-            .ok_or_else(|| PyTypeError::new_err("AlignmentFile requires a filepath_or_object or filename"))?;
+            .ok_or_else(|| {
+                PyTypeError::new_err("AlignmentFile requires a filepath_or_object or filename")
+            })?;
         let reference_filename = extract_opt_path(reference_filename)?;
         let index_filename = extract_opt_path(index_filename)?;
         let filepath_index = extract_opt_path(filepath_index)?;
@@ -1756,6 +1979,7 @@ impl PyAlignmentFile {
                 add_sq_text,
             )?;
             let out_fmt = parsed_mode.explicit_format.unwrap_or(StreamFormat::Sam);
+            #[allow(clippy::type_complexity)]
             let (filename, sink, py_writer, writer_extra_t): (
                 Option<String>,
                 Box<dyn Write + Send>,
@@ -1810,7 +2034,9 @@ impl PyAlignmentFile {
                 .map_err(io_err)?,
             };
 
-            writer.write_header(&hdr).map_err(io_err)?;
+            if out_fmt != StreamFormat::Sam || add_sam_header {
+                writer.write_header(&hdr).map_err(io_err)?;
+            }
 
             return Ok(Self {
                 filename,
@@ -1822,6 +2048,7 @@ impl PyAlignmentFile {
                 reference_filename,
                 threads: user_threads,
                 bytes_buf: None,
+                remote_cache: Mutex::new(None),
                 py_file: None,
                 state: Arc::new(Mutex::new(Some(HandleState::Writer(WriterState {
                     writer,
@@ -1831,6 +2058,7 @@ impl PyAlignmentFile {
         }
 
         // Read mode
+        #[allow(clippy::type_complexity)]
         let (filename, idx_path, input, bytes_buf, py_file): (
             Option<String>,
             Option<String>,
@@ -1850,7 +2078,13 @@ impl PyAlignmentFile {
             Target::Fd(file) => (None, explicit_idx, SeekableInput::File(file), None, None),
             Target::BytesIO(buf) => {
                 let cur = buf.independent_cursor(buf.position());
-                (None, explicit_idx, SeekableInput::Buffer(cur), Some(buf), None)
+                (
+                    None,
+                    explicit_idx,
+                    SeekableInput::Buffer(cur),
+                    Some(buf),
+                    None,
+                )
             }
             Target::FileLike(obj) => {
                 let r = PyFileReader {
@@ -1868,7 +2102,7 @@ impl PyAlignmentFile {
 
         let name_hint = filename.as_deref().unwrap_or("-");
         let ref_clone = reference_filename.clone();
-        let (seq_reader, hdr, fmt) = py
+        let (seq_reader, mut hdr, fmt) = py
             .detach(|| {
                 open_seq_reader(
                     input,
@@ -1880,6 +2114,47 @@ impl PyAlignmentFile {
             })
             .map_err(io_err)?;
 
+        let has_user_refs = reference_names.is_some() && reference_lengths.is_some();
+        if matches!(fmt, StreamFormat::Sam | StreamFormat::SamGz) && has_user_refs {
+            hdr = (*build_write_header(
+                py,
+                None,
+                None,
+                text,
+                reference_names,
+                reference_lengths,
+                add_sq_text,
+            )?)
+            .clone();
+        } else if matches!(fmt, StreamFormat::Sam | StreamFormat::SamGz)
+            && check_header
+            && hdr.text().is_empty()
+        {
+            return Err(PyValueError::new_err(format!(
+                "file does not have a valid header (mode='{mode}'), please provide reference_names and reference_lengths"
+            )));
+        }
+
+        if check_sq && hdr.parsed().reference_sequences().is_empty() {
+            return Err(PyValueError::new_err(format!(
+                "file has no sequences defined (mode='{mode}') - is it SAM/BAM format? Consider opening with check_sq=False"
+            )));
+        }
+
+        if !ignore_truncation
+            && fmt == StreamFormat::Bam
+            && let Some(ref p) = filename
+            && !samx_core::remote::is_url(p)
+            && p != "-"
+            && Path::new(p).is_file()
+            && let Ok(has_eof) = py.detach(|| has_bgzf_eof_block(p))
+            && !has_eof
+        {
+            return Err(PyOSError::new_err(format!(
+                "truncated file '{p}': missing BGZF EOF block"
+            )));
+        }
+
         let af = Self {
             filename,
             mode: mode.to_string(),
@@ -1890,6 +2165,7 @@ impl PyAlignmentFile {
             reference_filename,
             threads: user_threads,
             bytes_buf,
+            remote_cache: Mutex::new(None),
             py_file,
             state: Arc::new(Mutex::new(Some(HandleState::Reader(seq_reader)))),
         };
@@ -1917,8 +2193,12 @@ impl PyAlignmentFile {
     }
 
     #[getter]
-    fn header(&self) -> PyAlignmentHeader {
-        PyAlignmentHeader::from_arc(Arc::clone(&self.header))
+    fn header(&self) -> Option<PyAlignmentHeader> {
+        if self.is_closed() {
+            None
+        } else {
+            Some(PyAlignmentHeader::from_arc(Arc::clone(&self.header)))
+        }
     }
 
     #[getter]
@@ -1933,6 +2213,9 @@ impl PyAlignmentFile {
 
     #[getter]
     fn references<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        if self.is_closed() {
+            return Err(closed_err());
+        }
         let names: Vec<String> = self
             .header
             .parsed()
@@ -1945,6 +2228,9 @@ impl PyAlignmentFile {
 
     #[getter]
     fn lengths<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        if self.is_closed() {
+            return Err(closed_err());
+        }
         let lens: Vec<usize> = self
             .header
             .parsed()
@@ -1956,8 +2242,11 @@ impl PyAlignmentFile {
     }
 
     #[getter]
-    fn nreferences(&self) -> usize {
-        self.header.parsed().reference_sequences().len()
+    fn nreferences(&self) -> PyResult<usize> {
+        if self.is_closed() {
+            return Err(closed_err());
+        }
+        Ok(self.header.parsed().reference_sequences().len())
     }
 
     #[getter]
@@ -2023,7 +2312,10 @@ impl PyAlignmentFile {
         match self.format {
             StreamFormat::Bam => "BAM",
             StreamFormat::Cram => "CRAM",
-            StreamFormat::Sam | StreamFormat::SamGz | StreamFormat::Empty | StreamFormat::PlainGzip => "SAM",
+            StreamFormat::Sam
+            | StreamFormat::SamGz
+            | StreamFormat::Empty
+            | StreamFormat::PlainGzip => "SAM",
         }
     }
 
@@ -2071,6 +2363,9 @@ impl PyAlignmentFile {
     }
 
     fn get_reference_name(&self, tid: i32) -> PyResult<String> {
+        if self.is_closed() {
+            return Err(closed_err());
+        }
         let refs = self.header.parsed().reference_sequences();
         if tid < 0 || tid as usize >= refs.len() {
             return Err(PyValueError::new_err(format!(
@@ -2141,7 +2436,7 @@ impl PyAlignmentFile {
             let Some(HandleState::Reader(reader)) = guard.as_mut() else {
                 return Err(closed_err());
             };
-            reader.next_bam(&self.header).map_err(io_err)
+            reader.next_bam(&self.header).map_err(stream_io_err)
         })?;
         Ok(next.map(|b| PyAlignedSegment::from_bam(b, Some(Arc::clone(&self.header)))))
     }
@@ -2166,19 +2461,22 @@ impl PyAlignmentFile {
         &self,
         py: Python<'_>,
         contig: Option<&str>,
-        start: Option<i64>,
-        stop: Option<i64>,
+        start: Option<&Bound<'_, PyAny>>,
+        stop: Option<&Bound<'_, PyAny>>,
         region: Option<&str>,
         tid: Option<i32>,
         until_eof: bool,
         multiple_iterators: bool,
         reference: Option<&str>,
-        end: Option<i64>,
+        end: Option<&Bound<'_, PyAny>>,
         min_mapq: Option<u8>,
         exclude_flags: Option<u16>,
         require_flags: Option<u16>,
         expr: Option<&str>,
     ) -> PyResult<PyAlignmentIterator> {
+        let start = extract_coord(start, "start")?;
+        let stop = extract_coord(stop, "stop")?;
+        let end = extract_coord(end, "end")?;
         let iter_filter = if min_mapq.is_some()
             || exclude_flags.is_some()
             || require_flags.is_some()
@@ -2203,7 +2501,8 @@ impl PyAlignmentFile {
             reference,
             end,
         )?;
-        let iter = py.detach(|| self.build_fetch_iterator(resolved, until_eof, multiple_iterators))?;
+        let iter =
+            py.detach(|| self.build_fetch_iterator(resolved, until_eof, multiple_iterators))?;
         Ok(iter.with_filter(iter_filter))
     }
 
@@ -2401,6 +2700,7 @@ impl PyAlignmentFile {
                     state: Arc::clone(&self.state),
                     header: Arc::clone(&self.header),
                     remaining: Some(n),
+                    skip_unplaced: false,
                 },
                 Some(Arc::clone(&self.state)),
             ))
@@ -2422,15 +2722,22 @@ impl PyAlignmentFile {
         &self,
         py: Python<'_>,
         contig: Option<&str>,
-        start: Option<i64>,
-        stop: Option<i64>,
+        start: Option<&Bound<'_, PyAny>>,
+        stop: Option<&Bound<'_, PyAny>>,
         region: Option<&str>,
         until_eof: bool,
         read_callback: Option<&Bound<'_, PyAny>>,
         reference: Option<&str>,
-        end: Option<i64>,
+        end: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<u64> {
-        let cb = parse_read_callback(read_callback)?;
+        let start = extract_coord(start, "start")?;
+        let stop = extract_coord(stop, "stop")?;
+        let end = extract_coord(end, "end")?;
+        let cb = match read_callback {
+            None => ReadCallback::NoFilter,
+            Some(c) if c.is_none() => ReadCallback::NoFilter,
+            other => parse_read_callback(other)?,
+        };
         let resolved = resolve_fetch(
             &self.header,
             contig,
@@ -2473,6 +2780,56 @@ impl PyAlignmentFile {
         Ok(total)
     }
 
+    fn mate(&self, py: Python<'_>, read: &PyAlignedSegment) -> PyResult<PyAlignedSegment> {
+        if self.is_closed() {
+            return Err(closed_err());
+        }
+        let bam = read.bam();
+        let flag = bam.flag();
+        let qname = bam.qname().to_vec();
+        if (flag & 0x1) == 0 {
+            return Err(PyValueError::new_err(format!(
+                "read {}: is unpaired",
+                String::from_utf8_lossy(&qname)
+            )));
+        }
+        if (flag & 0x8) != 0 || bam.mtid() < 0 || bam.mpos() < 0 {
+            return Err(PyValueError::new_err(format!(
+                "mate {}: is unmapped",
+                String::from_utf8_lossy(&qname)
+            )));
+        }
+        let want_r1r2 = (flag ^ 0xc0) & 0xc0;
+        let mtid = bam.mtid();
+        let mpos = bam.mpos();
+        let iter = py.detach(|| {
+            self.build_fetch_iterator(
+                ResolvedFetch::Span {
+                    tid: mtid,
+                    beg: mpos,
+                    end: mpos + 1,
+                },
+                false,
+                true,
+            )
+        })?;
+        let found = py.detach(|| -> PyResult<Option<Bam>> {
+            while let Some(cand) = iter.next_bam_internal()? {
+                if (cand.flag() & want_r1r2) != 0 && cand.qname() == qname.as_slice() {
+                    return Ok(Some(cand));
+                }
+            }
+            Ok(None)
+        })?;
+        match found {
+            Some(m) => Ok(PyAlignedSegment::from_bam(
+                m,
+                Some(Arc::clone(&self.header)),
+            )),
+            None => Err(PyValueError::new_err("mate not found")),
+        }
+    }
+
     #[pyo3(signature = (
         contig = None,
         start = None,
@@ -2489,16 +2846,33 @@ impl PyAlignmentFile {
         &self,
         py: Python<'_>,
         contig: Option<&str>,
-        start: Option<i64>,
-        stop: Option<i64>,
+        start: Option<&Bound<'_, PyAny>>,
+        stop: Option<&Bound<'_, PyAny>>,
         region: Option<&str>,
         quality_threshold: u8,
         read_callback: Option<&Bound<'_, PyAny>>,
         reference: Option<&str>,
-        end: Option<i64>,
+        end: Option<&Bound<'_, PyAny>>,
         as_numpy: bool,
     ) -> PyResult<Py<PyAny>> {
+        if contig.is_none() && reference.is_none() && region.is_none() {
+            return Err(PyTypeError::new_err(
+                "count_coverage() missing required argument: 'contig'",
+            ));
+        }
+        let start = extract_coord(start, "start")?;
+        let stop = extract_coord(stop, "stop")?;
+        let end = extract_coord(end, "end")?;
         let cb = parse_read_callback(read_callback)?;
+        if let Some(c) = contig.or(reference)
+            && !self
+                .header
+                .parsed()
+                .reference_sequences()
+                .contains_key(c.as_bytes())
+        {
+            return Err(PyKeyError::new_err(format!("unknown reference {c}")));
+        }
         if as_numpy {
             if self.is_closed() {
                 return Err(closed_err());
@@ -2674,7 +3048,9 @@ impl PyAlignmentFile {
         let arr_c = array_cls.call1(("L", c))?;
         let arr_g = array_cls.call1(("L", g))?;
         let arr_t = array_cls.call1(("L", t))?;
-        Ok(PyTuple::new(py, [arr_a, arr_c, arr_g, arr_t])?.into_any().unbind())
+        Ok(PyTuple::new(py, [arr_a, arr_c, arr_g, arr_t])?
+            .into_any()
+            .unbind())
     }
 
     fn find_introns<'py>(
@@ -2759,11 +3135,25 @@ impl PyAlignmentFile {
 
     // --- Writing & lifecycle ---
 
-    fn write(&self, py: Python<'_>, read: &PyAlignedSegment) -> PyResult<usize> {
+    #[pyo3(signature = (read = None))]
+    fn write(&self, py: Python<'_>, read: Option<&PyAlignedSegment>) -> PyResult<usize> {
+        if self.is_closed() {
+            return Ok(0);
+        }
         if !self.is_write {
             return Err(PyValueError::new_err("file not open for writing"));
         }
+        let Some(read) = read else {
+            return Ok(0);
+        };
         let bam = read.bam().clone();
+        let n_refs = self.header.parsed().reference_sequences().len() as i32;
+        if bam.tid() >= n_refs || (bam.mtid() >= 0 && bam.mtid() >= n_refs) {
+            return Err(PyValueError::new_err(format!(
+                "reference_id {} out of range for header with {n_refs} references",
+                bam.tid()
+            )));
+        }
         let header = Arc::clone(&self.header);
         let format = self.format;
         py.detach(|| {
@@ -2775,17 +3165,13 @@ impl PyAlignmentFile {
                 StreamFormat::Bam => {
                     let raw = bam_to_raw_vec(&bam);
                     let names = samx_core::raw::ref_names(&header);
-                    ws.writer
-                        .write_raw(&header, &names, &raw)
-                        .map_err(io_err)?;
+                    ws.writer.write_raw(&header, &names, &raw).map_err(io_err)?;
                     Ok(raw.len() + 4)
                 }
                 StreamFormat::Cram => {
                     let raw = bam_to_raw_vec(&bam);
                     let names = samx_core::raw::ref_names(&header);
-                    ws.writer
-                        .write_raw(&header, &names, &raw)
-                        .map_err(io_err)?;
+                    ws.writer.write_raw(&header, &names, &raw).map_err(io_err)?;
                     Ok(raw.len() + 4)
                 }
                 _ => {
@@ -2869,7 +3255,7 @@ impl PyAlignmentFile {
         end = None,
         truncate = false,
         max_depth = 8000,
-        stepper = "all",
+        stepper = "samtools",
         fastafile = None,
         ignore_overlaps = true,
         flag_filter = 0x704,
@@ -2906,17 +3292,22 @@ impl PyAlignmentFile {
         redo_baq: bool,
     ) -> PyResult<crate::pileup::PyIteratorColumn> {
         if self.is_write {
-            return Err(PyValueError::new_err("cannot pileup on a write-mode AlignmentFile"));
+            return Err(PyValueError::new_err(
+                "cannot pileup on a write-mode AlignmentFile",
+            ));
         }
-        let (path, idx_path, ref_path, _hdr, threads) = self.pileup_source()?;
+        let (path, idx_path, ref_path, hdr, threads) = self.pileup_source()?;
         let Some(filename) = path else {
             return Err(PyValueError::new_err(
                 "pileup requires a filesystem-backed AlignmentFile",
             ));
         };
-        crate::pileup::open_pileup(
+        crate::pileup::open_pileup_with_header(
             py,
             &filename,
+            hdr,
+            None,
+            matches!(self.format, StreamFormat::Bam),
             contig,
             start,
             stop,
@@ -2945,12 +3336,126 @@ impl PyAlignmentFile {
     fn __repr__(&self) -> String {
         let name = self.filename.as_deref().unwrap_or("<stream>");
         let state = if self.is_closed() { "closed" } else { "open" };
-        format!("<pysamx.AlignmentFile {name:?} mode={:?} ({state})>", self.mode)
+        format!(
+            "<pysamx.AlignmentFile {name:?} mode={:?} ({state})>",
+            self.mode
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IndexedReads` (index reads by query name in memory)
+// ---------------------------------------------------------------------------
+
+#[pyclass(name = "IndexedReads", module = "pysamx")]
+pub struct PyIndexedReads {
+    filename: Option<String>,
+    reference_filename: Option<String>,
+    format: StreamFormat,
+    header: Arc<Header>,
+    threads: usize,
+    bytes_cursor: Option<std::io::Cursor<Vec<u8>>>,
+    py_file: Option<Py<PyAny>>,
+    parent_state: Arc<Mutex<Option<HandleState>>>,
+    multiple_iterators: bool,
+    index: Mutex<Option<HashMap<Vec<u8>, Vec<Bam>>>>,
+}
+
+#[pymethods]
+impl PyIndexedReads {
+    #[new]
+    #[pyo3(signature = (samfile, multiple_iterators = true))]
+    fn new(py: Python<'_>, samfile: &PyAlignmentFile, multiple_iterators: bool) -> PyResult<Self> {
+        if samfile.is_closed() {
+            return Err(closed_err());
+        }
+        Ok(Self {
+            filename: samfile.filename.clone(),
+            reference_filename: samfile.reference_filename.clone(),
+            format: samfile.format,
+            header: Arc::clone(&samfile.header),
+            threads: samfile.threads,
+            bytes_cursor: samfile.bytes_buf.as_ref().map(|b| b.independent_cursor(0)),
+            py_file: samfile.py_file.as_ref().map(|o| o.clone_ref(py)),
+            parent_state: Arc::clone(&samfile.state),
+            multiple_iterators,
+            index: Mutex::new(None),
+        })
+    }
+
+    fn build(&self, py: Python<'_>) -> PyResult<()> {
+        let mut map: HashMap<Vec<u8>, Vec<Bam>> = HashMap::new();
+        let header = Arc::clone(&self.header);
+        let extra_t = extra_threads(self.threads);
+
+        if self.multiple_iterators
+            && (self.filename.is_some() || self.bytes_cursor.is_some() || self.py_file.is_some())
+        {
+            let filename = self.filename.clone();
+            let bytes_cursor = self.bytes_cursor.clone();
+            let py_file = self.py_file.as_ref().map(|o| o.clone_ref(py));
+            let ref_fn = self.reference_filename.clone();
+            let fmt = self.format;
+            py.detach(|| -> PyResult<()> {
+                let input = if let Some(cur) = bytes_cursor {
+                    SeekableInput::Buffer(cur)
+                } else {
+                    open_input_from_source(filename.as_deref(), None, py_file.as_ref())
+                        .map_err(io_err)?
+                };
+                let name_hint = filename.as_deref().unwrap_or("-");
+                let (mut reader, _, _) =
+                    open_seq_reader(input, Some(fmt), ref_fn.as_deref(), name_hint, extra_t)
+                        .map_err(io_err)?;
+                while let Some(bam) = reader.next_bam(&header).map_err(stream_io_err)? {
+                    map.entry(bam.qname().to_vec()).or_default().push(bam);
+                }
+                Ok(())
+            })?;
+        } else {
+            py.detach(|| -> PyResult<()> {
+                let mut guard = self.parent_state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(HandleState::Reader(reader)) = guard.as_mut() else {
+                    return Err(closed_err());
+                };
+                reader.reset().map_err(io_err)?;
+                while let Some(bam) = reader.next_bam(&header).map_err(stream_io_err)? {
+                    map.entry(bam.qname().to_vec()).or_default().push(bam);
+                }
+                reader.reset().map_err(io_err)?;
+                Ok(())
+            })?;
+        }
+
+        let mut idx_guard = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        *idx_guard = Some(map);
+        Ok(())
+    }
+
+    fn find(&self, query_name: &str) -> PyResult<PyAlignmentIterator> {
+        let guard = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref map) = *guard else {
+            return Err(PyValueError::new_err("index has not been built yet"));
+        };
+        let Some(reads) = map.get(query_name.as_bytes()) else {
+            return Err(PyKeyError::new_err(format!(
+                "query_name '{query_name}' not found in index"
+            )));
+        };
+        let items: VecDeque<Bam> = reads.iter().cloned().collect();
+        Ok(PyAlignmentIterator::from_source(
+            IterSource::Buffered {
+                items,
+                header: Arc::clone(&self.header),
+            },
+            None,
+        ))
     }
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyAlignmentFile>()?;
     m.add_class::<PyAlignmentIterator>()?;
+    m.add_class::<PyIndexedReads>()?;
     Ok(())
 }

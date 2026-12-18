@@ -41,19 +41,20 @@ impl PyAlignmentHeader {
 /// Convert a Python `header_dict` (matching `pysam.AlignmentHeader.from_dict`) into SAM text.
 fn dict_to_sam_text(header_dict: &Bound<'_, PyDict>) -> PyResult<Vec<u8>> {
     let mut lines: Vec<String> = Vec::new();
-    let emit_line = |kind: &str, mapping: &Bound<'_, PyDict>, out: &mut Vec<String>| -> PyResult<()> {
-        let mut line = format!("@{kind}");
-        for (k, v) in mapping.iter() {
-            let ks: String = k.extract()?;
-            let vs: String = v.str()?.extract()?;
-            line.push('\t');
-            line.push_str(&ks);
-            line.push(':');
-            line.push_str(&vs);
-        }
-        out.push(line);
-        Ok(())
-    };
+    let emit_line =
+        |kind: &str, mapping: &Bound<'_, PyDict>, out: &mut Vec<String>| -> PyResult<()> {
+            let mut line = format!("@{kind}");
+            for (k, v) in mapping.iter() {
+                let ks: String = k.extract()?;
+                let vs: String = v.str()?.extract()?;
+                line.push('\t');
+                line.push_str(&ks);
+                line.push(':');
+                line.push_str(&vs);
+            }
+            out.push(line);
+            Ok(())
+        };
 
     // Emit in standard SAM header order first (`HD`, `SQ`, `RG`, `PG`, `CO`), then any extra keys.
     let standard = ["HD", "SQ", "RG", "PG", "CO"];
@@ -62,9 +63,9 @@ fn dict_to_sam_text(header_dict: &Bound<'_, PyDict>) -> PyResult<Vec<u8>> {
             continue;
         };
         if *key == "HD" {
-            let d = val.cast::<PyDict>().map_err(|_| {
-                PyTypeError::new_err("header['HD'] must be a dict")
-            })?;
+            let d = val
+                .cast::<PyDict>()
+                .map_err(|_| PyTypeError::new_err("header['HD'] must be a dict"))?;
             emit_line("HD", d, &mut lines)?;
         } else if *key == "CO" {
             for item in val.try_iter()? {
@@ -143,11 +144,12 @@ fn sam_text_to_dict(py: Python<'_>, text: &[u8]) -> PyResult<Py<PyDict>> {
             if let Some(colon) = field.iter().position(|&b| b == b':') {
                 let k = String::from_utf8_lossy(&field[..colon]);
                 let v = String::from_utf8_lossy(&field[colon + 1..]);
-                if kind == "SQ" && k == "LN" {
-                    if let Ok(len) = v.parse::<i64>() {
-                        entry.set_item(k.as_ref(), len)?;
-                        continue;
-                    }
+                if kind == "SQ"
+                    && k == "LN"
+                    && let Ok(len) = v.parse::<i64>()
+                {
+                    entry.set_item(k.as_ref(), len)?;
+                    continue;
                 }
                 entry.set_item(k.as_ref(), v.as_ref())?;
             }
@@ -190,28 +192,21 @@ pub(crate) fn header_from_state(bytes: &[u8]) -> PyResult<Header> {
             if pos + 4 > bytes.len() {
                 return Err(PyValueError::new_err("corrupted pickled AlignmentHeader"));
             }
-            let l_name = u32::from_le_bytes([
-                bytes[pos],
-                bytes[pos + 1],
-                bytes[pos + 2],
-                bytes[pos + 3],
-            ]) as usize;
+            let l_name =
+                u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                    as usize;
             pos += 4;
             if pos + l_name + 4 > bytes.len() || l_name == 0 {
                 return Err(PyValueError::new_err("corrupted pickled AlignmentHeader"));
             }
             let name = bytes[pos..pos + l_name - 1].to_vec();
             pos += l_name;
-            let l_ref = u32::from_le_bytes([
-                bytes[pos],
-                bytes[pos + 1],
-                bytes[pos + 2],
-                bytes[pos + 3],
-            ]) as usize;
+            let l_ref =
+                u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                    as usize;
             pos += 4;
-            let nz = NonZero::new(l_ref).ok_or_else(|| {
-                PyValueError::new_err("reference length must be positive")
-            })?;
+            let nz = NonZero::new(l_ref)
+                .ok_or_else(|| PyValueError::new_err("reference length must be positive"))?;
             refs.insert(
                 name.into(),
                 sam::header::record::value::Map::<
@@ -240,7 +235,9 @@ fn ensure_trailing_newline(mut text: Vec<u8>) -> Vec<u8> {
 impl PyAlignmentHeader {
     #[new]
     fn new() -> PyResult<Self> {
-        Ok(Self::from_core(Header::from_text(Vec::new()).map_err(io_err)?))
+        Ok(Self::from_core(
+            Header::from_text(Vec::new()).map_err(io_err)?,
+        ))
     }
 
     #[classmethod]
@@ -294,7 +291,8 @@ impl PyAlignmentHeader {
         let base_text = ensure_trailing_newline(text.unwrap_or("").as_bytes().to_vec());
         let header = if add_sq_text {
             let mut txt = base_text;
-            let has_sq = txt.starts_with(b"@SQ\t") || memchr::memmem::find(&txt, b"\n@SQ\t").is_some();
+            let has_sq =
+                txt.starts_with(b"@SQ\t") || memchr::memmem::find(&txt, b"\n@SQ\t").is_some();
             if !has_sq {
                 for (name, len) in reference_names.iter().zip(reference_lengths.iter()) {
                     txt.extend_from_slice(format!("@SQ\tSN:{name}\tLN:{len}\n").as_bytes());
@@ -426,9 +424,18 @@ impl PyAlignmentHeader {
 
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let d = self.to_dict(py)?;
-        d.bind(py).get_item(key)?.ok_or_else(|| {
-            PyKeyError::new_err(format!("{}", key.repr().map(|r| r.to_string()).unwrap_or_default()))
-        }).map(|v| v.unbind())
+        d.bind(py)
+            .get_item(key)?
+            .ok_or_else(|| {
+                PyKeyError::new_err(key.repr().map(|r| r.to_string()).unwrap_or_default())
+            })
+            .map(|v| v.unbind())
+    }
+
+    fn __setitem__(&self, _key: &Bound<'_, PyAny>, _value: &Bound<'_, PyAny>) -> PyResult<()> {
+        Err(PyTypeError::new_err(
+            "AlignmentHeader does not support item assignment (use header.to_dict())",
+        ))
     }
 
     fn __len__(&self, py: Python<'_>) -> PyResult<usize> {

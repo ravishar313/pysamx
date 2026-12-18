@@ -10,9 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use noodles::sam::alignment::RecordBuf;
 use noodles::{bgzf, cram, sam};
-use pyo3::exceptions::{
-    PyNotImplementedError, PyTypeError, PyValueError,
-};
+use pyo3::exceptions::{PyNotImplementedError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyBytes, PyCapsule, PyDict, PyList, PyTuple};
 
@@ -27,7 +25,9 @@ use samx_core::header::Header;
 use samx_core::io::{ByteStream, ReaderOptions};
 use samx_core::pileup::bam::Bam;
 use samx_core::raw::cram::CramRaw;
-use samx_core::rawbam::{RawBamQuery, RawBamReader, RawRecord, load_index as load_bam_index, query_chunks};
+use samx_core::rawbam::{
+    RawBamQuery, RawBamReader, RawRecord, load_index as load_bam_index, query_chunks,
+};
 use samx_core::region::{IndexedReader, Region, find_index, parse as parse_region};
 use samx_core::remote::is_url;
 
@@ -338,7 +338,11 @@ fn resolve_span(
                 if beg >= end0 {
                     Ok(ResolvedSpan::Empty)
                 } else {
-                    Ok(ResolvedSpan::Span { tid, beg, end: end0 })
+                    Ok(ResolvedSpan::Span {
+                        tid,
+                        beg,
+                        end: end0,
+                    })
                 }
             }
             Err(e) => Err(PyValueError::new_err(e.to_string())),
@@ -363,7 +367,8 @@ fn resolve_span(
         .parsed()
         .reference_sequences()
         .get_index_of(c.as_bytes())
-        .ok_or_else(|| PyValueError::new_err(format!("invalid contig `{c}`")))? as i32;
+        .ok_or_else(|| PyValueError::new_err(format!("invalid contig `{c}`")))?
+        as i32;
     let beg = start.unwrap_or(0);
     if beg < 0 {
         return Err(PyValueError::new_err("start cannot be negative"));
@@ -376,7 +381,11 @@ fn resolve_span(
     if beg >= end0 {
         Ok(ResolvedSpan::Empty)
     } else {
-        Ok(ResolvedSpan::Span { tid, beg, end: end0 })
+        Ok(ResolvedSpan::Span {
+            tid,
+            beg,
+            end: end0,
+        })
     }
 }
 
@@ -429,6 +438,7 @@ enum VisitedRecord<'a> {
 }
 
 /// Unified visitor over records matching `resolved` (raw BAM bytes when available, else `Bam`).
+#[allow(clippy::too_many_arguments)]
 fn visit_records<F>(
     path: &str,
     fmt: StreamFormat,
@@ -455,22 +465,19 @@ where
             } else {
                 effective_index(path, fmt, index_path).is_some()
             };
-            if can_try_raw {
-                if let Ok(index) = load_bam_index(path, index_path) {
-                    let chunks =
-                        query_chunks(index.as_ref(), *tid as usize, *beg as u64, *end as u64)?;
-                    let mut query = RawBamQuery::new(path, extra_t, chunks, *tid, *beg, *end)?;
-                    if let Some(f) = filter {
-                        query.set_filter(Some(f.clone()));
-                    }
-                    let mut buf = Vec::new();
-                    while query.read_record(&mut buf)? {
-                        if pred.matches_raw(&buf) {
-                            on_record(VisitedRecord::Raw(&buf))?;
-                        }
-                    }
-                    return Ok(());
+            if can_try_raw && let Ok(index) = load_bam_index(path, index_path) {
+                let chunks = query_chunks(index.as_ref(), *tid as usize, *beg as u64, *end as u64)?;
+                let mut query = RawBamQuery::new(path, extra_t, chunks, *tid, *beg, *end)?;
+                if let Some(f) = filter {
+                    query.set_filter(Some(f.clone()));
                 }
+                let mut buf = Vec::new();
+                while query.read_record(&mut buf)? {
+                    if pred.matches_raw(&buf) {
+                        on_record(VisitedRecord::Raw(&buf))?;
+                    }
+                }
+                return Ok(());
             }
             // Unindexed BAM fallback: sequential scan with span filter.
             let f = samx_core::io::open_stream(path)?;
@@ -478,10 +485,10 @@ where
             let _ = r.read_header()?;
             let mut buf = Vec::new();
             while r.read_record(&mut buf)? {
-                if let Some(flt) = filter {
-                    if !flt.keep_raw(&buf)? {
-                        continue;
-                    }
+                if let Some(flt) = filter
+                    && !flt.keep_raw(&buf)?
+                {
+                    continue;
                 }
                 let rr = RawRecord(&buf);
                 if rr.tid() != *tid {
@@ -510,10 +517,10 @@ where
             let _ = r.read_header()?;
             let mut buf = Vec::new();
             while r.read_record(&mut buf)? {
-                if let Some(flt) = filter {
-                    if !flt.keep_raw(&buf)? {
-                        continue;
-                    }
+                if let Some(flt) = filter
+                    && !flt.keep_raw(&buf)?
+                {
+                    continue;
                 }
                 if pred.matches_raw(&buf) {
                     on_record(VisitedRecord::Raw(&buf))?;
@@ -528,15 +535,16 @@ where
                     threads: extra_t,
                     ..Default::default()
                 };
-                let mut reader = IndexedReader::open_with_header(path, index_path, &opts, Some(header))?;
+                let mut reader =
+                    IndexedReader::open_with_header(path, index_path, &opts, Some(header))?;
                 reader.set_filter(filter.cloned());
                 let mut cb_err: Option<io::Error> = None;
                 reader.query_raw(header, &Region::Unmapped, |raw| {
-                    if pred.matches_raw(raw) {
-                        if let Err(e) = on_record(VisitedRecord::Raw(raw)) {
-                            cb_err = Some(e);
-                            return Ok(false);
-                        }
+                    if pred.matches_raw(raw)
+                        && let Err(e) = on_record(VisitedRecord::Raw(raw))
+                    {
+                        cb_err = Some(e);
+                        return Ok(false);
                     }
                     Ok(true)
                 })?;
@@ -550,10 +558,10 @@ where
             let _ = r.read_header()?;
             let mut buf = Vec::new();
             while r.read_record(&mut buf)? {
-                if let Some(flt) = filter {
-                    if !flt.keep_raw(&buf)? {
-                        continue;
-                    }
+                if let Some(flt) = filter
+                    && !flt.keep_raw(&buf)?
+                {
+                    continue;
                 }
                 if RawRecord(&buf).tid() < 0 && pred.matches_raw(&buf) {
                     on_record(VisitedRecord::Raw(&buf))?;
@@ -569,7 +577,8 @@ where
                 threads: extra_t,
                 ..Default::default()
             };
-            let mut reader = IndexedReader::open_with_header(path, index_path, &opts, Some(header))?;
+            let mut reader =
+                IndexedReader::open_with_header(path, index_path, &opts, Some(header))?;
             reader.set_filter(filter.cloned());
             let region = match target {
                 ResolvedSpan::Unmapped => Region::Unmapped,
@@ -579,7 +588,9 @@ where
                         .reference_sequences()
                         .get_index(*tid as usize)
                         .map(|(n, _)| n.to_vec())
-                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid tid"))?;
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidInput, "invalid tid")
+                        })?;
                     Region::Ref {
                         name,
                         start: (*beg as u64) + 1,
@@ -594,11 +605,11 @@ where
             };
             let mut cb_err: Option<io::Error> = None;
             let used_raw = reader.query_raw(header, &region, |raw| {
-                if pred.matches_raw(raw) {
-                    if let Err(e) = on_record(VisitedRecord::Raw(raw)) {
-                        cb_err = Some(e);
-                        return Ok(false);
-                    }
+                if pred.matches_raw(raw)
+                    && let Err(e) = on_record(VisitedRecord::Raw(raw))
+                {
+                    cb_err = Some(e);
+                    return Ok(false);
                 }
                 Ok(true)
             })?;
@@ -608,11 +619,11 @@ where
             if !used_raw {
                 reader.query(header, &region, |rec| {
                     let b = record_buf_to_bam(header, rec)?;
-                    if pred.matches_bam(&b) {
-                        if let Err(e) = on_record(VisitedRecord::Bam(&b)) {
-                            cb_err = Some(e);
-                            return Ok(false);
-                        }
+                    if pred.matches_bam(&b)
+                        && let Err(e) = on_record(VisitedRecord::Bam(&b))
+                    {
+                        cb_err = Some(e);
+                        return Ok(false);
                     }
                     Ok(true)
                 })?;
@@ -648,7 +659,8 @@ where
                 threads: extra_t,
                 ..Default::default()
             };
-            let mut reader = IndexedReader::open_with_header(path, index_path, &opts, Some(header))?;
+            let mut reader =
+                IndexedReader::open_with_header(path, index_path, &opts, Some(header))?;
             reader.set_filter(filter.cloned());
             let region = match target {
                 ResolvedSpan::Unmapped => Region::Unmapped,
@@ -658,7 +670,9 @@ where
                         .reference_sequences()
                         .get_index(*tid as usize)
                         .map(|(n, _)| n.to_vec())
-                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid tid"))?;
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidInput, "invalid tid")
+                        })?;
                     Region::Ref {
                         name,
                         start: (*beg as u64) + 1,
@@ -674,11 +688,11 @@ where
             let mut cb_err: Option<io::Error> = None;
             reader.query(header, &region, |rec| {
                 let b = record_buf_to_bam(header, rec)?;
-                if pred.matches_bam(&b) {
-                    if let Err(e) = on_record(VisitedRecord::Bam(&b)) {
-                        cb_err = Some(e);
-                        return Ok(false);
-                    }
+                if pred.matches_bam(&b)
+                    && let Err(e) = on_record(VisitedRecord::Bam(&b))
+                {
+                    cb_err = Some(e);
+                    return Ok(false);
                 }
                 Ok(true)
             })?;
@@ -695,10 +709,10 @@ where
             r.header_reader().read_to_end(&mut discard)?;
             let mut rec = RecordBuf::default();
             while r.read_record_buf(header.parsed(), &mut rec)? != 0 {
-                if let Some(flt) = filter {
-                    if !flt.keep_buf(&rec)? {
-                        continue;
-                    }
+                if let Some(flt) = filter
+                    && !flt.keep_buf(&rec)?
+                {
+                    continue;
                 }
                 let b = record_buf_to_bam(header, &rec)?;
                 if matches_span(&b, target) && pred.matches_bam(&b) {
@@ -714,10 +728,10 @@ where
             r.header_reader().read_to_end(&mut discard)?;
             let mut rec = RecordBuf::default();
             while r.read_record_buf(header.parsed(), &mut rec)? != 0 {
-                if let Some(flt) = filter {
-                    if !flt.keep_buf(&rec)? {
-                        continue;
-                    }
+                if let Some(flt) = filter
+                    && !flt.keep_buf(&rec)?
+                {
+                    continue;
                 }
                 let b = record_buf_to_bam(header, &rec)?;
                 if matches_span(&b, target) && pred.matches_bam(&b) {
@@ -774,78 +788,76 @@ struct StreamingBatchProducer {
 
 impl BatchProducer for StreamingBatchProducer {
     fn next_batch(&mut self) -> io::Result<Option<ArrowBatch>> {
-        loop {
-            match &mut self.source {
-                ArrowSource::Done => return Ok(None),
-                ArrowSource::Prebuilt(q) => return Ok(q.pop_front()),
-                ArrowSource::BamQuery { query, buf } => {
-                    while !self.builder.is_full() {
-                        if !query.0.read_record(buf)? {
-                            self.source = ArrowSource::Done;
-                            if self.builder.is_empty() {
-                                return Ok(None);
-                            }
-                            return Ok(Some(self.builder.flush()));
+        match &mut self.source {
+            ArrowSource::Done => Ok(None),
+            ArrowSource::Prebuilt(q) => Ok(q.pop_front()),
+            ArrowSource::BamQuery { query, buf } => {
+                while !self.builder.is_full() {
+                    if !query.0.read_record(buf)? {
+                        self.source = ArrowSource::Done;
+                        if self.builder.is_empty() {
+                            return Ok(None);
                         }
-                        if self.pred.matches_raw(buf) {
-                            self.builder.push_raw(buf)?;
-                        }
+                        return Ok(Some(self.builder.flush()));
                     }
-                    return Ok(Some(self.builder.flush()));
+                    if self.pred.matches_raw(buf) {
+                        self.builder.push_raw(buf)?;
+                    }
                 }
-                ArrowSource::BamSeq {
-                    reader,
-                    buf,
-                    resolved,
-                } => {
-                    while !self.builder.is_full() {
-                        if !reader.0.read_record(buf)? {
-                            self.source = ArrowSource::Done;
-                            if self.builder.is_empty() {
-                                return Ok(None);
-                            }
-                            return Ok(Some(self.builder.flush()));
+                Ok(Some(self.builder.flush()))
+            }
+            ArrowSource::BamSeq {
+                reader,
+                buf,
+                resolved,
+            } => {
+                while !self.builder.is_full() {
+                    if !reader.0.read_record(buf)? {
+                        self.source = ArrowSource::Done;
+                        if self.builder.is_empty() {
+                            return Ok(None);
                         }
-                        if let Some(flt) = &self.filter {
-                            if !flt.keep_raw(buf)? {
+                        return Ok(Some(self.builder.flush()));
+                    }
+                    if let Some(flt) = &self.filter
+                        && !flt.keep_raw(buf)?
+                    {
+                        continue;
+                    }
+                    let rr = RawRecord(buf);
+                    match resolved {
+                        ResolvedSpan::All => {}
+                        ResolvedSpan::Unmapped => {
+                            if rr.tid() >= 0 {
                                 continue;
                             }
                         }
-                        let rr = RawRecord(buf);
-                        match resolved {
-                            ResolvedSpan::All => {}
-                            ResolvedSpan::Unmapped => {
-                                if rr.tid() >= 0 {
-                                    continue;
-                                }
+                        ResolvedSpan::Span { tid, beg, end } => {
+                            if rr.tid() != *tid {
+                                continue;
                             }
-                            ResolvedSpan::Span { tid, beg, end } => {
-                                if rr.tid() != *tid {
-                                    continue;
-                                }
-                                let pos = rr.pos();
-                                if pos < 0 || pos >= *end {
-                                    continue;
-                                }
-                                if pos < *beg {
-                                    let cig = rr.cigar()?;
-                                    if samx_core::rawbam::endpos(pos, rr.flag(), cig) <= *beg {
-                                        continue;
-                                    }
-                                }
+                            let pos = rr.pos();
+                            if pos < 0 || pos >= *end {
+                                continue;
                             }
-                            ResolvedSpan::Empty => {
-                                self.source = ArrowSource::Done;
-                                return Ok(None);
+                            if pos < *beg {
+                                let cig = rr.cigar()?;
+                                if samx_core::rawbam::endpos(pos, rr.flag(), cig) <= *beg {
+                                    continue;
+                                }
                             }
                         }
-                        if self.pred.matches_raw(buf) {
-                            self.builder.push_raw(buf)?;
+                        ResolvedSpan::Empty => {
+                            self.source = ArrowSource::Done;
+                            return Ok(None);
                         }
                     }
-                    let _ = self.batch_size;
-                    return Ok(Some(self.builder.flush()));
+                    if self.pred.matches_raw(buf) {
+                        self.builder.push_raw(buf)?;
+                    }
                 }
+                let _ = self.batch_size;
+                Ok(Some(self.builder.flush()))
             }
         }
     }
@@ -876,12 +888,12 @@ impl PyArrowBatchStream {
         py: Python<'py>,
         requested_schema: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyCapsule>> {
-        if let Some(req) = requested_schema {
-            if !req.is_none() {
-                return Err(PyNotImplementedError::new_err(
-                    "requested_schema conversion is not supported",
-                ));
-            }
+        if let Some(req) = requested_schema
+            && !req.is_none()
+        {
+            return Err(PyNotImplementedError::new_err(
+                "requested_schema conversion is not supported",
+            ));
         }
         let state = self
             .state
@@ -890,14 +902,19 @@ impl PyArrowBatchStream {
             .take()
             .ok_or_else(|| PyValueError::new_err("ArrowBatchStream has already been consumed"))?;
         let stream: ArrowArrayStream = build_arrow_stream(state.columns, state.producer);
-        PyCapsule::new_with_value_and_destructor(py, stream, c"arrow_array_stream", |mut s, _ctx| {
-            if let Some(rel) = s.release {
-                // SAFETY: `s` is owned by the capsule and has not been moved out by a consumer.
-                unsafe {
-                    rel(&mut s);
+        PyCapsule::new_with_value_and_destructor(
+            py,
+            stream,
+            c"arrow_array_stream",
+            |mut s, _ctx| {
+                if let Some(rel) = s.release {
+                    // SAFETY: `s` is owned by the capsule and has not been moved out by a consumer.
+                    unsafe {
+                        rel(&mut s);
+                    }
                 }
-            }
-        })
+            },
+        )
     }
 
     fn __repr__(&self) -> String {
@@ -974,8 +991,7 @@ pub(crate) fn fetch_arrow_with_expr_impl(
     let idx_path = index_filename.map(str::to_owned).or(suffix_idx);
     let extra_t = extra_threads(default_threads(threads));
     let fmt = sniff_file_format(&clean_path).map_err(io_err)?;
-    let header =
-        read_file_header(&clean_path, fmt, reference_filename, extra_t).map_err(io_err)?;
+    let header = read_file_header(&clean_path, fmt, reference_filename, extra_t).map_err(io_err)?;
     let resolved = resolve_span(&header, contig, start, stop, region)?;
     let pred = RawPredicate {
         min_mapq,
@@ -988,7 +1004,8 @@ pub(crate) fn fetch_arrow_with_expr_impl(
     let source = match (fmt, &resolved) {
         (_, ResolvedSpan::Empty) => ArrowSource::Done,
         (StreamFormat::Bam, ResolvedSpan::Span { tid, beg, end })
-            if (!is_url(&clean_path) && effective_index(&clean_path, fmt, idx_path.as_deref()).is_some())
+            if (!is_url(&clean_path)
+                && effective_index(&clean_path, fmt, idx_path.as_deref()).is_some())
                 || (is_url(&clean_path) && !clean_path.starts_with("htsget://")) =>
         {
             match load_bam_index(&clean_path, idx_path.as_deref()) {
@@ -1191,7 +1208,13 @@ impl PyU32MatrixBuffer {
         d.set_item("shape", (rows, cols))?;
         d.set_item("typestr", typestr)?;
         d.set_item("data", (self.inner.as_ptr() as usize, true))?;
-        d.set_item("strides", (cols * std::mem::size_of::<u32>(), std::mem::size_of::<u32>()))?;
+        d.set_item(
+            "strides",
+            (
+                cols * std::mem::size_of::<u32>(),
+                std::mem::size_of::<u32>(),
+            ),
+        )?;
         d.set_item("version", 3)?;
         Ok(d)
     }
@@ -1209,7 +1232,11 @@ impl PyU32MatrixBuffer {
     }
 }
 
-fn clamp_region_bounds(header: &Header, resolved: &ResolvedSpan, op_name: &str) -> PyResult<(i32, i64, i64)> {
+fn clamp_region_bounds(
+    header: &Header,
+    resolved: &ResolvedSpan,
+    op_name: &str,
+) -> PyResult<(i32, i64, i64)> {
     match resolved {
         ResolvedSpan::Span { tid, beg, end } => {
             let ref_len = header
@@ -1255,7 +1282,11 @@ pub(crate) fn count_coverage_numpy_impl(
             let clamped = if beg >= end0 {
                 ResolvedSpan::Empty
             } else {
-                ResolvedSpan::Span { tid, beg, end: end0 }
+                ResolvedSpan::Span {
+                    tid,
+                    beg,
+                    end: end0,
+                }
             };
             let mut acc = CoverageAccumulator::new(beg, end0, quality_threshold, flag_filter);
             visit_records(
@@ -1355,7 +1386,11 @@ pub(crate) fn pileup_numpy_impl(
             let clamped = if beg >= end0 {
                 ResolvedSpan::Empty
             } else {
-                ResolvedSpan::Span { tid, beg, end: end0 }
+                ResolvedSpan::Span {
+                    tid,
+                    beg,
+                    end: end0,
+                }
             };
             let mut acc = PileupMatrixAccumulator::new(
                 beg,
@@ -1672,10 +1707,7 @@ fn parse_bed_file(path: &str, header: &Header) -> PyResult<Vec<Region>> {
     Ok(regions)
 }
 
-fn parse_regions_input(
-    obj: &Bound<'_, PyAny>,
-    header: &Header,
-) -> PyResult<Vec<Region>> {
+fn parse_regions_input(obj: &Bound<'_, PyAny>, header: &Header) -> PyResult<Vec<Region>> {
     // Path-like or string => BED file path.
     if let Ok(p) = extract_path(obj) {
         return parse_bed_file(&p, header);
@@ -1722,7 +1754,10 @@ fn parse_regions_input(
 }
 
 /// Merge overlapping intervals per tid for sequential fallback deduplication.
-fn merged_spans_for_header(header: &Header, regions: &[Region]) -> (bool, bool, Vec<(i32, i64, i64)>) {
+fn merged_spans_for_header(
+    header: &Header,
+    regions: &[Region],
+) -> (bool, bool, Vec<(i32, i64, i64)>) {
     let mut want_all = false;
     let mut want_unmapped = false;
     let mut spans: Vec<(i32, i64, i64)> = Vec::new();
@@ -1753,7 +1788,12 @@ fn merged_spans_for_header(header: &Header, regions: &[Region]) -> (bool, bool, 
     (want_all, want_unmapped, merged)
 }
 
-fn bam_overlaps_any(bam: &Bam, want_all: bool, want_unmapped: bool, spans: &[(i32, i64, i64)]) -> bool {
+fn bam_overlaps_any(
+    bam: &Bam,
+    want_all: bool,
+    want_unmapped: bool,
+    spans: &[(i32, i64, i64)],
+) -> bool {
     if want_all {
         return true;
     }
@@ -1814,8 +1854,7 @@ pub(crate) fn fetch_regions_with_expr_impl(
     };
 
     let fmt = sniff_file_format(&clean_path).map_err(io_err)?;
-    let header =
-        read_file_header(&clean_path, fmt, reference_filename, extra_t).map_err(io_err)?;
+    let header = read_file_header(&clean_path, fmt, reference_filename, extra_t).map_err(io_err)?;
     let regions = parse_regions_input(regions_or_bed, &header)?;
     if regions.is_empty() {
         return Ok(Vec::new());

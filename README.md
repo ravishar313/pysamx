@@ -63,8 +63,8 @@ Measured on `helium` against the pinned Docker `pysam 0.24.1` oracle on the larg
 | `bam_fetch_100win` (12 GB HG002) | **2.24×** | **4.19×** | 6.167 s | 1.472 s |
 | `bam_write_500k` | **1.55×** | **4.04×** | 6.923 s | 1.711 s |
 | `cram_scan_500k` | **1.08×** | **1.09×** | 881.0 ms | 805.1 ms |
-| `pileup_10kb_nobaq` | **0.85×** | **0.61×** | 15.1 ms | 24.8 ms |
-| `pileup_10kb_baq` | **0.99×** | **0.94×** | 160.1 ms | 170.0 ms |
+| `pileup_10kb_nobaq` | **1.11×** | **1.04×** | 15.2 ms | 14.6 ms |
+| `pileup_10kb_baq` | **1.12×** | **1.11×** | 160.4 ms | 144.1 ms |
 | `count_coverage_100kb` | **8.99×** | **9.54×** | 325.2 ms | 34.1 ms |
 | `faidx_10k_windows` (3.1 GB GRCh38) | **1.00×** | **0.99×** | 74.2 ms | 75.0 ms |
 | `fastx_500k_gz` | **1.59×** | **1.59×** | 972.5 ms | 610.8 ms |
@@ -95,13 +95,14 @@ Verified natively on **Linux (`x86_64`)**, **Windows 11 (`AMD64`, MSVC)**, and *
 
 ## Verification Summary
 
-- **Rust unit tests (`cargo test --workspace` / `-p pysamx-core`):** 7/7 passed on Linux, Windows 11 (MSVC), and macOS (`arm64`), 0 warnings.
+- **Rust quality gates (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test`):** 7/7 passed on Linux, Windows 11 (MSVC), and macOS (`arm64`), 0 warnings.
 - **Python suite (`pytest`):** 102/102 passed on Linux; 100/100 (+ 2 Docker-only skips) on Windows 11 and macOS `arm64` — unit, integration, Unicode/spaces/CRLF/307-char Windows long paths, cloud remote I/O (`http://`, `s3://`, `gs://`, `htsget://` + remote `pileup`/`faidx`), Hypothesis property fuzzing, 2,000-handle / 200k-record zero-leak soak, and `pathlib.Path` zero-growth check.
 - **Static typing (`mypy python/pysamx`):** 0 issues across all Python modules and `.pyi` stubs (Linux & macOS).
 - **Differential oracle vs Docker `pysam 0.24.1`:** 7/7 parity suites passed (`canary`, `header_segment`, `alignment_file`, `pileup`, `seq_bgz_cli`, `tabix`, `variant_file`).
 - **Bidirectional cross-read vs `pysam 0.24.1`:** 100% parity across BAM, SAM, CRAM, BGZF, Tabix `.tbi`/`.csi`, and VCF.gz/BCF.
-- **Free-threaded `CPython 3.14t` (`_is_gil_enabled() == False`):** Passed natively on Linux (`3.14.10t`), Windows 11 (`3.14.10t`), and macOS `arm64` (`3.14.5t`) with `3.3×` multi-thread scaling on all three OSes.
-- **Upstream `pysam 0.24.1` pytest suite (via `pysamx.install_as_pysam()`):** 687 tests passing (`metrics/upstream_pysam_0_24_1.json`), including 307 in `AlignmentFile_test.py`, 145 in `AlignedSegment_test.py`, 38/41 in `AlignmentFileHeader_test.py`, 27/32 in `AlignmentFilePileup_test.py`, 43/63 in `VariantFile_test.py`, 79 in `tabix_test.py`, and 4/4 in `test_samtools_python.py`. Remaining failures/errors are primarily Cython `.pxd`/C-ABI tests, omitted `bcftools` CLI wrappers, and the deprecated legacy `pysam.VCF` text parser (see [`KNOWN_DIFFERENCES.md`](KNOWN_DIFFERENCES.md)).
+- **Free-threaded `CPython 3.14t` (`_is_gil_enabled() == False`):** Passed natively on Linux (`3.14.10t`, 64/64), Windows 11 (`3.14.10t`, 62/62 + 2 Docker skips), and macOS `arm64` (`3.14.5t`, 62/62 + 2 Docker skips) with `3.3×` multi-thread scaling on all three OSes.
+- **Upstream `pysam 0.24.1` pytest suite (via `pysamx.install_as_pysam()`):** **903 tests passing** (`metrics/upstream_pysam_0_24_1.json`) — **100%** on `AlignmentFileHeader_test.py` (41/41), `VariantFile_test.py` (63/63), `VariantRecord_test.py` (12/12), `tabixproxies_test.py` (46/46), `test_samtools_python.py` (4/4), and `StreamFiledescriptors_test.py` (1/1); **99.5%** on `AlignedSegment_test.py` (181/182); **98.6%** on `AlignmentFile_test.py` (363/368); **93.8%** on `AlignmentFilePileup_test.py` (30/32 — remaining 2 intentionally test pysam's post-iteration `ValueError`, whereas `pysamx` keeps columns safely materialized); 41/43 on `faidx_test.py` (43/43 standalone); and 121/122 on `tabix_test.py` (100% of `TabixFile`/`tabix_index`/`tabix_compress`/remote HTTP). Remaining failures/errors are Cython `.pxd`/C-ABI tests, omitted `bcftools` CLI wrappers, and the deprecated legacy `pysam.VCF` text parser (see [`KNOWN_DIFFERENCES.md`](KNOWN_DIFFERENCES.md)).
+- **Licensing & CI:** Dual-licensed `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`), automated [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) (`scripts/third_party_notices.py --check`), GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)), and multi-platform PyPI wheel workflow ([`.github/workflows/pypi.yml`](.github/workflows/pypi.yml)).
 
 ## Build & Verify (Dev via `helium`, Windows VM, and macOS)
 

@@ -1,6 +1,6 @@
 # pysamx vs pysam 0.24.1 Scoreboard
 
-- **Generated (UTC):** 2026-12-18T18:58:51.836690+00:00
+- **Generated (UTC):** 2026-12-18T23:02:37.334630+00:00
 - **Dataset tier:** `large` (`/data/shared/samx-data/large`)
 - **Mode:** full (warmup=1, runs=5)
 - **CPU pinning:** `40-47` (taskset=True)
@@ -22,10 +22,10 @@
 | `bam_write_500k` | default | 6.923 s (1.6 ms) | 1.711 s (9.3 ms) | **4.04×** | 21.4 | 32.1 |
 | `cram_scan_500k` | 1 | 879.2 ms (19.2 ms) | 811.9 ms (2.7 ms) | **1.08×** | 31.9 | 44.0 |
 | `cram_scan_500k` | default | 881.0 ms (13.0 ms) | 805.1 ms (1.0 ms) | **1.09×** | 31.0 | 47.5 |
-| `pileup_10kb_nobaq` | 1 | 15.1 ms (0.2 ms) | 17.7 ms (0.2 ms) | **0.85×** | 23.2 | 31.9 |
-| `pileup_10kb_nobaq` | default | 15.1 ms (0.1 ms) | 24.8 ms (3.5 ms) | **0.61×** | 22.8 | 81.9 |
-| `pileup_10kb_baq` | 1 | 158.2 ms (0.7 ms) | 159.8 ms (0.4 ms) | **0.99×** | 86.9 | 95.3 |
-| `pileup_10kb_baq` | default | 160.1 ms (2.6 ms) | 170.0 ms (4.4 ms) | **0.94×** | 85.9 | 140.1 |
+| `pileup_10kb_nobaq` | 1 | 15.2 ms (0.1 ms) | 13.7 ms (0.2 ms) | **1.11×** | 22.8 | 24.2 |
+| `pileup_10kb_nobaq` | default | 15.2 ms (0.2 ms) | 14.6 ms (9.3 ms) | **1.04×** | 22.9 | 31.0 |
+| `pileup_10kb_baq` | 1 | 160.1 ms (0.2 ms) | 142.5 ms (0.7 ms) | **1.12×** | 85.2 | 88.0 |
+| `pileup_10kb_baq` | default | 160.4 ms (0.7 ms) | 144.1 ms (0.6 ms) | **1.11×** | 85.7 | 93.5 |
 | `count_coverage_100kb` | 1 | 326.2 ms (0.6 ms) | 36.3 ms (1.5 ms) | **8.99×** | 24.4 | 26.7 |
 | `count_coverage_100kb` | default | 325.2 ms (2.4 ms) | 34.1 ms (1.7 ms) | **9.54×** | 25.1 | 36.1 |
 | `faidx_10k_windows` | 1 | 75.0 ms (0.3 ms) | 74.8 ms (0.2 ms) | **1.00×** | 22.1 | 22.1 |
@@ -50,6 +50,6 @@
 
 | Platform | Arch / Python | Rust tests | Pytest | 3.14t | Parity Hash | Native Bench |
 |---|---|---:|---:|---|---|---|
-| `linux` | x86_64 / Py 3.12.16 | pass | 102 passed | 64 passed (gil=False) | match | scan=488ms (5.56×), cov=34.1ms (9.54×) |
-| `macos` | arm64 / Py 3.12.9 | pass | 100 passed | 62 passed (gil=False) | match | scan=353ms (5.85×), cov=17.8ms (9.57×) |
+| `linux` | x86_64 / Py 3.12.16 | pass | 102 passed | — | match | — |
+| `macos` | arm64 / Py 3.12.9 | pass | 100 passed | — | match | — |
 | `windows` | AMD64 / Py 3.12.16 | pass | 100 passed | 62 passed (gil=False) | match | scan=790ms, cov=49.2ms |

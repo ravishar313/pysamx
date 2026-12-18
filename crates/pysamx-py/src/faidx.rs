@@ -6,8 +6,11 @@ use std::sync::Mutex;
 use pyo3::exceptions::{PyFileNotFoundError, PyKeyError, PyOSError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes};
-use samx_core::faidx::index::Format;
+use samx_core::faidx::index::{Format, Index, read_fai};
 use samx_core::faidx::{Faidx, FetchError};
+
+const MAX_REMOTE_INDEX_BYTES: u64 = 256 << 20;
+const MAX_REMOTE_FASTA_BYTES: u64 = 256 << 20;
 
 fn extract_path(obj: &Bound<'_, PyAny>) -> PyResult<String> {
     if let Ok(s) = obj.extract::<String>() {
@@ -35,10 +38,149 @@ fn closed_err() -> PyErr {
     PyValueError::new_err("I/O operation on closed file")
 }
 
+fn append_url_ext(url: &str, ext: &str) -> String {
+    match url.split_once('?') {
+        Some((base, q)) => format!("{base}{ext}?{q}"),
+        None => format!("{url}{ext}"),
+    }
+}
+
+pub(crate) enum FastaBackend {
+    Indexed(Faidx),
+    /// Fallback for HTTP(S) servers that ignore `Range` headers (e.g. Python's
+    /// `SimpleHTTPRequestHandler`). Only plain (uncompressed) FASTA is buffered in memory.
+    Buffered {
+        index: Index,
+        data: Vec<u8>,
+    },
+}
+
+impl FastaBackend {
+    fn index(&self) -> &Index {
+        match self {
+            Self::Indexed(f) => &f.index,
+            Self::Buffered { index, .. } => index,
+        }
+    }
+
+    fn fetch_seq(&mut self, id: usize, beg: i64, stop: i64, filename: &str) -> PyResult<Vec<u8>> {
+        match self {
+            Self::Indexed(faidx) => {
+                let name = faidx.index.name(id).to_vec();
+                faidx
+                    .fetch_seq64(&name, beg, stop - 1)
+                    .map_err(|err| match err {
+                        FetchError::NotFound => PyKeyError::new_err(format!(
+                            "sequence '{}' not present",
+                            String::from_utf8_lossy(&name)
+                        )),
+                        FetchError::Failed => {
+                            PyOSError::new_err(format!("error fetching sequence from '{filename}'"))
+                        }
+                    })
+            }
+            Self::Buffered { index, data } => {
+                let entry = &index.entries[id];
+                let line_blen = entry.line_blen;
+                if line_blen == 0 {
+                    return Ok(Vec::new());
+                }
+                let line_len = line_blen.saturating_add(u64::from(entry.line_extra));
+                let mut pos = beg.max(0) as u64;
+                let end = (stop.max(0) as u64).min(entry.len);
+                let mut out = Vec::with_capacity(end.saturating_sub(pos) as usize);
+                while pos < end {
+                    let line_idx = pos / line_blen;
+                    let col = pos % line_blen;
+                    let take = (line_blen - col).min(end - pos) as usize;
+                    let byte_off = entry
+                        .seq_offset
+                        .saturating_add(line_idx.saturating_mul(line_len))
+                        .saturating_add(col) as usize;
+                    let slice = data.get(byte_off..byte_off + take).ok_or_else(|| {
+                        PyOSError::new_err(format!("error fetching sequence from '{filename}'"))
+                    })?;
+                    out.extend_from_slice(slice);
+                    pos += take as u64;
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    fn parse_region(&self, reg: &[u8]) -> Option<(usize, i64, i64)> {
+        match self {
+            Self::Indexed(faidx) => faidx.parse_region(reg),
+            Self::Buffered { index, .. } => {
+                // Support `name`, `name:start-end`, `name:start`, and `{name}:start-end`.
+                let s = std::str::from_utf8(reg).ok()?;
+                let (name, rest) = if let Some(after_brace) = s.strip_prefix('{') {
+                    let (n, r) = after_brace.split_once('}')?;
+                    (n, r.strip_prefix(':'))
+                } else if let Some((n, r)) = s.rsplit_once(':') {
+                    if index.id(s.as_bytes()).is_some() {
+                        (s, None)
+                    } else {
+                        (n, Some(r))
+                    }
+                } else {
+                    (s, None)
+                };
+                let id = index.id(name.as_bytes())?;
+                let len = index.entries[id].len as i64;
+                let Some(range) = rest else {
+                    return Some((id, 0, len));
+                };
+                if range.is_empty() {
+                    return Some((id, 0, len));
+                }
+                if let Some((a, b)) = range.split_once('-') {
+                    let beg1: i64 = a.replace(',', "").parse().ok()?;
+                    if beg1 < 1 {
+                        return None;
+                    }
+                    let end1: i64 = if b.is_empty() {
+                        len
+                    } else {
+                        b.replace(',', "").parse().ok()?
+                    };
+                    if end1 < beg1 {
+                        return None;
+                    }
+                    Some((id, beg1 - 1, end1))
+                } else {
+                    let beg1: i64 = range.replace(',', "").parse().ok()?;
+                    if beg1 < 1 {
+                        return None;
+                    }
+                    Some((id, beg1 - 1, len))
+                }
+            }
+        }
+    }
+}
+
+fn try_load_buffered_http(url: &str, fai: Option<&str>) -> Option<FastaBackend> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return None;
+    }
+    let fai_url = match fai {
+        Some(p) => p.to_string(),
+        None => append_url_ext(url, ".fai"),
+    };
+    let fai_bytes = samx_core::io::read_bytes(&fai_url, MAX_REMOTE_INDEX_BYTES).ok()?;
+    let index = read_fai(&fai_bytes, &fai_url, Format::Fasta).ok()?;
+    let data = samx_core::io::read_bytes(url, MAX_REMOTE_FASTA_BYTES).ok()?;
+    if data.starts_with(&[0x1f, 0x8b]) {
+        return None;
+    }
+    Some(FastaBackend::Buffered { index, data })
+}
+
 #[pyclass(name = "FastaFile", module = "pysamx")]
 pub struct PyFastaFile {
     pub(crate) filename: String,
-    pub(crate) inner: Mutex<Option<Faidx>>,
+    pub(crate) inner: Mutex<Option<FastaBackend>>,
 }
 
 impl PyFastaFile {
@@ -46,13 +188,13 @@ impl PyFastaFile {
         &self.filename
     }
 
-    fn with_faidx<T>(&self, f: impl FnOnce(&mut Faidx) -> PyResult<T>) -> PyResult<T> {
+    fn with_backend<T>(&self, f: impl FnOnce(&mut FastaBackend) -> PyResult<T>) -> PyResult<T> {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let faidx = guard.as_mut().ok_or_else(closed_err)?;
-        f(faidx)
+        let backend = guard.as_mut().ok_or_else(closed_err)?;
+        f(backend)
     }
 }
 
@@ -76,13 +218,37 @@ impl PyFastaFile {
             )));
         }
 
-        let faidx = py
-            .detach(|| Faidx::load3(&path, fai.as_deref(), gzi.as_deref(), Format::Fasta))
+        // Match upstream pysam (libcfaidx.pyx): explicit index paths must exist rather than
+        // being auto-created.
+        if let Some(ref fai_path) = fai
+            && !fai_path.contains("://")
+            && !Path::new(fai_path).exists()
+        {
+            return Err(PyOSError::new_err(format!(
+                "filename {fai_path} does not exist"
+            )));
+        }
+        if let Some(ref gzi_path) = gzi
+            && !gzi_path.contains("://")
+            && !Path::new(gzi_path).exists()
+        {
+            return Err(PyOSError::new_err(format!(
+                "filename {gzi_path} does not exist"
+            )));
+        }
+
+        let backend = py
+            .detach(|| -> Result<FastaBackend, ()> {
+                match Faidx::load3(&path, fai.as_deref(), gzi.as_deref(), Format::Fasta) {
+                    Ok(faidx) => Ok(FastaBackend::Indexed(faidx)),
+                    Err(()) => try_load_buffered_http(&path, fai.as_deref()).ok_or(()),
+                }
+            })
             .map_err(|()| PyOSError::new_err(format!("could not open `{path}`")))?;
 
         Ok(Self {
             filename: path,
-            inner: Mutex::new(Some(faidx)),
+            inner: Mutex::new(Some(backend)),
         })
     }
 
@@ -93,11 +259,12 @@ impl PyFastaFile {
 
     #[getter]
     fn references(&self) -> PyResult<Vec<String>> {
-        self.with_faidx(|faidx| {
-            let n = faidx.index.entries.len();
+        self.with_backend(|backend| {
+            let idx = backend.index();
+            let n = idx.entries.len();
             let mut out = Vec::with_capacity(n);
             for i in 0..n {
-                out.push(String::from_utf8_lossy(faidx.index.name(i)).into_owned());
+                out.push(String::from_utf8_lossy(idx.name(i)).into_owned());
             }
             Ok(out)
         })
@@ -105,12 +272,12 @@ impl PyFastaFile {
 
     #[getter]
     fn lengths(&self) -> PyResult<Vec<u64>> {
-        self.with_faidx(|faidx| Ok(faidx.index.entries.iter().map(|e| e.len).collect()))
+        self.with_backend(|backend| Ok(backend.index().entries.iter().map(|e| e.len).collect()))
     }
 
     #[getter]
     fn nreferences(&self) -> PyResult<usize> {
-        self.with_faidx(|faidx| Ok(faidx.index.entries.len()))
+        self.with_backend(|backend| Ok(backend.index().entries.len()))
     }
 
     fn __len__(&self) -> PyResult<usize> {
@@ -152,7 +319,7 @@ impl PyFastaFile {
     }
 
     fn __contains__(&self, reference: &str) -> PyResult<bool> {
-        self.with_faidx(|faidx| Ok(faidx.index.id(reference.as_bytes()).is_some()))
+        self.with_backend(|backend| Ok(backend.index().id(reference.as_bytes()).is_some()))
     }
 
     fn __getitem__(&self, py: Python<'_>, reference: &str) -> PyResult<String> {
@@ -160,9 +327,9 @@ impl PyFastaFile {
     }
 
     fn get_reference_length(&self, reference: &str) -> PyResult<u64> {
-        self.with_faidx(|faidx| {
-            faidx
-                .index
+        self.with_backend(|backend| {
+            backend
+                .index()
                 .get(reference.as_bytes())
                 .map(|e| e.len)
                 .ok_or_else(|| PyKeyError::new_err(reference.to_string()))
@@ -179,19 +346,23 @@ impl PyFastaFile {
         region: Option<&str>,
     ) -> PyResult<String> {
         if reference.is_none() && region.is_none() {
+            return Err(PyValueError::new_err("neither contig nor region are given"));
+        }
+        if region.is_some() && (reference.is_some() || start.is_some() || end.is_some()) {
             return Err(PyValueError::new_err(
-                "neither contig nor region are given",
+                "cannot specify both contig/reference and region",
             ));
         }
 
         py.detach(|| {
-            self.with_faidx(|faidx| {
+            self.with_backend(|backend| {
                 let (id, beg, stop) = if let Some(reg) = region {
-                    if let Some(id) = faidx.index.id(reg.as_bytes()) {
-                        let len = faidx.index.entries[id].len as i64;
+                    let idx = backend.index();
+                    if let Some(id) = idx.id(reg.as_bytes()) {
+                        let len = idx.entries[id].len as i64;
                         (id, 0, len)
-                    } else if let Some((id, b, e)) = faidx.parse_region(reg.as_bytes()) {
-                        let len = faidx.index.entries[id].len as i64;
+                    } else if let Some((id, b, e)) = backend.parse_region(reg.as_bytes()) {
+                        let len = backend.index().entries[id].len as i64;
                         let b = b.clamp(0, len);
                         let e = e.clamp(0, len);
                         (id, b, e)
@@ -204,7 +375,7 @@ impl PyFastaFile {
                         } else {
                             reg
                         };
-                        if faidx.index.id(name_part.as_bytes()).is_some() {
+                        if backend.index().id(name_part.as_bytes()).is_some() {
                             return Err(PyValueError::new_err(format!("invalid region '{reg}'")));
                         }
                         return Err(PyKeyError::new_err(format!(
@@ -213,33 +384,33 @@ impl PyFastaFile {
                     }
                 } else {
                     let ref_name = reference.expect("checked above");
-                    if let Some(s) = start {
-                        if s < 0 {
-                            return Err(PyValueError::new_err(format!("start out of range ({s})")));
-                        }
+                    if let Some(s) = start
+                        && s < 0
+                    {
+                        return Err(PyValueError::new_err(format!("start out of range ({s})")));
                     }
-                    if let (Some(s), Some(e)) = (start, end) {
-                        if e < s {
-                            return Err(PyValueError::new_err(format!(
-                                "invalid coordinates: start ({s}) > stop ({e})"
-                            )));
-                        }
+                    if let (Some(s), Some(e)) = (start, end)
+                        && e < s
+                    {
+                        return Err(PyValueError::new_err(format!(
+                            "invalid coordinates: start ({s}) > stop ({e})"
+                        )));
                     }
-                    if start.is_none() {
-                        if let Some(e) = end {
-                            if e < 0 {
-                                return Err(PyValueError::new_err(format!(
-                                    "invalid coordinates: start (0) > stop ({e})"
-                                )));
-                            }
-                        }
+                    if start.is_none()
+                        && let Some(e) = end
+                        && e < 0
+                    {
+                        return Err(PyValueError::new_err(format!(
+                            "invalid coordinates: start (0) > stop ({e})"
+                        )));
                     }
-                    let Some(id) = faidx.index.id(ref_name.as_bytes()) else {
+                    let idx = backend.index();
+                    let Some(id) = idx.id(ref_name.as_bytes()) else {
                         return Err(PyKeyError::new_err(format!(
                             "sequence '{ref_name}' not present"
                         )));
                     };
-                    let len = faidx.index.entries[id].len as i64;
+                    let len = idx.entries[id].len as i64;
                     let b = start.unwrap_or(0).clamp(0, len);
                     let e = end.unwrap_or(len).clamp(0, len);
                     (id, b, e)
@@ -249,19 +420,7 @@ impl PyFastaFile {
                     return Ok(String::new());
                 }
 
-                let name = faidx.index.name(id).to_vec();
-                let bytes = faidx
-                    .fetch_seq64(&name, beg, stop - 1)
-                    .map_err(|err| match err {
-                        FetchError::NotFound => PyKeyError::new_err(format!(
-                            "sequence '{}' not present",
-                            String::from_utf8_lossy(&name)
-                        )),
-                        FetchError::Failed => {
-                            PyOSError::new_err(format!("error fetching sequence from '{}'", self.filename))
-                        }
-                    })?;
-
+                let bytes = backend.fetch_seq(id, beg, stop, &self.filename)?;
                 Ok(String::from_utf8_lossy(&bytes).into_owned())
             })
         })

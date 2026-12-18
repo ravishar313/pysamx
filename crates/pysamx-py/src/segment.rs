@@ -1,12 +1,15 @@
 //! `AlignedSegment` PyO3 binding (Phase 1A).
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::sync::Arc;
 
 use noodles::sam;
 use noodles::sam::alignment::RecordBuf;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyAssertionError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyTuple, PyType};
 use samx_core::header::Header;
@@ -14,9 +17,7 @@ use samx_core::pileup::bam::{Bam, SEQ_NT16_STR, SEQ_NT16_TABLE, cigar_type};
 use samx_core::pileup::mods::{BaseMod, ModState};
 
 use crate::header::{PyAlignmentHeader, header_from_state};
-use crate::shared::{
-    bam_to_disk_bytes, build_bam, empty_bam, io_err, record_buf_to_bam, reg2bin,
-};
+use crate::shared::{bam_to_disk_bytes, build_bam, empty_bam, io_err, record_buf_to_bam, reg2bin};
 use crate::tags::{
     all_aux_sam_fields, get_tag, get_tags, has_tag, py_uint8_array, py_uint32_array, set_tag,
     set_tags,
@@ -134,13 +135,43 @@ impl PyAlignedSegment {
     }
 
     fn qual_slice_bounds(&self) -> (usize, usize) {
-        let l_seq = self.bam.l_qseq();
-        if self.bam.cigar.is_empty() || l_seq == 0 {
+        if self.bam.cigar.is_empty() {
             return (0, 0);
         }
-        let start = leading_soft_clip(&self.bam.cigar).min(l_seq);
-        let trailing = trailing_soft_clip(&self.bam.cigar).min(l_seq - start);
-        (start, l_seq - trailing)
+        let total = if self.bam.l_qseq() > 0 {
+            self.bam.l_qseq()
+        } else {
+            self.bam
+                .cigar
+                .iter()
+                .filter(|&&c| cigar_type(c & 0xf) & 1 != 0)
+                .map(|&c| (c >> 4) as usize)
+                .sum()
+        };
+        if total == 0 {
+            return (0, 0);
+        }
+        let start = leading_soft_clip(&self.bam.cigar).min(total);
+        let trailing = trailing_soft_clip(&self.bam.cigar).min(total - start);
+        (start, total - trailing)
+    }
+
+    fn validate_tid(&self, tid: i32) -> PyResult<()> {
+        if tid == -1 {
+            return Ok(());
+        }
+        if tid < -1 {
+            return Err(PyValueError::new_err(format!("invalid reference id {tid}")));
+        }
+        if let Some(ref hdr) = self.header {
+            let n = hdr.parsed().reference_sequences().len();
+            if (tid as usize) >= n {
+                return Err(PyValueError::new_err(format!(
+                    "reference id {tid} does not exist in header"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn ref_name_for_tid(&self, tid: i32) -> PyResult<Option<String>> {
@@ -163,12 +194,19 @@ impl PyAlignedSegment {
         let Some(name) = name else {
             return Ok(-1);
         };
+        if name == "*" {
+            return Ok(-1);
+        }
         let Some(ref hdr) = self.header else {
             return Err(PyValueError::new_err(
                 "segment has no header associated with it",
             ));
         };
-        match hdr.parsed().reference_sequences().get_index_of(name.as_bytes()) {
+        match hdr
+            .parsed()
+            .reference_sequences()
+            .get_index_of(name.as_bytes())
+        {
             Some(i) => Ok(i as i32),
             None => Err(PyValueError::new_err(format!(
                 "invalid reference name '{name}'"
@@ -181,12 +219,18 @@ impl PyAlignedSegment {
             .bam
             .aux_get(b"MD")
             .ok_or_else(|| PyValueError::new_err("MD tag not present"))?;
-        if md.is_empty() || md[0] != b'Z' {
-            return Err(PyValueError::new_err("MD tag is not a string"));
+        if md.is_empty() {
+            return Err(PyValueError::new_err("MD tag not present"));
         }
-        let s = &md[1..];
-        let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
-        Ok(&s[..end])
+        match md[0] {
+            b'Z' => {
+                let s = &md[1..];
+                let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+                Ok(&s[..end])
+            }
+            b'A' if md.len() >= 2 => Ok(&md[1..2]),
+            _ => Err(PyTypeError::new_err("MD tag is not a string")),
+        }
     }
 
     fn modified_bases_impl(&self, py: Python<'_>, forward: bool) -> PyResult<Py<PyDict>> {
@@ -300,7 +344,9 @@ fn parse_cigar_string(s: &str) -> PyResult<Vec<u32>> {
             i += 1;
         }
         if i == start || i >= bytes.len() {
-            return Err(PyValueError::new_err(format!("invalid CIGAR string: {s:?}")));
+            return Err(PyValueError::new_err(format!(
+                "invalid CIGAR string: {s:?}"
+            )));
         }
         let len: u32 = s[start..i]
             .parse()
@@ -311,10 +357,7 @@ fn parse_cigar_string(s: &str) -> PyResult<Vec<u32>> {
             .iter()
             .position(|&c| c == op_byte)
             .ok_or_else(|| {
-                PyValueError::new_err(format!(
-                    "invalid CIGAR op '{}' in {s:?}",
-                    op_byte as char
-                ))
+                PyValueError::new_err(format!("invalid CIGAR op '{}' in {s:?}", op_byte as char))
             })? as u32;
         out.push((len << 4) | op);
     }
@@ -432,7 +475,9 @@ impl PyAlignedSegment {
 
     #[getter]
     fn header(&self) -> Option<PyAlignmentHeader> {
-        self.header.as_ref().map(|h| PyAlignmentHeader::from_arc(Arc::clone(h)))
+        self.header
+            .as_ref()
+            .map(|h| PyAlignmentHeader::from_arc(Arc::clone(h)))
     }
 
     #[setter]
@@ -498,8 +543,10 @@ impl PyAlignedSegment {
     }
 
     #[setter]
-    fn set_reference_id(&mut self, tid: i32) {
+    fn set_reference_id(&mut self, tid: i32) -> PyResult<()> {
+        self.validate_tid(tid)?;
         self.bam.data[0..4].copy_from_slice(&tid.to_le_bytes());
+        Ok(())
     }
 
     #[getter]
@@ -508,8 +555,8 @@ impl PyAlignedSegment {
     }
 
     #[setter]
-    fn set_tid(&mut self, tid: i32) {
-        self.set_reference_id(tid);
+    fn set_tid(&mut self, tid: i32) -> PyResult<()> {
+        self.set_reference_id(tid)
     }
 
     #[getter]
@@ -518,8 +565,8 @@ impl PyAlignedSegment {
     }
 
     #[setter]
-    fn set_rname(&mut self, tid: i32) {
-        self.set_reference_id(tid);
+    fn set_rname(&mut self, tid: i32) -> PyResult<()> {
+        self.set_reference_id(tid)
     }
 
     #[getter]
@@ -530,8 +577,7 @@ impl PyAlignedSegment {
     #[setter]
     fn set_reference_name(&mut self, name: Option<&str>) -> PyResult<()> {
         let tid = self.tid_for_ref_name(name)?;
-        self.set_reference_id(tid);
-        Ok(())
+        self.set_reference_id(tid)
     }
 
     #[getter]
@@ -577,11 +623,7 @@ impl PyAlignedSegment {
     fn reference_end(&self) -> Option<i64> {
         let rlen = self.reference_length()?;
         let pos = self.bam.pos();
-        if pos < 0 {
-            None
-        } else {
-            Some(pos + rlen)
-        }
+        if pos < 0 { None } else { Some(pos + rlen) }
     }
 
     #[getter]
@@ -615,8 +657,10 @@ impl PyAlignedSegment {
     }
 
     #[setter]
-    fn set_next_reference_id(&mut self, mtid: i32) {
+    fn set_next_reference_id(&mut self, mtid: i32) -> PyResult<()> {
+        self.validate_tid(mtid)?;
         self.bam.data[20..24].copy_from_slice(&mtid.to_le_bytes());
+        Ok(())
     }
 
     #[getter]
@@ -625,8 +669,8 @@ impl PyAlignedSegment {
     }
 
     #[setter]
-    fn set_mrnm(&mut self, mtid: i32) {
-        self.set_next_reference_id(mtid);
+    fn set_mrnm(&mut self, mtid: i32) -> PyResult<()> {
+        self.set_next_reference_id(mtid)
     }
 
     #[getter]
@@ -636,9 +680,12 @@ impl PyAlignedSegment {
 
     #[setter]
     fn set_next_reference_name(&mut self, name: Option<&str>) -> PyResult<()> {
-        let mtid = self.tid_for_ref_name(name)?;
-        self.set_next_reference_id(mtid);
-        Ok(())
+        let mtid = if name == Some("=") {
+            self.bam.tid()
+        } else {
+            self.tid_for_ref_name(name)?
+        };
+        self.set_next_reference_id(mtid)
     }
 
     #[getter]
@@ -696,13 +743,7 @@ impl PyAlignedSegment {
         if self.bam.cigar.is_empty() {
             return None;
         }
-        Some(
-            self.bam
-                .cigar
-                .iter()
-                .map(|&c| (c & 0xf, c >> 4))
-                .collect(),
-        )
+        Some(self.bam.cigar.iter().map(|&c| (c & 0xf, c >> 4)).collect())
     }
 
     #[setter]
@@ -716,7 +757,9 @@ impl PyAlignedSegment {
                         return Err(PyValueError::new_err(format!("invalid CIGAR op {op}")));
                     }
                     if len >= (1 << 28) {
-                        return Err(PyValueError::new_err(format!("CIGAR length {len} too large")));
+                        return Err(PyValueError::new_err(format!(
+                            "CIGAR length {len} too large"
+                        )));
                     }
                     v.push((len << 4) | op);
                 }
@@ -775,10 +818,7 @@ impl PyAlignedSegment {
                 counts[10] = v.min(u32::MAX as i64) as u32;
             }
         }
-        Ok((
-            py_uint32_array(py, &counts)?,
-            py_uint32_array(py, &blocks)?,
-        ))
+        Ok((py_uint32_array(py, &counts)?, py_uint32_array(py, &blocks)?))
     }
 
     // ---- sequence & qualities ----
@@ -836,6 +876,9 @@ impl PyAlignedSegment {
                 Ok(())
             }
             Some(obj) => {
+                if let Ok(s) = obj.cast::<pyo3::types::PyString>() {
+                    return self.set_query_qualities_str(Some(s.to_str()?));
+                }
                 let vals: Vec<u8> = if let Ok(b) = obj.cast::<PyBytes>() {
                     b.as_bytes().to_vec()
                 } else {
@@ -878,7 +921,7 @@ impl PyAlignedSegment {
     fn set_query_qualities_str(&mut self, s: Option<&str>) -> PyResult<()> {
         let l_seq = self.bam.l_qseq();
         match s {
-            None | Some("*") => {
+            None | Some("*") | Some("") => {
                 if l_seq > 0 {
                     self.bam.qual_mut().fill(0xff);
                 }
@@ -898,9 +941,9 @@ impl PyAlignedSegment {
                     ));
                 }
                 for (dst, &src) in self.bam.qual_mut().iter_mut().zip(bytes.iter()) {
-                    *dst = src.checked_sub(33).ok_or_else(|| {
-                        PyValueError::new_err("quality ASCII character below 33")
-                    })?;
+                    *dst = src
+                        .checked_sub(33)
+                        .ok_or_else(|| PyValueError::new_err("quality ASCII character below 33"))?;
                 }
                 Ok(())
             }
@@ -967,12 +1010,34 @@ impl PyAlignedSegment {
     }
 
     #[getter]
+    fn query(&self) -> Option<String> {
+        self.query_alignment_sequence()
+    }
+
+    #[getter]
     fn query_alignment_qualities(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         if !self.has_qual() {
             return Ok(None);
         }
         let (s, e) = self.qual_slice_bounds();
         Ok(Some(py_uint8_array(py, &self.bam.qual()[s..e])?))
+    }
+
+    #[getter]
+    fn qqual(&self) -> Option<String> {
+        if !self.has_qual() {
+            return None;
+        }
+        let (s, e) = self.qual_slice_bounds();
+        let quals = self.bam.qual();
+        let s = s.min(quals.len());
+        let e = e.min(quals.len());
+        Some(
+            quals[s..e]
+                .iter()
+                .map(|&q| (q.saturating_add(33)) as char)
+                .collect(),
+        )
     }
 
     fn infer_query_length(&self) -> Option<usize> {
@@ -1274,8 +1339,8 @@ impl PyAlignedSegment {
                                 Some(MdEvent::Match) => seq_base_at(qpos).to_ascii_uppercase(),
                                 Some(MdEvent::Mismatch(b)) => b.to_ascii_lowercase(),
                                 _ => {
-                                    return Err(PyValueError::new_err(
-                                        "MD tag does not match CIGAR",
+                                    return Err(PyAssertionError::new_err(
+                                        "Invalid MD tag: MD tag does not match CIGAR",
                                     ));
                                 }
                             };
@@ -1295,7 +1360,7 @@ impl PyAlignedSegment {
                         rpos += 1;
                     }
                 }
-                1 | 4 => {
+                1 | 4 | 6 => {
                     for _ in 0..len {
                         if !matches_only {
                             match (with_seq, with_cigar) {
@@ -1312,10 +1377,10 @@ impl PyAlignedSegment {
                     for _ in 0..len {
                         if let Some(ref events) = md_events {
                             let base_ch = match events.get(md_idx) {
-                                Some(MdEvent::Deletion(b)) => b.to_ascii_uppercase(),
+                                Some(MdEvent::Deletion(b)) => *b,
                                 _ => {
-                                    return Err(PyValueError::new_err(
-                                        "MD tag does not match CIGAR deletion",
+                                    return Err(PyAssertionError::new_err(
+                                        "Invalid MD tag: MD tag does not match CIGAR deletion",
                                     ));
                                 }
                             };
@@ -1351,13 +1416,25 @@ impl PyAlignedSegment {
                         rpos += 1;
                     }
                 }
-                _ => {} // H, P
+                _ => {} // H
             }
+        }
+        if let Some(ref events) = md_events
+            && md_idx != events.len()
+        {
+            return Err(PyAssertionError::new_err(format!(
+                "Invalid MD tag: MD length {} mismatch with CIGAR length {}",
+                events.len(),
+                md_idx
+            )));
         }
         Ok(out.unbind())
     }
 
     fn get_reference_sequence(&self) -> PyResult<String> {
+        if self.bam.cigar.is_empty() {
+            return Err(PyValueError::new_err("CIGAR field not present"));
+        }
         let events = expand_md(self.md_tag_bytes()?)?;
         let mut out = String::new();
         let mut md_idx = 0usize;
@@ -1384,16 +1461,14 @@ impl PyAlignedSegment {
                                 out.push(b.to_ascii_lowercase() as char);
                             }
                             _ => {
-                                return Err(PyValueError::new_err(
-                                    "MD tag does not match CIGAR",
-                                ));
+                                return Err(PyValueError::new_err("MD tag does not match CIGAR"));
                             }
                         }
                         md_idx += 1;
                         qpos += 1;
                     }
                 }
-                1 | 4 => qpos += len,
+                1 | 4 | 6 => qpos += len,
                 2 => {
                     for _ in 0..len {
                         match events.get(md_idx) {
@@ -1449,12 +1524,7 @@ impl PyAlignedSegment {
     // ---- auxiliary tags ----
 
     #[pyo3(signature = (tag, with_value_type=false))]
-    fn get_tag(
-        &self,
-        py: Python<'_>,
-        tag: &str,
-        with_value_type: bool,
-    ) -> PyResult<Py<PyAny>> {
+    fn get_tag(&self, py: Python<'_>, tag: &str, with_value_type: bool) -> PyResult<Py<PyAny>> {
         get_tag(py, &self.bam, tag, with_value_type)
     }
 
@@ -1545,7 +1615,9 @@ impl PyAlignedSegment {
         };
         let tlen = self.bam.isize();
         let seq = self.decoded_seq().unwrap_or_else(|| "*".to_string());
-        let qual = self.query_qualities_str().unwrap_or_else(|| "*".to_string());
+        let qual = self
+            .query_qualities_str()
+            .unwrap_or_else(|| "*".to_string());
 
         let mut line = format!(
             "{qname_str}\t{flag}\t{rname}\t{pos_1}\t{mapq}\t{cigar}\t{rnext}\t{pnext_1}\t{tlen}\t{seq}\t{qual}"
@@ -1640,7 +1712,8 @@ impl PyAlignedSegment {
         d.set_item("seq", self.decoded_seq().unwrap_or_else(|| "*".to_string()))?;
         d.set_item(
             "qual",
-            self.query_qualities_str().unwrap_or_else(|| "*".to_string()),
+            self.query_qualities_str()
+                .unwrap_or_else(|| "*".to_string()),
         )?;
         let tags = all_aux_sam_fields(&self.bam)?;
         if !tags.is_empty() {
@@ -1709,6 +1782,56 @@ impl PyAlignedSegment {
             self.bam.tid(),
             self.bam.pos()
         )
+    }
+
+    fn compare(&self, other: &Bound<'_, PyAny>) -> PyResult<i32> {
+        if other.is_none() {
+            return Ok(-1);
+        }
+        let other_seg = other
+            .cast::<PyAlignedSegment>()
+            .map_err(|_| PyTypeError::new_err("other must be an AlignedSegment or None"))?;
+        let o = other_seg.borrow();
+        let ord = self
+            .bam
+            .pos()
+            .cmp(&o.bam.pos())
+            .then_with(|| self.bam.tid().cmp(&o.bam.tid()))
+            .then_with(|| self.bam.mapq().cmp(&o.bam.mapq()))
+            .then_with(|| self.bam.flag().cmp(&o.bam.flag()))
+            .then_with(|| self.bam.mtid().cmp(&o.bam.mtid()))
+            .then_with(|| self.bam.mpos().cmp(&o.bam.mpos()))
+            .then_with(|| self.bam.isize().cmp(&o.bam.isize()))
+            .then_with(|| self.bam.qname().cmp(o.bam.qname()))
+            .then_with(|| self.bam.cigar.cmp(&o.bam.cigar))
+            .then_with(|| self.bam.l_qseq().cmp(&o.bam.l_qseq()))
+            .then_with(|| self.bam.seq().cmp(o.bam.seq()))
+            .then_with(|| self.bam.qual().cmp(o.bam.qual()))
+            .then_with(|| self.bam.aux().cmp(o.bam.aux()));
+        Ok(match ord {
+            Ordering::Less => -1,
+            Ordering::Equal => 0,
+            Ordering::Greater => 1,
+        })
+    }
+
+    fn __hash__(&self) -> isize {
+        let mut h = DefaultHasher::new();
+        self.bam.tid().hash(&mut h);
+        self.bam.pos().hash(&mut h);
+        self.bam.mapq().hash(&mut h);
+        self.bam.flag().hash(&mut h);
+        self.bam.mtid().hash(&mut h);
+        self.bam.mpos().hash(&mut h);
+        self.bam.isize().hash(&mut h);
+        self.bam.qname().hash(&mut h);
+        self.bam.cigar.hash(&mut h);
+        self.bam.l_qseq().hash(&mut h);
+        self.bam.seq().hash(&mut h);
+        self.bam.qual().hash(&mut h);
+        self.bam.aux().hash(&mut h);
+        let v = h.finish() as isize;
+        if v == -1 { -2 } else { v }
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
@@ -1780,7 +1903,9 @@ impl PyAlignedSegment {
             .cast::<PyTuple>()
             .map_err(|_| PyTypeError::new_err("state must be a tuple"))?;
         if tup.len() != 5 {
-            return Err(PyValueError::new_err("invalid pickled AlignedSegment state"));
+            return Err(PyValueError::new_err(
+                "invalid pickled AlignedSegment state",
+            ));
         }
         let raw: Vec<u8> = tup.get_item(0)?.cast::<PyBytes>()?.as_bytes().to_vec();
         let pos: i64 = tup.get_item(1)?.extract()?;
@@ -1795,7 +1920,9 @@ impl PyAlignedSegment {
         };
         let mut bam = Bam::default();
         bam.load(raw).map_err(io_err)?;
-        if pos > i64::from(i32::MAX) || mpos > i64::from(i32::MAX) || tlen.abs() > i64::from(i32::MAX)
+        if pos > i64::from(i32::MAX)
+            || mpos > i64::from(i32::MAX)
+            || tlen.abs() > i64::from(i32::MAX)
         {
             bam.set_wide(pos, mpos, tlen);
         }

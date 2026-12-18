@@ -1,0 +1,113 @@
+name: ci
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  check-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+          rustup default stable
+          rustc --version
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        run: cargo test --workspace --locked
+
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install maturin pytest hypothesis numpy polars pyarrow mypy
+
+      - name: Build & test extension (CPython 3.12)
+        run: |
+          maturin develop
+          pytest -v
+          mypy python/pysamx
+
+      - name: Third-party notices check
+        run: python3 scripts/third_party_notices.py --check
+
+  test-free-threaded:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv and Python 3.14t
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/uv" python install 3.14t
+
+      - name: Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - name: Build & test free-threaded 3.14t (GIL disabled)
+        run: |
+          uv venv --python 3.14t .venv-ft
+          uv pip install --python .venv-ft/bin/python maturin pytest
+          .venv-ft/bin/python -c "import sys; assert not sys._is_gil_enabled(), 'GIL must be disabled'"
+          VIRTUAL_ENV="$PWD/.venv-ft" .venv-ft/bin/maturin develop
+          .venv-ft/bin/pytest -v tests/test_canary.py tests/test_header_segment.py tests/test_alignment_file.py tests/test_pileup.py tests/test_seq_bgz_cli.py tests/test_tabix.py tests/test_variant_file.py tests/test_v01_integration.py
+
+  test-cross-platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+
+      - name: Rust unit tests (pysamx-core)
+        run: cargo test -p pysamx-core --locked
+
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install maturin pytest hypothesis numpy polars pyarrow
+
+      - name: Build & test extension
+        run: |
+          maturin develop
+          pytest -v

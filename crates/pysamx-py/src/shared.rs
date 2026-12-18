@@ -61,7 +61,7 @@ pub fn reg2bin(beg: i64, end: i64) -> u16 {
         return (((1 << 6) - 1) / 7 + (beg >> 23)) as u16;
     }
     if beg >> 26 == end >> 26 {
-        return (((1 << 3) - 1) / 7 + (beg >> 26)) as u16;
+        return (1 + (beg >> 26)) as u16;
     }
     0
 }
@@ -115,7 +115,9 @@ pub fn build_bam(
         32 + l_read_name + written_cigar.len() * 4 + seq_packed.len() + l_seq + aux.len() + 16,
     );
     data.extend_from_slice(&tid.to_le_bytes());
-    data.extend_from_slice(&(pos.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32).to_le_bytes());
+    data.extend_from_slice(
+        &(pos.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32).to_le_bytes(),
+    );
     data.push(l_read_name as u8);
     data.push(mapq);
     data.extend_from_slice(&bin.to_le_bytes());
@@ -123,8 +125,12 @@ pub fn build_bam(
     data.extend_from_slice(&flag.to_le_bytes());
     data.extend_from_slice(&(l_seq as i32).to_le_bytes());
     data.extend_from_slice(&mtid.to_le_bytes());
-    data.extend_from_slice(&(mpos.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32).to_le_bytes());
-    data.extend_from_slice(&(tlen.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32).to_le_bytes());
+    data.extend_from_slice(
+        &(mpos.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32).to_le_bytes(),
+    );
+    data.extend_from_slice(
+        &(tlen.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32).to_le_bytes(),
+    );
     data.extend_from_slice(qname);
     data.push(0);
     for c in &written_cigar {

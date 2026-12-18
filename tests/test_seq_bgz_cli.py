@@ -133,19 +133,26 @@ def test_fasta_bgzf_crlf_noeol_and_autobuild(tmp_path: Path) -> None:
     assert (tmp_path / "auto.fa.gz.fai").exists()
     assert (tmp_path / "auto.fa.gz.gzi").exists()
 
-    # Custom filepath_index / filepath_index_compressed
+    # Custom filepath_index / filepath_index_compressed: missing explicit index raises OSError
+    # (matching pysam 0.24.1), while existing custom index paths open cleanly.
     custom_fai = tmp_path / "custom.fai"
     custom_gzi = tmp_path / "custom.gzi"
     gz_copy2 = tmp_path / "auto2.fa.gz"
     shutil.copy(FAIDX_DIR / "multi.fa.gz", gz_copy2)
+    with pytest.raises(OSError):
+        FastaFile(
+            gz_copy2,
+            filepath_index=custom_fai,
+            filepath_index_compressed=custom_gzi,
+        )
+    shutil.copy(tmp_path / "auto.fa.gz.fai", custom_fai)
+    shutil.copy(tmp_path / "auto.fa.gz.gzi", custom_gzi)
     with FastaFile(
         gz_copy2,
         filepath_index=custom_fai,
         filepath_index_compressed=custom_gzi,
     ) as fa:
         assert fa.fetch("seq3") == "GATTACA"
-    assert custom_fai.exists()
-    assert custom_gzi.exists()
 
 
 # ---------------------------------------------------------------------------

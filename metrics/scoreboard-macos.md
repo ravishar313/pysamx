@@ -1,6 +1,6 @@
 # pysamx vs pysam 0.24.1 Scoreboard
 
-- **Generated (UTC):** 2026-12-18T22:05:12.636127+00:00
+- **Generated (UTC):** 2026-12-18T23:10:09.336066+00:00
 - **Dataset tier:** `custom` (`/private/tmp/pysamx-mac-data`)
 - **Mode:** full (warmup=1, runs=3)
 - **CPU pinning:** `none` (taskset=False)
@@ -22,10 +22,10 @@
 | `bam_write_500k` | default | 12.177 s (7.408 s) | 2.536 s (166.0 ms) | **4.80×** | 29.4 | 42.3 |
 | `cram_scan_500k` | 1 | 562.6 ms (5.3 ms) | 515.3 ms (1.5 ms) | **1.09×** | 44.9 | 58.4 |
 | `cram_scan_500k` | default | 556.3 ms (8.7 ms) | 512.1 ms (5.8 ms) | **1.09×** | 59.1 | 61.4 |
-| `pileup_10kb_nobaq` | 1 | 7.1 ms (0.2 ms) | 9.3 ms (0.2 ms) | **0.76×** | 28.6 | 34.8 |
-| `pileup_10kb_nobaq` | default | 7.0 ms (0.2 ms) | 11.0 ms (0.1 ms) | **0.64×** | 28.4 | 52.3 |
-| `pileup_10kb_baq` | 1 | 84.1 ms (1.0 ms) | 70.7 ms (0.6 ms) | **1.19×** | 90.4 | 99.5 |
-| `pileup_10kb_baq` | default | 84.0 ms (0.5 ms) | 71.8 ms (1.2 ms) | **1.17×** | 90.2 | 113.4 |
+| `pileup_10kb_nobaq` | 1 | 7.1 ms (0.0 ms) | 8.0 ms (0.1 ms) | **0.88×** | — | — |
+| `pileup_10kb_nobaq` | default | 7.0 ms (0.1 ms) | 9.2 ms (0.0 ms) | **0.76×** | — | — |
+| `pileup_10kb_baq` | 1 | 82.9 ms (1.0 ms) | 61.3 ms (0.0 ms) | **1.35×** | — | — |
+| `pileup_10kb_baq` | default | 83.2 ms (0.4 ms) | 62.4 ms (0.4 ms) | **1.33×** | — | — |
 | `count_coverage_100kb` | 1 | 176.7 ms (2.4 ms) | 23.0 ms (0.1 ms) | **7.67×** | 30.4 | 31.1 |
 | `count_coverage_100kb` | default | 170.1 ms (1.3 ms) | 17.8 ms (0.2 ms) | **9.57×** | 30.5 | 42.0 |
 | `faidx_10k_windows` | 1 | 48.0 ms (2.7 ms) | 57.7 ms (2.4 ms) | **0.83×** | 26.9 | 24.2 |
@@ -50,5 +50,6 @@
 
 | Platform | Arch / Python | Rust tests | Pytest | 3.14t | Parity Hash | Native Bench |
 |---|---|---:|---:|---|---|---|
-| `linux` | x86_64 / Py 3.12.16 | pass | 102 passed | 64 passed (gil=False) | match | scan=488ms (5.56×), cov=34.1ms (9.54×) |
-| `windows` | AMD64 / Py 3.12.16 | pass | 100 passed | 62 passed (gil=False) | match | scan=790ms, cov=49.2ms |
+| `linux` | x86_64 / Py 3.12.16 | pass | 102 passed | — | match | — |
+| `macos` | arm64 / Py 3.12.9 | pass | 100 passed | — | match | — |
+| `windows` | AMD64 / Py 3.12.16 | pass | 100 passed | — | match | — |

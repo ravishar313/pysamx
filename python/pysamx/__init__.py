@@ -5,11 +5,15 @@ from __future__ import annotations
 from pysamx import _pysamx
 from pysamx._cli import SAMTOOLS_COMMANDS, SamtoolsError, find_samx_binary
 from pysamx._compat import (
+    CIGAR_OPS,
+    GZIterator,
+    SAM_FLAGS,
     array_to_qualitystring,
     config,
     qualities_to_qualitystring,
     qualitystring_to_array,
     reverse_complement,
+    reverse_complement_inplace,
     tabix_file_iterator,
     tabix_generic_iterator,
     tabix_iterator,
@@ -27,6 +31,7 @@ set_verbosity = _pysamx.set_verbosity
 AlignmentHeader = _pysamx.AlignmentHeader
 AlignedSegment = _pysamx.AlignedSegment
 AlignmentFile = _pysamx.AlignmentFile
+IndexedReads = _pysamx.IndexedReads
 IteratorRow = _pysamx.AlignmentIterator
 AlignmentIterator = _pysamx.AlignmentIterator
 PileupColumn = _pysamx.PileupColumn
@@ -88,7 +93,7 @@ Samfile = AlignmentFile
 Fastafile = FastaFile
 FastqFile = FastxFile
 Fastqfile = FastxFile
-FastxRecord = FastqProxy
+FastxRecord = _pysamx.FastxRecord
 Tabixfile = TabixFile
 
 # CIGAR operation constants (match pysam / htslib)
@@ -133,6 +138,7 @@ __all__ = [
     "AlignmentHeader",
     "AlignedSegment",
     "AlignmentFile",
+    "IndexedReads",
     "Samfile",
     "AlignmentIterator",
     "IteratorRow",
@@ -153,6 +159,10 @@ __all__ = [
     "qualities_to_qualitystring",
     "array_to_qualitystring",
     "reverse_complement",
+    "reverse_complement_inplace",
+    "CIGAR_OPS",
+    "SAM_FLAGS",
+    "GZIterator",
     "tabix_iterator",
     "tabix_file_iterator",
     "tabix_generic_iterator",

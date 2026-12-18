@@ -2,21 +2,24 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Cursor, Read};
 use std::path::Path;
 use std::sync::Arc;
 
+use noodles::bcf;
 use noodles::bgzf;
 use noodles::core::Position;
 use noodles::csi;
-use noodles::csi::binning_index::BinningIndex;
 use noodles::csi::binning_index::index::Header as IndexHeader;
 use noodles::csi::binning_index::index::header::format::CoordinateSystem;
 use noodles::csi::binning_index::index::header::{Format as IndexFormat, ReferenceSequenceNames};
 use noodles::csi::binning_index::index::reference_sequence::bin::Chunk;
 use noodles::csi::binning_index::index::reference_sequence::index::BinnedIndex;
+use noodles::csi::binning_index::{BinningIndex, ReferenceSequence};
 use noodles::tabix;
 use samx_core::bgzf_out::BgzfWriter;
+
+use crate::io_bridge::SeekableInput;
 
 /// Maximum coordinate supported by TBI / default CSI (2^29 - 1).
 const DEFAULT_MIN_SHIFT: i32 = 14;
@@ -24,13 +27,26 @@ const DEFAULT_DEPTH: i32 = 5;
 const MAX_DEPTH: i32 = 9;
 const BGZF_HEADER_LEN: usize = 18;
 
-/// Check whether the file at `path` begins with a valid BGZF header (RFC 1952 + `BC` extra field).
-pub fn is_bgzf_file(path: &Path) -> io::Result<bool> {
-    let mut f = File::open(path)?;
+fn open_input(path: &str) -> io::Result<SeekableInput> {
+    if samx_core::remote::is_url(path) {
+        samx_core::io::open_stream(path).map(SeekableInput::Stream)
+    } else {
+        File::open(path).map(SeekableInput::File)
+    }
+}
+
+fn read_all_bytes(path: &str) -> io::Result<Vec<u8>> {
+    let mut r = open_input(path)?;
+    let mut buf = Vec::new();
+    r.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn is_bgzf_reader<R: Read>(r: &mut R) -> io::Result<bool> {
     let mut h = [0u8; BGZF_HEADER_LEN];
     let mut got = 0;
     while got < BGZF_HEADER_LEN {
-        match f.read(&mut h[got..]) {
+        match r.read(&mut h[got..]) {
             Ok(0) => break,
             Ok(n) => got += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -50,6 +66,32 @@ pub fn is_bgzf_file(path: &Path) -> io::Result<bool> {
         && h[12] == b'B'
         && h[13] == b'C'
         && u16::from_le_bytes([h[14], h[15]]) == 2)
+}
+
+/// Check whether the file at `path` begins with a valid BGZF header (RFC 1952 + `BC` extra field).
+pub fn is_bgzf_file(path: &Path) -> io::Result<bool> {
+    let mut f = File::open(path)?;
+    is_bgzf_reader(&mut f)
+}
+
+fn is_bgzf_input(path: &str) -> io::Result<bool> {
+    let mut r = open_input(path)?;
+    is_bgzf_reader(&mut r)
+}
+
+fn is_bcf_bgzf_file(path: &Path) -> io::Result<bool> {
+    let mut r = bgzf::io::Reader::new(File::open(path)?);
+    let mut h = [0u8; 4];
+    let mut got = 0;
+    while got < h.len() {
+        match r.read(&mut h[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(got == 4 && &h[..3] == b"BCF" && h[3] == 2)
 }
 
 /// Check whether the file at `path` is plain gzip (not BGZF).
@@ -223,12 +265,12 @@ impl TabixMeta {
             }
         }
 
-        let contig = contig.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "missing contig column")
-        })?;
-        let start_val = parse_i64_ascii(raw_start.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "missing start column")
-        })?)?;
+        let contig = contig
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing contig column"))?;
+        let start_val =
+            parse_i64_ascii(raw_start.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "missing start column")
+            })?)?;
 
         match self.format {
             IndexFormat::Vcf => {
@@ -291,12 +333,11 @@ fn parse_i64_ascii(bytes: &[u8]) -> io::Result<i64> {
 
 fn parse_vcf_info_end(info: &[u8]) -> Option<i64> {
     for part in info.split(|&b| b == b';') {
-        if let Some(rest) = part.strip_prefix(b"END=") {
-            if let Ok(s) = std::str::from_utf8(rest) {
-                if let Ok(v) = s.parse::<i64>() {
-                    return Some(v);
-                }
-            }
+        if let Some(rest) = part.strip_prefix(b"END=")
+            && let Ok(s) = std::str::from_utf8(rest)
+            && let Ok(v) = s.parse::<i64>()
+        {
+            return Some(v);
         }
     }
     None
@@ -372,7 +413,9 @@ fn resolve_index_meta(opts: &TabixIndexOptions) -> io::Result<TabixMeta> {
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("unknown tabix preset {other:?}; expected 'gff', 'bed', 'sam', or 'vcf'"),
+                    format!(
+                        "unknown tabix preset {other:?}; expected 'gff', 'bed', 'sam', 'vcf', or 'bcf'"
+                    ),
                 ));
             }
         };
@@ -402,6 +445,84 @@ fn resolve_index_meta(opts: &TabixIndexOptions) -> io::Result<TabixMeta> {
     }
 }
 
+fn index_bcf(bgzf_path: &Path, index_path: &Path, opt_min_shift: i32) -> io::Result<()> {
+    let mut reader = bcf::io::Reader::new(File::open(bgzf_path)?);
+    let header = reader.read_header()?;
+    let mut n_refs = header.contigs().len();
+
+    struct BcfEntry {
+        tid: usize,
+        start: Position,
+        end: Position,
+        chunk: Chunk,
+    }
+    let mut entries = Vec::new();
+    let mut max_end: usize = 0;
+    let mut record = bcf::Record::default();
+
+    loop {
+        let start_vpos = reader.get_ref().virtual_position();
+        if reader.read_record(&mut record)? == 0 {
+            break;
+        }
+        let end_vpos = reader.get_ref().virtual_position();
+        let tid = record.reference_sequence_id()?;
+        if tid + 1 > n_refs {
+            n_refs = tid + 1;
+        }
+        let Some(start) = record.variant_start().transpose()? else {
+            continue;
+        };
+        let end = record.end()?.max(start);
+        let e1 = usize::from(end);
+        if e1 > max_end {
+            max_end = e1;
+        }
+        entries.push(BcfEntry {
+            tid,
+            start,
+            end,
+            chunk: Chunk::new(start_vpos, end_vpos),
+        });
+    }
+
+    let mut min_shift = if opt_min_shift > 0 {
+        opt_min_shift
+    } else {
+        DEFAULT_MIN_SHIFT
+    };
+    if min_shift > 30 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("min_shift {min_shift} is too large"),
+        ));
+    }
+    let mut depth = DEFAULT_DEPTH;
+    let max_needed = (max_end as i64) + 256;
+    while depth < MAX_DEPTH && max_needed > (1i64 << (min_shift + depth * 3)) {
+        depth += 1;
+    }
+    while max_needed > (1i64 << (min_shift + depth * 3)) && min_shift < 30 {
+        min_shift += 1;
+    }
+
+    let mut indexer = csi::binning_index::Indexer::<BinnedIndex>::new(min_shift as u8, depth as u8)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid CSI parameters min_shift={min_shift}, depth={depth}"),
+            )
+        })?;
+    for e in entries {
+        indexer
+            .add_record(Some((e.tid, e.start, e.end, true)), e.chunk)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    }
+    let idx = indexer.build(n_refs);
+    csi::fs::write(index_path, &idx)?;
+    Ok(())
+}
+
 /// Build a `.tbi` or `.csi` index for `filename`, BGZF-compressing uncompressed input to `.gz`.
 ///
 /// Returns the path to the BGZF-compressed data file.
@@ -413,8 +534,6 @@ pub fn tabix_index(filename: &Path, opts: &TabixIndexOptions) -> io::Result<Stri
         ));
     }
 
-    let meta = resolve_index_meta(opts)?;
-
     let already_bgzf = is_bgzf_file(filename)?;
     if !already_bgzf && is_plain_gzip_file(filename)? {
         return Err(io::Error::new(
@@ -422,6 +541,36 @@ pub fn tabix_index(filename: &Path, opts: &TabixIndexOptions) -> io::Result<Stri
             format!("'{}' is gzip-compressed but not BGZF", filename.display()),
         ));
     }
+
+    let is_bcf = opts.preset.as_deref() == Some("bcf")
+        || (opts.preset.as_deref() == Some("vcf") && already_bgzf && is_bcf_bgzf_file(filename)?);
+    if is_bcf {
+        if !already_bgzf || !is_bcf_bgzf_file(filename)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("'{}' is not a BGZF-compressed BCF file", filename.display()),
+            ));
+        }
+        // BCF always produces a `.csi` index regardless of `csi=False`.
+        let index_path = if let Some(ref p) = opts.index_path {
+            Path::new(p).to_path_buf()
+        } else {
+            Path::new(&format!("{}.csi", filename.display())).to_path_buf()
+        };
+        if !opts.force && index_path.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "index file '{}' already exists (use force=True to overwrite)",
+                    index_path.display()
+                ),
+            ));
+        }
+        index_bcf(filename, &index_path, opts.min_shift)?;
+        return Ok(filename.to_string_lossy().into_owned());
+    }
+
+    let meta = resolve_index_meta(opts)?;
 
     let bgzf_path = if already_bgzf {
         filename.to_path_buf()
@@ -486,10 +635,7 @@ pub fn tabix_index(filename: &Path, opts: &TabixIndexOptions) -> io::Result<Stri
         }
 
         let (contig_bytes, beg0, end0_excl) = meta.parse_interval(&line_buf).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("line {lineno}: {e}"),
-            )
+            io::Error::new(io::ErrorKind::InvalidData, format!("line {lineno}: {e}"))
         })?;
         let contig_str = std::str::from_utf8(contig_bytes).map_err(|_| {
             io::Error::new(
@@ -511,10 +657,10 @@ pub fn tabix_index(filename: &Path, opts: &TabixIndexOptions) -> io::Result<Stri
                 format!("line {lineno}: end position out of range"),
             )
         })?;
-        let start_pos = Position::try_from(s1)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let end_pos = Position::try_from(e1)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let start_pos =
+            Position::try_from(s1).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let end_pos =
+            Position::try_from(e1).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         let (tid, _) = names.insert_full(contig_str.to_string().into());
         if e1 > max_end {
@@ -578,7 +724,29 @@ pub fn tabix_index(filename: &Path, opts: &TabixIndexOptions) -> io::Result<Stri
             indexer.add_record(name_str, e.start, e.end, e.chunk)?;
         }
         let idx = indexer.build();
-        tabix::fs::write(&index_path, &idx)?;
+        // Sort each reference sequence's bins by ID for byte-exact htslib TBI output.
+        let mut sorted_refs = Vec::with_capacity(idx.reference_sequences().len());
+        for rs in idx.reference_sequences() {
+            let mut bins = rs.bins().clone();
+            bins.sort_keys();
+            sorted_refs.push(csi::binning_index::index::ReferenceSequence::new(
+                bins,
+                rs.index().clone(),
+                rs.metadata().cloned(),
+            ));
+        }
+        let mut builder = tabix::Index::builder()
+            .set_min_shift(idx.min_shift())
+            .set_depth(idx.depth())
+            .set_reference_sequences(sorted_refs);
+        if let Some(h) = idx.header() {
+            builder = builder.set_header(h.clone());
+        }
+        if let Some(c) = idx.unplaced_unmapped_record_count() {
+            builder = builder.set_unplaced_unmapped_record_count(c);
+        }
+        let sorted_idx = builder.build();
+        tabix::fs::write(&index_path, &sorted_idx)?;
     }
 
     if !already_bgzf && !opts.keep_original {
@@ -620,19 +788,24 @@ pub struct TabixHandle {
     contigs: Vec<String>,
     contig_ids: HashMap<String, usize>,
     index: Arc<LoadedIndex>,
+    is_legacy_tbi: bool,
 }
 
 impl TabixHandle {
     pub fn open(filename: &Path, index_override: Option<&Path>) -> io::Result<Self> {
-        if !filename.exists() {
+        let path_str = filename.to_string_lossy().into_owned();
+        let is_remote = samx_core::remote::is_url(&path_str);
+        if !is_remote && !filename.exists() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("could not open tabix file '{}'", filename.display()),
             ));
         }
 
-        let (index_path, force_csi) = if let Some(p) = index_override {
-            if !p.exists() {
+        let (index_display, idx_bytes, force_csi) = if let Some(p) = index_override {
+            let idx_str = p.to_string_lossy().into_owned();
+            let idx_remote = samx_core::remote::is_url(&idx_str);
+            if !idx_remote && !p.exists() {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("could not open index file '{}'", p.display()),
@@ -642,41 +815,67 @@ impl TabixHandle {
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("csi"));
-            (p.to_path_buf(), is_csi)
+            let bytes = read_all_bytes(&idx_str).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("could not open index file '{idx_str}': {e}"),
+                )
+            })?;
+            (idx_str, bytes, is_csi)
         } else {
-            let tbi = Path::new(&format!("{}.tbi", filename.display())).to_path_buf();
-            let csi_p = Path::new(&format!("{}.csi", filename.display())).to_path_buf();
-            if tbi.exists() {
-                (tbi, false)
-            } else if csi_p.exists() {
-                (csi_p, true)
+            let tbi_str = format!("{path_str}.tbi");
+            let csi_str = format!("{path_str}.csi");
+            if is_remote {
+                match read_all_bytes(&tbi_str) {
+                    Ok(bytes) => (tbi_str, bytes, false),
+                    Err(_) => {
+                        let bytes = read_all_bytes(&csi_str).map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::NotFound,
+                                format!("could not retrieve index file for '{path_str}'"),
+                            )
+                        })?;
+                        (csi_str, bytes, true)
+                    }
+                }
             } else {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "could not retrieve index file for '{}'",
-                        filename.display()
-                    ),
-                ));
+                let tbi = Path::new(&tbi_str);
+                let csi_p = Path::new(&csi_str);
+                if tbi.exists() {
+                    let bytes = fs::read(tbi)?;
+                    (tbi_str, bytes, false)
+                } else if csi_p.exists() {
+                    let bytes = fs::read(csi_p)?;
+                    (csi_str, bytes, true)
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("could not retrieve index file for '{}'", filename.display()),
+                    ));
+                }
             }
         };
 
         let index = if force_csi {
-            match csi::fs::read(&index_path) {
+            match csi::io::Reader::new(Cursor::new(&idx_bytes)).read_index() {
                 Ok(idx) => LoadedIndex::Csi(idx),
-                Err(_) => LoadedIndex::Tbi(tabix::fs::read(&index_path)?),
+                Err(_) => {
+                    LoadedIndex::Tbi(tabix::io::Reader::new(Cursor::new(&idx_bytes)).read_index()?)
+                }
             }
         } else {
-            match tabix::fs::read(&index_path) {
+            match tabix::io::Reader::new(Cursor::new(&idx_bytes)).read_index() {
                 Ok(idx) => LoadedIndex::Tbi(idx),
-                Err(_) => LoadedIndex::Csi(csi::fs::read(&index_path)?),
+                Err(_) => {
+                    LoadedIndex::Csi(csi::io::Reader::new(Cursor::new(&idx_bytes)).read_index()?)
+                }
             }
         };
 
         let header = index.header().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("index '{}' is missing a tabix header", index_path.display()),
+                format!("index '{index_display}' is missing a tabix header"),
             )
         })?;
         let meta = TabixMeta::from_index_header(header);
@@ -689,20 +888,34 @@ impl TabixHandle {
             contigs.push(s);
         }
 
+        // Pre-1.0 tabix indices (e.g. 0.2.3, 0.2.6) omit the metadata pseudo-bin (37450)
+        // on all reference sequences; htslib's `tbx_itr_queryi(HTS_IDX_START)` rejects them.
+        let is_legacy_tbi = match &index {
+            LoadedIndex::Tbi(tbi) => {
+                !contigs.is_empty()
+                    && tbi
+                        .reference_sequences()
+                        .iter()
+                        .all(|rs| rs.metadata().is_none())
+            }
+            LoadedIndex::Csi(_) => false,
+        };
+
         // Verify data file is BGZF readable.
-        if !is_bgzf_file(filename)? {
+        if !is_bgzf_input(&path_str)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("'{}' is not BGZF compressed", filename.display()),
+                format!("'{path_str}' is not BGZF compressed"),
             ));
         }
 
         Ok(Self {
-            path: filename.to_string_lossy().into_owned(),
+            path: path_str,
             meta,
             contigs,
             contig_ids,
             index: Arc::new(index),
+            is_legacy_tbi,
         })
     }
 
@@ -725,7 +938,7 @@ impl TabixHandle {
     /// Read leading comment/meta lines matching `meta_char` without trailing `\r\n`
     /// (matches `pysam.TabixFile.header`, which stops at the first non-meta line).
     pub fn read_header_lines(&self) -> io::Result<Vec<Vec<u8>>> {
-        let mut reader = bgzf::io::Reader::new(File::open(&self.path)?);
+        let mut reader = bgzf::io::Reader::new(open_input(&self.path)?);
         let mut out = Vec::new();
         let mut buf = Vec::with_capacity(1024);
         loop {
@@ -802,13 +1015,13 @@ impl TabixHandle {
                     format!("invalid region '{region}'"),
                 ));
             }
-            if let Some(ev) = e1 {
-                if ev < s1 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid region '{region}'"),
-                    ));
-                }
+            if let Some(ev) = e1
+                && ev < s1
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid region '{region}'"),
+                ));
             }
             Ok((name.to_string(), (s1 - 1).max(0), e1))
         } else {
@@ -835,8 +1048,14 @@ impl TabixHandle {
         start: Option<i64>,
         end: Option<i64>,
     ) -> io::Result<TabixRecordIter> {
-        let reader = bgzf::io::Reader::new(File::open(&self.path)?);
         let Some(contig) = reference else {
+            if self.is_legacy_tbi {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "could not create iterator, possible tabix version mismatch",
+                ));
+            }
+            let reader = bgzf::io::Reader::new(open_input(&self.path)?);
             return Ok(TabixRecordIter {
                 reader,
                 meta: self.meta.clone(),
@@ -844,6 +1063,7 @@ impl TabixHandle {
                 buf: Vec::with_capacity(1024),
             });
         };
+        let reader = bgzf::io::Reader::new(open_input(&self.path)?);
 
         let s = start.unwrap_or(0);
         if s < 0 {
@@ -886,14 +1106,20 @@ impl TabixHandle {
 
         // Convert 0-based half-open [s, end) to 1-based inclusive noodles Interval.
         let s1 = usize::try_from(s + 1).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, format!("start out of range ({s})"))
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("start out of range ({s})"),
+            )
         })?;
         let lo = Position::try_from(s1)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         let interval = match end {
             Some(e) => {
                 let e1 = usize::try_from(e).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, format!("end out of range ({e})"))
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("end out of range ({e})"),
+                    )
                 })?;
                 let hi = Position::try_from(e1)
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
@@ -937,7 +1163,7 @@ enum IterMode {
 
 /// Streaming line iterator over a `TabixHandle`.
 pub struct TabixRecordIter {
-    reader: bgzf::io::Reader<File>,
+    reader: bgzf::io::Reader<SeekableInput>,
     meta: TabixMeta,
     mode: IterMode,
     buf: Vec<u8>,
@@ -1009,12 +1235,12 @@ impl TabixRecordIter {
                     if end <= *query_start {
                         continue;
                     }
-                    if let Some(qe) = *query_end {
-                        if beg >= qe {
-                            // Records are coordinate-sorted within a contig; past qe we can finish.
-                            self.mode = IterMode::Done;
-                            return Ok(None);
-                        }
+                    if let Some(qe) = *query_end
+                        && beg >= qe
+                    {
+                        // Records are coordinate-sorted within a contig; past qe we can finish.
+                        self.mode = IterMode::Done;
+                        return Ok(None);
                     }
                     return Ok(Some(self.buf.clone()));
                 }

@@ -1,6 +1,6 @@
 # pysamx vs pysam 0.24.1 Scoreboard
 
-- **Generated (UTC):** 2026-12-18T22:02:34.481361+00:00
+- **Generated (UTC):** 2026-12-18T23:07:21.145898+00:00
 - **Dataset tier:** `large` (`C:\large`)
 - **Mode:** full (warmup=1, runs=3)
 - **CPU pinning:** `none` (taskset=False)
@@ -22,10 +22,10 @@
 | `bam_write_500k` | default | — | 2.272 s (196.7 ms) | — | — | 0.0 |
 | `cram_scan_500k` | 1 | — | 1.223 s (191.7 ms) | — | — | 0.0 |
 | `cram_scan_500k` | default | — | 1.218 s (41.7 ms) | — | — | 0.0 |
-| `pileup_10kb_nobaq` | 1 | — | 30.3 ms (1.2 ms) | — | — | 0.0 |
-| `pileup_10kb_nobaq` | default | — | 44.1 ms (1.6 ms) | — | — | 0.0 |
-| `pileup_10kb_baq` | 1 | — | 154.9 ms (18.0 ms) | — | — | 91.9 |
-| `pileup_10kb_baq` | default | — | 160.3 ms (10.7 ms) | — | — | 0.0 |
+| `pileup_10kb_nobaq` | 1 | — | 18.0 ms (0.4 ms) | — | — | 19.8 |
+| `pileup_10kb_nobaq` | default | — | 23.6 ms (1.9 ms) | — | — | 26.3 |
+| `pileup_10kb_baq` | 1 | — | 115.0 ms (0.9 ms) | — | — | 82.4 |
+| `pileup_10kb_baq` | default | — | 121.9 ms (2.9 ms) | — | — | 89.2 |
 | `count_coverage_100kb` | 1 | — | 46.3 ms (5.3 ms) | — | — | 0.0 |
 | `count_coverage_100kb` | default | — | 49.2 ms (4.2 ms) | — | — | 33.8 |
 | `faidx_10k_windows` | 1 | — | 146.2 ms (22.6 ms) | — | — | 0.0 |
@@ -50,5 +50,6 @@
 
 | Platform | Arch / Python | Rust tests | Pytest | 3.14t | Parity Hash | Native Bench |
 |---|---|---:|---:|---|---|---|
-| `linux` | x86_64 / Py 3.12.16 | pass | 102 passed | 64 passed (gil=False) | match | scan=488ms (5.56×), cov=34.1ms (9.54×) |
-| `windows` | AMD64 / Py 3.12.16 | pass | 100 passed | 62 passed (gil=False) | match | scan=790ms, cov=49.2ms |
+| `linux` | x86_64 / Py 3.12.16 | pass | 102 passed | — | match | — |
+| `macos` | arm64 / Py 3.12.9 | pass | 100 passed | — | match | — |
+| `windows` | AMD64 / Py 3.12.16 | pass | 100 passed | — | match | — |

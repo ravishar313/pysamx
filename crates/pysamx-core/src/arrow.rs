@@ -343,7 +343,11 @@ impl ColumnBuilder {
 
     fn finish(self, rows: usize) -> ColumnData {
         match self {
-            Self::Qname(c) | Self::Rname(c) | Self::Cigar(c) | Self::Rnext(c) | Self::Seq(c)
+            Self::Qname(c)
+            | Self::Rname(c)
+            | Self::Cigar(c)
+            | Self::Rnext(c)
+            | Self::Seq(c)
             | Self::Qual(c) => c.finish(rows),
             Self::Flag(v) => ColumnData::U16 { len: rows, data: v },
             Self::Tid(v) => ColumnData::I32 { len: rows, data: v },
@@ -420,7 +424,10 @@ pub struct RecordBatchBuilder {
 impl RecordBatchBuilder {
     pub fn new(columns: Vec<ArrowColumn>, ref_names: Vec<Vec<u8>>, capacity: usize) -> Self {
         let cap = capacity.max(1);
-        let builders = columns.iter().map(|&c| ColumnBuilder::new(c, cap)).collect();
+        let builders = columns
+            .iter()
+            .map(|&c| ColumnBuilder::new(c, cap))
+            .collect();
         Self {
             columns,
             builders,
@@ -467,7 +474,9 @@ impl RecordBatchBuilder {
         let l_qname = usize::from(buf[8]);
         let n_cigar = usize::from(u16::from_le_bytes([buf[12], buf[13]]));
         let seq_start = 32 + l_qname + 4 * n_cigar;
-        let seq_packed = buf.get(seq_start..seq_start + l_qseq.div_ceil(2)).unwrap_or(&[]);
+        let seq_packed = buf
+            .get(seq_start..seq_start + l_qseq.div_ceil(2))
+            .unwrap_or(&[]);
 
         for builder in &mut self.builders {
             match builder {
@@ -639,8 +648,11 @@ impl RecordBatchBuilder {
         let num_rows = self.rows;
         self.rows = 0;
         let cap = self.capacity;
-        let fresh: Vec<ColumnBuilder> =
-            self.columns.iter().map(|&c| ColumnBuilder::new(c, cap)).collect();
+        let fresh: Vec<ColumnBuilder> = self
+            .columns
+            .iter()
+            .map(|&c| ColumnBuilder::new(c, cap))
+            .collect();
         let old = std::mem::replace(&mut self.builders, fresh);
         let columns = old.into_iter().map(|b| b.finish(num_rows)).collect();
         ArrowBatch { num_rows, columns }
@@ -666,7 +678,7 @@ fn write_u32_decimal(mut n: u32, out: &mut Vec<u8>) {
 fn format_cigar_le_bytes(cigar: &[u8], out: &mut Vec<u8>) {
     out.clear();
     out.reserve(cigar.len());
-    for chunk in cigar.chunks_exact(4) {
+    for chunk in cigar.as_chunks::<4>().0 {
         let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let op = (word & 0xf) as usize;
         if op < CIGAR_OPS.len() {
@@ -698,10 +710,10 @@ fn decode_seq_packed(packed: &[u8], l_qseq: usize, out: &mut Vec<u8>) {
         out.push(SEQ_NT16_STR[((b >> 4) & 0xf) as usize]);
         out.push(SEQ_NT16_STR[(b & 0xf) as usize]);
     }
-    if l_qseq & 1 == 1 {
-        if let Some(&b) = packed.get(pairs) {
-            out.push(SEQ_NT16_STR[((b >> 4) & 0xf) as usize]);
-        }
+    if l_qseq & 1 == 1
+        && let Some(&b) = packed.get(pairs)
+    {
+        out.push(SEQ_NT16_STR[((b >> 4) & 0xf) as usize]);
     }
 }
 
@@ -1074,10 +1086,7 @@ unsafe extern "C" fn stream_get_schema(
     }
 }
 
-unsafe extern "C" fn stream_get_next(
-    stream: *mut ArrowArrayStream,
-    out: *mut ArrowArray,
-) -> c_int {
+unsafe extern "C" fn stream_get_next(stream: *mut ArrowArrayStream, out: *mut ArrowArray) -> c_int {
     if stream.is_null() || out.is_null() {
         return ERR_IO;
     }

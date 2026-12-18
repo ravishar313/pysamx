@@ -20,6 +20,7 @@ use noodles::vcf::header::record::value::map::format::{
 };
 use noodles::vcf::header::record::value::map::info::{Number as InfoNumber, Type as InfoType};
 use noodles::vcf::variant::io::Write as VariantWrite;
+use noodles::vcf::variant::record::samples::series::value::genotype::Phasing;
 use noodles::vcf::variant::record_buf::samples::Keys as SampleKeys;
 use noodles::vcf::variant::record_buf::samples::sample::Value as SampleValue;
 use noodles::vcf::variant::record_buf::samples::sample::value::Array as SampleArray;
@@ -28,7 +29,6 @@ use noodles::vcf::variant::record_buf::{
     AlternateBases, Filters, Ids, Info, RecordBuf, Samples, info::field::Value as InfoValue,
     info::field::value::Array as InfoArray,
 };
-use noodles::vcf::variant::record::samples::series::value::genotype::Phasing;
 use noodles::{bcf, vcf};
 
 use crate::io_bridge::{SNIFF_BYTES, SeekableInput, bgzf_check_header};
@@ -68,6 +68,31 @@ impl VariantFormat {
 
     pub fn compression_name(self) -> &'static str {
         if self.is_bgzf() { "BGZF" } else { "NONE" }
+    }
+
+    pub fn version(self, file_format: vcf::header::FileFormat) -> (u32, u32) {
+        if self.is_bcf() {
+            (2, 2)
+        } else {
+            (file_format.major(), file_format.minor())
+        }
+    }
+
+    pub fn description(self, file_format: vcf::header::FileFormat) -> String {
+        match self {
+            Self::Vcf => format!(
+                "VCF version {}.{} variant calling text",
+                file_format.major(),
+                file_format.minor()
+            ),
+            Self::VcfGz => format!(
+                "VCF version {}.{} BGZF-compressed variant calling data",
+                file_format.major(),
+                file_format.minor()
+            ),
+            Self::Bcf => "BCF version 2.2 compressed variant calling data".to_owned(),
+            Self::BcfUncompressed => "BCF version 2.2 uncompressed variant calling data".to_owned(),
+        }
     }
 }
 
@@ -286,6 +311,81 @@ pub fn header_meta_lines(header: &vcf::Header) -> io::Result<Vec<String>> {
         .collect())
 }
 
+/// Parse a VCF header `FORMAT` `Number` token, including VCF 4.4/4.5 `P`, `LA`, `LR`, `LG`, `M`.
+pub fn parse_format_number(s: &str) -> io::Result<FormatNumber> {
+    match s {
+        "A" => Ok(FormatNumber::AlternateBases),
+        "R" => Ok(FormatNumber::ReferenceAlternateBases),
+        "G" => Ok(FormatNumber::Samples),
+        "LA" => Ok(FormatNumber::LocalAlternateBases),
+        "LR" => Ok(FormatNumber::LocalReferenceAlternateBases),
+        "LG" => Ok(FormatNumber::LocalSamples),
+        "P" => Ok(FormatNumber::Ploidy),
+        "M" => Ok(FormatNumber::BaseModifications),
+        "." => Ok(FormatNumber::Unknown),
+        other => other
+            .parse::<usize>()
+            .map(FormatNumber::Count)
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid FORMAT Number {other:?}: {e}"),
+                )
+            }),
+    }
+}
+
+/// Parse a VCF header `FORMAT` `Type` token.
+pub fn parse_format_type(s: &str) -> io::Result<FormatType> {
+    match s {
+        "Integer" => Ok(FormatType::Integer),
+        "Float" => Ok(FormatType::Float),
+        "Character" => Ok(FormatType::Character),
+        "String" => Ok(FormatType::String),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid FORMAT Type {other:?}"),
+        )),
+    }
+}
+
+/// Add or replace a `FORMAT` header entry directly, bypassing version-gated text parsing
+/// so VCF 4.4/4.5 `Number=P/LA/LR/LG/M` are accepted on any header version.
+pub fn header_add_format(
+    header: &mut vcf::Header,
+    id: &str,
+    number: &str,
+    ty: &str,
+    description: &str,
+) -> io::Result<()> {
+    if id.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "FORMAT ID must not be empty",
+        ));
+    }
+    let num = parse_format_number(number)?;
+    let fty = parse_format_type(ty)?;
+    let map = vcf::header::record::value::Map::<vcf::header::record::value::map::Format>::new(
+        num,
+        fty,
+        description.to_owned(),
+    );
+    header.formats_mut().insert(id.to_owned(), map);
+    sync_string_maps(header)?;
+    Ok(())
+}
+
+/// Ensure a contig name exists in `header.contigs`, preserving insertion order.
+pub fn header_ensure_contig(header: &mut vcf::Header, name: &str) {
+    if !header.contigs().contains_key(name) {
+        header.contigs_mut().insert(
+            name.to_owned(),
+            vcf::header::record::value::Map::<vcf::header::record::value::map::Contig>::new(),
+        );
+    }
+}
+
 /// Insert a single `##...` meta line into `header` (replacing an existing `##fileformat=` if given).
 pub fn header_add_line(header: &mut vcf::Header, raw_line: &str) -> io::Result<()> {
     let line = raw_line.trim_end_matches(['\r', '\n']).trim();
@@ -501,6 +601,14 @@ pub fn info_type_str(t: InfoType) -> &'static str {
     }
 }
 
+/// Return the `Number=` token if this `INFO` field cardinality is only valid for `FORMAT`.
+pub fn info_number_is_format_only(n: InfoNumber) -> Option<&'static str> {
+    match n {
+        InfoNumber::Samples => Some("G"),
+        _ => None,
+    }
+}
+
 pub fn format_type_str(t: FormatType) -> &'static str {
     match t {
         FormatType::Integer => "Integer",
@@ -609,14 +717,183 @@ pub fn set_record_filters(rec: &mut RecordBuf, names: &[String]) {
     *rec.filters_mut() = f;
 }
 
+/// Check whether any text field of `rec` contains non-ASCII UTF-8 characters.
+fn record_has_non_ascii(rec: &RecordBuf) -> bool {
+    if !rec.reference_sequence_name().is_ascii()
+        || !rec.reference_bases().is_ascii()
+        || rec
+            .alternate_bases()
+            .as_ref()
+            .iter()
+            .any(|a| a.as_deref().is_some_and(|s| !s.is_ascii()))
+        || rec.ids().as_ref().iter().any(|s| !s.is_ascii())
+        || rec.filters().as_ref().iter().any(|s| !s.is_ascii())
+    {
+        return true;
+    }
+    for (k, v) in rec.info().as_ref().iter() {
+        if !k.is_ascii() {
+            return true;
+        }
+        match v {
+            Some(InfoValue::String(s)) if !s.is_ascii() => return true,
+            Some(InfoValue::Character(c)) if !c.is_ascii() => return true,
+            Some(InfoValue::Array(InfoArray::String(vs)))
+                if vs
+                    .iter()
+                    .any(|s| s.as_deref().is_some_and(|x| !x.is_ascii())) =>
+            {
+                return true;
+            }
+            Some(InfoValue::Array(InfoArray::Character(vs)))
+                if vs.iter().any(|c| c.is_some_and(|x| !x.is_ascii())) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    for k in rec.samples().keys().as_ref().iter() {
+        if !k.is_ascii() {
+            return true;
+        }
+    }
+    for row in rec.samples().values() {
+        for cell in row.values() {
+            match cell {
+                Some(SampleValue::String(s)) if !s.is_ascii() => return true,
+                Some(SampleValue::Character(c)) if !c.is_ascii() => return true,
+                Some(SampleValue::Array(SampleArray::String(vs)))
+                    if vs
+                        .iter()
+                        .any(|s| s.as_deref().is_some_and(|x| !x.is_ascii())) =>
+                {
+                    return true;
+                }
+                Some(SampleValue::Array(SampleArray::Character(vs)))
+                    if vs.iter().any(|c| c.is_some_and(|x| !x.is_ascii())) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode contiguous percent-encoded non-ASCII UTF-8 byte runs (`>= 0x80`) back to raw UTF-8,
+/// leaving ASCII percent-escapes (`%3A`, `%25`, `%2C`, `%2E`, etc.) untouched.
+fn restore_non_ascii_utf8(bytes: &[u8]) -> Option<Vec<u8>> {
+    if !bytes.contains(&b'%') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            let first = (hi << 4) | lo;
+            if first >= 0x80 {
+                let mut run = Vec::with_capacity(4);
+                let mut j = i;
+                while j + 2 < bytes.len() && bytes[j] == b'%' {
+                    if let (Some(h), Some(l)) = (hex_val(bytes[j + 1]), hex_val(bytes[j + 2])) {
+                        let b = (h << 4) | l;
+                        if b >= 0x80 {
+                            run.push(b);
+                            j += 3;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if std::str::from_utf8(&run).is_ok() {
+                    out.extend_from_slice(&run);
+                    i = j;
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    if changed { Some(out) } else { None }
+}
+
 /// Format a single `RecordBuf` into a VCF text line ending with `\n`.
+/// Preserves raw UTF-8 characters (matching htslib / pysam) instead of percent-encoding them.
 pub fn format_record(header: &vcf::Header, rec: &RecordBuf) -> io::Result<String> {
     let mut buf = Vec::with_capacity(128);
     {
         let mut writer = vcf::io::Writer::new(&mut buf);
         writer.write_variant_record(header, rec)?;
     }
+    if record_has_non_ascii(rec)
+        && let Some(decoded) = restore_non_ascii_utf8(&buf)
+    {
+        buf = decoded;
+    }
     String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Compute htslib-compatible `alleles_variant_types` for `rec` (`REF`, `SNP`, `MNP`, `INDEL`, `BND`, `OVERLAP`, `OTHER`).
+pub fn record_alleles_variant_types(rec: &RecordBuf) -> Vec<&'static str> {
+    let ref_bases = rec.reference_bases();
+    let alts = rec.alternate_bases().as_ref();
+    let mut out = Vec::with_capacity(1 + alts.len());
+    out.push("REF");
+    for alt_opt in alts {
+        let Some(alt) = alt_opt.as_deref() else {
+            continue;
+        };
+        let vt = if alt == "*" {
+            "OVERLAP"
+        } else if alt.starts_with('<') || alt == "." {
+            "OTHER"
+        } else if alt.contains('[')
+            || alt.contains(']')
+            || (alt.len() > 1 && (alt.starts_with('.') || alt.ends_with('.')))
+        {
+            "BND"
+        } else if !alt.bytes().all(|b| {
+            matches!(
+                b,
+                b'A' | b'C' | b'G' | b'T' | b'N' | b'a' | b'c' | b'g' | b't' | b'n'
+            )
+        }) {
+            "OTHER"
+        } else if alt.len() != ref_bases.len() {
+            "INDEL"
+        } else {
+            let diffs = ref_bases
+                .bytes()
+                .zip(alt.bytes())
+                .filter(|(a, b)| !a.eq_ignore_ascii_case(b))
+                .count();
+            match diffs {
+                0 => "REF",
+                1 => "SNP",
+                _ => "MNP",
+            }
+        };
+        out.push(vt);
+    }
+    out
 }
 
 /// Parse a single VCF record line (without header) using `header`.
@@ -635,7 +912,8 @@ pub fn sample_get<'a>(
     rec.samples().get_index(sample_idx)?.get(key)
 }
 
-/// Mutate a `sample`'s field value for `key` (appends `key` to FORMAT keys if not yet present).
+/// Mutate a `sample`'s field value for `key` (appends `key` to FORMAT keys if not yet present,
+/// or places `"GT"` first at index 0 to comply with the VCF specification).
 pub fn sample_set(
     rec: &mut RecordBuf,
     num_header_samples: usize,
@@ -652,6 +930,17 @@ pub fn sample_set(
     }
     let key_idx = if let Some(pos) = keys.as_ref().iter().position(|k| k == key) {
         pos
+    } else if key == "GT" && !keys.as_ref().is_empty() {
+        let mut new_keys = SampleKeys::default();
+        new_keys.as_mut().insert("GT".to_owned());
+        for existing in keys.as_ref().iter() {
+            new_keys.as_mut().insert(existing.clone());
+        }
+        keys = new_keys;
+        for row in &mut values {
+            row.insert(0, None);
+        }
+        0
     } else {
         keys.as_mut().insert(key.to_owned());
         for row in &mut values {
@@ -682,9 +971,7 @@ pub fn genotype_is_phased(gt: &Genotype) -> bool {
         return alleles[0].position().is_some();
     }
     // Check allele[1..]: phased if all trailing separators are Phased (htslib stores per-allele phased bit on allele 1..).
-    alleles[1..]
-        .iter()
-        .any(|a| a.phasing() == Phasing::Phased)
+    alleles[1..].iter().any(|a| a.phasing() == Phasing::Phased)
 }
 
 /// Build a `Genotype` from `Vec<Option<usize>>` and a single `phased` flag.
@@ -787,6 +1074,22 @@ impl VariantIndex {
             return Some(csi_path);
         }
         None
+    }
+
+    /// Return reference sequence names stored in the index header (if present).
+    pub fn reference_names(&self) -> Vec<String> {
+        let header = match self {
+            Self::Tabix(idx) => idx.header(),
+            Self::Csi(idx) => idx.header(),
+        };
+        header
+            .map(|h| {
+                h.reference_sequence_names()
+                    .iter()
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -1110,6 +1413,7 @@ pub fn query_indexed_file(
         VariantFormat::VcfGz => {
             let mut reader = vcf::io::Reader::new(bgzf::io::Reader::new(file));
             let _ = reader.read_header()?;
+            #[allow(clippy::too_many_arguments)]
             fn run_vcf<I: BinningIndex>(
                 reader: &mut vcf::io::Reader<bgzf::io::Reader<File>>,
                 header: &vcf::Header,
@@ -1151,16 +1455,35 @@ pub fn query_indexed_file(
             }
             match index {
                 VariantIndex::Tabix(idx) => {
-                    run_vcf(&mut reader, header, idx, &region, contig, q_start, stop, &mut out)?;
+                    run_vcf(
+                        &mut reader,
+                        header,
+                        idx,
+                        &region,
+                        contig,
+                        q_start,
+                        stop,
+                        &mut out,
+                    )?;
                 }
                 VariantIndex::Csi(idx) => {
-                    run_vcf(&mut reader, header, idx, &region, contig, q_start, stop, &mut out)?;
+                    run_vcf(
+                        &mut reader,
+                        header,
+                        idx,
+                        &region,
+                        contig,
+                        q_start,
+                        stop,
+                        &mut out,
+                    )?;
                 }
             }
         }
         VariantFormat::Bcf => {
             let mut reader = bcf::io::Reader::new(file);
             let bcf_header = reader.read_header()?;
+            #[allow(clippy::too_many_arguments)]
             fn run_bcf<I: BinningIndex>(
                 reader: &mut bcf::io::Reader<bgzf::io::Reader<File>>,
                 bcf_header: &vcf::Header,
@@ -1171,7 +1494,12 @@ pub fn query_indexed_file(
                 stop: Option<i64>,
                 out: &mut Vec<RecordBuf>,
             ) -> io::Result<()> {
-                if bcf_header.string_maps().contigs().get_index_of(contig).is_none() {
+                if bcf_header
+                    .string_maps()
+                    .contigs()
+                    .get_index_of(contig)
+                    .is_none()
+                {
                     return Ok(());
                 }
                 let query = reader.query(bcf_header, idx, region)?;
@@ -1186,10 +1514,28 @@ pub fn query_indexed_file(
             }
             match index {
                 VariantIndex::Tabix(idx) => {
-                    run_bcf(&mut reader, &bcf_header, idx, &region, contig, q_start, stop, &mut out)?;
+                    run_bcf(
+                        &mut reader,
+                        &bcf_header,
+                        idx,
+                        &region,
+                        contig,
+                        q_start,
+                        stop,
+                        &mut out,
+                    )?;
                 }
                 VariantIndex::Csi(idx) => {
-                    run_bcf(&mut reader, &bcf_header, idx, &region, contig, q_start, stop, &mut out)?;
+                    run_bcf(
+                        &mut reader,
+                        &bcf_header,
+                        idx,
+                        &region,
+                        contig,
+                        q_start,
+                        stop,
+                        &mut out,
+                    )?;
                 }
             }
         }
@@ -1222,8 +1568,12 @@ fn build_bgzf_writer(
 ) -> io::Result<bgzf::io::Writer<Box<dyn Write + Send>>> {
     let mut builder = bgzf::io::writer::Builder::default();
     if let Some(lvl) = level {
-        let cl = bgzf::io::writer::CompressionLevel::new(lvl)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid compression level {lvl}")))?;
+        let cl = bgzf::io::writer::CompressionLevel::new(lvl).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid compression level {lvl}"),
+            )
+        })?;
         builder = builder.set_compression_level(cl);
     }
     Ok(builder.build_from_writer(sink))

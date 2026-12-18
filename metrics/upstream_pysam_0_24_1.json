@@ -6,17 +6,17 @@
       "file": "AlignedSegment_test.py",
       "status": "fail",
       "returncode": 1,
-      "passed": 145,
-      "failed": 37,
+      "passed": 181,
+      "failed": 1,
       "errors": 0,
       "skipped": 0
     },
     {
       "file": "AlignmentFileHeader_test.py",
-      "status": "fail",
-      "returncode": 1,
-      "passed": 38,
-      "failed": 3,
+      "status": "pass",
+      "returncode": 0,
+      "passed": 41,
+      "failed": 0,
       "errors": 0,
       "skipped": 0
     },
@@ -24,8 +24,8 @@
       "file": "AlignmentFilePileup_test.py",
       "status": "fail",
       "returncode": 1,
-      "passed": 27,
-      "failed": 5,
+      "passed": 30,
+      "failed": 2,
       "errors": 0,
       "skipped": 0
     },
@@ -33,35 +33,35 @@
       "file": "AlignmentFile_test.py",
       "status": "fail",
       "returncode": 1,
-      "passed": 307,
-      "failed": 59,
+      "passed": 363,
+      "failed": 5,
       "errors": 0,
-      "skipped": 3
+      "skipped": 1
     },
     {
       "file": "StreamFiledescriptors_test.py",
-      "status": "fail",
-      "returncode": 1,
-      "passed": 0,
-      "failed": 1,
+      "status": "pass",
+      "returncode": 0,
+      "passed": 1,
+      "failed": 0,
       "errors": 0,
       "skipped": 1
     },
     {
       "file": "VariantFile_test.py",
-      "status": "fail",
-      "returncode": 1,
-      "passed": 43,
-      "failed": 20,
+      "status": "pass",
+      "returncode": 0,
+      "passed": 63,
+      "failed": 0,
       "errors": 0,
       "skipped": 0
     },
     {
       "file": "VariantRecord_test.py",
-      "status": "fail",
-      "returncode": 1,
-      "passed": 3,
-      "failed": 9,
+      "status": "pass",
+      "returncode": 0,
+      "passed": 12,
+      "failed": 0,
       "errors": 0,
       "skipped": 0
     },
@@ -78,8 +78,8 @@
       "file": "faidx_test.py",
       "status": "fail",
       "returncode": 1,
-      "passed": 28,
-      "failed": 15,
+      "passed": 41,
+      "failed": 2,
       "errors": 0,
       "skipped": 0
     },
@@ -105,17 +105,17 @@
       "file": "tabix_test.py",
       "status": "fail",
       "returncode": 1,
-      "passed": 79,
-      "failed": 42,
-      "errors": 93,
+      "passed": 121,
+      "failed": 1,
+      "errors": 92,
       "skipped": 0
     },
     {
       "file": "tabixproxies_test.py",
-      "status": "fail",
-      "returncode": 1,
-      "passed": 13,
-      "failed": 33,
+      "status": "pass",
+      "returncode": 0,
+      "passed": 46,
+      "failed": 0,
       "errors": 0,
       "skipped": 0
     },
@@ -139,9 +139,9 @@
     }
   ],
   "totals": {
-    "passed": 687,
-    "failed": 227,
-    "errors": 95,
-    "skipped": 7
+    "passed": 903,
+    "failed": 14,
+    "errors": 94,
+    "skipped": 5
   }
 }

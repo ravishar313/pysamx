@@ -20,7 +20,6 @@ pysamx-core = { path = "../pysamx-core" }
 samx-core = { workspace = true }
 noodles = { workspace = true }
 pyo3 = { workspace = true, features = ["extension-module"] }
-anyhow = { workspace = true }
 memchr = { workspace = true }
 flate2 = { workspace = true }
 libdeflate-sys = { workspace = true }

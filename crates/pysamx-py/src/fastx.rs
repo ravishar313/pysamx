@@ -225,6 +225,68 @@ impl FastxReader {
     }
 }
 
+fn format_fastx_record(
+    name: &str,
+    sequence: &str,
+    comment: Option<&str>,
+    quality: Option<&str>,
+    is_fastq: bool,
+) -> String {
+    let prefix = if is_fastq { '@' } else { '>' };
+    if is_fastq {
+        let q = quality.unwrap_or("");
+        match comment {
+            Some(c) => format!("{prefix}{name} {c}\n{sequence}\n+\n{q}"),
+            None => format!("{prefix}{name}\n{sequence}\n+\n{q}"),
+        }
+    } else {
+        match comment {
+            Some(c) => format!("{prefix}{name} {c}\n{sequence}"),
+            None => format!("{prefix}{name}\n{sequence}"),
+        }
+    }
+}
+
+fn quality_array_from_opt(
+    py: Python<'_>,
+    quality: Option<&str>,
+    offset: i32,
+) -> PyResult<Option<Py<PyAny>>> {
+    let Some(qual) = quality else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(qual.len());
+    for &b in qual.as_bytes() {
+        let v = i32::from(b) - offset;
+        if !(0..=255).contains(&v) {
+            return Err(PyValueError::new_err(format!(
+                "quality value {v} out of range for unsigned byte array"
+            )));
+        }
+        out.push(v as u8);
+    }
+    py_uint8_array(py, &out).map(Some)
+}
+
+fn validate_set_sequence(
+    sequence: Option<String>,
+    quality: Option<String>,
+) -> PyResult<(String, Option<String>)> {
+    let Some(seq) = sequence else {
+        return Err(PyValueError::new_err("sequence cannot be None"));
+    };
+    if let Some(ref q) = quality
+        && q.len() != seq.len()
+    {
+        return Err(PyValueError::new_err(format!(
+            "quality length ({}) != sequence length ({})",
+            q.len(),
+            seq.len()
+        )));
+    }
+    Ok((seq, quality))
+}
+
 #[pyclass(name = "FastqProxy", module = "pysamx")]
 #[derive(Clone, Debug)]
 pub struct PyFastqProxy {
@@ -235,29 +297,41 @@ pub struct PyFastqProxy {
     is_fastq: bool,
 }
 
+impl PyFastqProxy {
+    fn overwrite_from(&mut self, other: PyFastqProxy) {
+        self.name = other.name;
+        self.sequence = other.sequence;
+        self.comment = other.comment;
+        self.quality = other.quality;
+        self.is_fastq = other.is_fastq;
+    }
+}
+
 #[pymethods]
 impl PyFastqProxy {
     #[new]
-    #[pyo3(signature = (name="", sequence="", comment=None, quality=None))]
-    fn new(
-        name: &str,
-        sequence: &str,
-        comment: Option<String>,
-        quality: Option<String>,
-    ) -> Self {
-        let is_fastq = quality.is_some();
+    fn new() -> PyResult<Self> {
+        Err(PyValueError::new_err(
+            "FastqProxy cannot be instantiated directly; use FastxRecord",
+        ))
+    }
+
+    #[staticmethod]
+    fn _from_state(state: (String, String, Option<String>, Option<String>, bool)) -> Self {
         Self {
-            name: name.to_owned(),
-            sequence: sequence.to_owned(),
-            comment,
-            quality,
-            is_fastq,
+            name: state.0,
+            sequence: state.1,
+            comment: state.2,
+            quality: state.3,
+            is_fastq: state.4,
         }
     }
 
-    fn __getstate__(
-        &self,
-    ) -> (String, String, Option<String>, Option<String>, bool) {
+    fn __copy__(&self) -> Self {
+        self.clone()
+    }
+
+    fn __getstate__(&self) -> (String, String, Option<String>, Option<String>, bool) {
         (
             self.name.clone(),
             self.sequence.clone(),
@@ -267,10 +341,7 @@ impl PyFastqProxy {
         )
     }
 
-    fn __setstate__(
-        &mut self,
-        state: (String, String, Option<String>, Option<String>, bool),
-    ) {
+    fn __setstate__(&mut self, state: (String, String, Option<String>, Option<String>, bool)) {
         self.name = state.0;
         self.sequence = state.1;
         self.comment = state.2;
@@ -278,14 +349,10 @@ impl PyFastqProxy {
         self.is_fastq = state.4;
     }
 
-    fn __reduce__(
-        slf: Bound<'_, Self>,
-        py: Python<'_>,
-    ) -> PyResult<Py<pyo3::types::PyTuple>> {
+    fn __reduce__(slf: Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<pyo3::types::PyTuple>> {
         let state = slf.borrow().__getstate__();
-        let cls = slf.get_type();
-        let empty = pyo3::types::PyTuple::empty(py);
-        Ok((cls, empty, state).into_pyobject(py)?.unbind())
+        let ctor = slf.get_type().getattr("_from_state")?;
+        Ok((ctor, (state,)).into_pyobject(py)?.unbind())
     }
 
     #[getter]
@@ -308,38 +375,40 @@ impl PyFastqProxy {
         self.quality.as_deref()
     }
 
+    fn set_name(&mut self, name: Option<String>) -> PyResult<()> {
+        let Some(name) = name else {
+            return Err(PyValueError::new_err("name cannot be None"));
+        };
+        self.name = name;
+        Ok(())
+    }
+
+    #[pyo3(signature = (sequence, quality=None))]
+    fn set_sequence(&mut self, sequence: Option<String>, quality: Option<String>) -> PyResult<()> {
+        let (seq, qual) = validate_set_sequence(sequence, quality)?;
+        self.is_fastq = qual.is_some();
+        self.sequence = seq;
+        self.quality = qual;
+        Ok(())
+    }
+
+    fn set_comment(&mut self, comment: Option<String>) {
+        self.comment = comment;
+    }
+
     #[pyo3(signature = (offset=33))]
     fn get_quality_array(&self, py: Python<'_>, offset: i32) -> PyResult<Option<Py<PyAny>>> {
-        let Some(ref qual) = self.quality else {
-            return Ok(None);
-        };
-        let mut out = Vec::with_capacity(qual.len());
-        for &b in qual.as_bytes() {
-            let v = i32::from(b) - offset;
-            if !(0..=255).contains(&v) {
-                return Err(PyValueError::new_err(format!(
-                    "quality value {v} out of range for unsigned byte array"
-                )));
-            }
-            out.push(v as u8);
-        }
-        py_uint8_array(py, &out).map(Some)
+        quality_array_from_opt(py, self.quality.as_deref(), offset)
     }
 
     fn __str__(&self) -> String {
-        let prefix = if self.is_fastq { '@' } else { '>' };
-        if self.is_fastq {
-            let q = self.quality.as_deref().unwrap_or("");
-            match &self.comment {
-                Some(c) => format!("{prefix}{} {c}\n{}\n+\n{q}", self.name, self.sequence),
-                None => format!("{prefix}{}\n{}\n+\n{q}", self.name, self.sequence),
-            }
-        } else {
-            match &self.comment {
-                Some(c) => format!("{prefix}{} {c}\n{}", self.name, self.sequence),
-                None => format!("{prefix}{}\n{}", self.name, self.sequence),
-            }
-        }
+        format_fastx_record(
+            &self.name,
+            &self.sequence,
+            self.comment.as_deref(),
+            self.quality.as_deref(),
+            self.is_fastq,
+        )
     }
 
     fn __repr__(&self) -> String {
@@ -347,11 +416,155 @@ impl PyFastqProxy {
     }
 }
 
+#[pyclass(name = "FastxRecord", module = "pysamx")]
+#[derive(Clone, Debug, Default)]
+pub struct PyFastxRecord {
+    name: Option<String>,
+    sequence: Option<String>,
+    comment: Option<String>,
+    quality: Option<String>,
+}
+
+#[pymethods]
+impl PyFastxRecord {
+    #[new]
+    #[pyo3(signature = (name=None, sequence=None, comment=None, quality=None))]
+    fn new(
+        name: Option<String>,
+        sequence: Option<String>,
+        comment: Option<String>,
+        quality: Option<String>,
+    ) -> PyResult<Self> {
+        if let (Some(s), Some(q)) = (&sequence, &quality)
+            && q.len() != s.len()
+        {
+            return Err(PyValueError::new_err(format!(
+                "quality length ({}) != sequence length ({})",
+                q.len(),
+                s.len()
+            )));
+        }
+        Ok(Self {
+            name,
+            sequence,
+            comment,
+            quality,
+        })
+    }
+
+    fn __copy__(&self) -> Self {
+        self.clone()
+    }
+
+    fn __getstate__(
+        &self,
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) {
+        (
+            self.name.clone(),
+            self.sequence.clone(),
+            self.comment.clone(),
+            self.quality.clone(),
+        )
+    }
+
+    fn __setstate__(
+        &mut self,
+        state: (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+    ) {
+        self.name = state.0;
+        self.sequence = state.1;
+        self.comment = state.2;
+        self.quality = state.3;
+    }
+
+    fn __reduce__(slf: Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<pyo3::types::PyTuple>> {
+        let state = slf.borrow().__getstate__();
+        let cls = slf.get_type();
+        let empty = pyo3::types::PyTuple::empty(py);
+        Ok((cls, empty, state).into_pyobject(py)?.unbind())
+    }
+
+    #[getter]
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    #[getter]
+    fn sequence(&self) -> Option<&str> {
+        self.sequence.as_deref()
+    }
+
+    #[getter]
+    fn comment(&self) -> Option<&str> {
+        self.comment.as_deref()
+    }
+
+    #[getter]
+    fn quality(&self) -> Option<&str> {
+        self.quality.as_deref()
+    }
+
+    fn set_name(&mut self, name: Option<String>) -> PyResult<()> {
+        let Some(name) = name else {
+            return Err(PyValueError::new_err("name cannot be None"));
+        };
+        self.name = Some(name);
+        Ok(())
+    }
+
+    #[pyo3(signature = (sequence, quality=None))]
+    fn set_sequence(&mut self, sequence: Option<String>, quality: Option<String>) -> PyResult<()> {
+        let (seq, qual) = validate_set_sequence(sequence, quality)?;
+        self.sequence = Some(seq);
+        self.quality = qual;
+        Ok(())
+    }
+
+    fn set_comment(&mut self, comment: Option<String>) {
+        self.comment = comment;
+    }
+
+    #[pyo3(signature = (offset=33))]
+    fn get_quality_array(&self, py: Python<'_>, offset: i32) -> PyResult<Option<Py<PyAny>>> {
+        quality_array_from_opt(py, self.quality.as_deref(), offset)
+    }
+
+    fn __str__(&self) -> PyResult<String> {
+        let Some(ref name) = self.name else {
+            return Err(PyValueError::new_err("FastxRecord name is not set"));
+        };
+        let Some(ref seq) = self.sequence else {
+            return Err(PyValueError::new_err("FastxRecord sequence is not set"));
+        };
+        Ok(format_fastx_record(
+            name,
+            seq,
+            self.comment.as_deref(),
+            self.quality.as_deref(),
+            self.quality.is_some(),
+        ))
+    }
+
+    fn __repr__(&self) -> PyResult<String> {
+        self.__str__()
+    }
+}
+
 #[pyclass(name = "FastxFile", module = "pysamx")]
 pub struct PyFastxFile {
     filename: String,
-    #[allow(dead_code)]
     persist: bool,
+    current_proxy: Mutex<Option<Py<PyFastqProxy>>>,
     inner: Mutex<Option<FastxReader>>,
 }
 
@@ -371,6 +584,7 @@ impl PyFastxFile {
         Ok(Self {
             filename: path,
             persist,
+            current_proxy: Mutex::new(None),
             inner: Mutex::new(Some(reader)),
         })
     }
@@ -398,6 +612,11 @@ impl PyFastxFile {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = None;
+        let mut pguard = self
+            .current_proxy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *pguard = None;
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -418,18 +637,39 @@ impl PyFastxFile {
         slf
     }
 
-    fn __next__(&self) -> PyResult<Option<PyFastqProxy>> {
-        let mut guard = self
-            .inner
+    fn __next__(&self, py: Python<'_>) -> PyResult<Option<Py<PyFastqProxy>>> {
+        let next = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let reader = guard.as_mut().ok_or_else(closed_err)?;
+            reader.next_record()?
+        };
+        let Some(rec) = next else {
+            return Ok(None);
+        };
+        if self.persist {
+            return Ok(Some(Py::new(py, rec)?));
+        }
+        let mut pguard = self
+            .current_proxy
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let reader = guard.as_mut().ok_or_else(closed_err)?;
-        reader.next_record()
+        if let Some(ref existing) = *pguard {
+            existing.bind(py).borrow_mut().overwrite_from(rec);
+            Ok(Some(existing.clone_ref(py)))
+        } else {
+            let proxy = Py::new(py, rec)?;
+            *pguard = Some(proxy.clone_ref(py));
+            Ok(Some(proxy))
+        }
     }
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFastxFile>()?;
     m.add_class::<PyFastqProxy>()?;
+    m.add_class::<PyFastxRecord>()?;
     Ok(())
 }

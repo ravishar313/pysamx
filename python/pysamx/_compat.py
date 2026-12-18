@@ -4,10 +4,46 @@ from __future__ import annotations
 
 import array
 from collections.abc import Iterable, Iterator, Sequence
+from enum import IntEnum, IntFlag
+import gzip
+import os
 from types import ModuleType
 from typing import Any
 
 from pysamx import _pysamx  # type: ignore[attr-defined]
+
+
+class CIGAR_OPS(IntEnum):
+    """SAM/BAM CIGAR operation codes matching `pysam.CIGAR_OPS`."""
+
+    CMATCH = 0
+    CINS = 1
+    CDEL = 2
+    CREF_SKIP = 3
+    CSOFT_CLIP = 4
+    CHARD_CLIP = 5
+    CPAD = 6
+    CEQUAL = 7
+    CDIFF = 8
+    CBACK = 9
+
+
+class SAM_FLAGS(IntFlag):
+    """SAM/BAM alignment flag bits matching `pysam.SAM_FLAGS`."""
+
+    FPAIRED = 1
+    FPROPER_PAIR = 2
+    FUNMAP = 4
+    FMUNMAP = 8
+    FREVERSE = 16
+    FMREVERSE = 32
+    FREAD1 = 64
+    FREAD2 = 128
+    FSECONDARY = 256
+    FQCFAIL = 512
+    FDUP = 1024
+    FSUPPLEMENTARY = 2048
+
 
 # `pysam.config` compatibility namespace
 config = ModuleType("pysam.config")
@@ -23,10 +59,10 @@ config.HAVE_LIBDEFLATE = 1  # type: ignore[attr-defined]
 config.HAVE_LIBLZMA = 1  # type: ignore[attr-defined]
 config.HAVE_MMAP = 1  # type: ignore[attr-defined]
 
-_RC_TABLE = str.maketrans(
-    "ACGTRYMKWSBDHVNacgtrymkwsbdhvn",
-    "TGCAYRKMWSVHDBNtgcayrkmwsvhdbn",
-)
+_RC_FROM = "ACGTRYMKWSBDHVNacgtrymkwsbdhvn"
+_RC_TO = "TGCAYRKMWSVHDBNtgcayrkmwsvhdbn"
+_RC_TABLE = str.maketrans(_RC_FROM, _RC_TO)
+_RC_BYTES_TABLE = bytes.maketrans(_RC_FROM.encode("ascii"), _RC_TO.encode("ascii"))
 
 
 def qualitystring_to_array(
@@ -49,16 +85,76 @@ def qualities_to_qualitystring(
     """Convert a sequence/array of integer Phred quality scores into a SAM ASCII string."""
     if qualities is None:
         return None
+    if isinstance(qualities, array.array) and qualities.typecode != "B":
+        raise ValueError(
+            f"Buffer dtype mismatch, expected 'const unsigned char' but got '{qualities.typecode}'"
+        )
     return bytes(q + offset for q in qualities).decode("ascii")
 
 
-array_to_qualitystring = qualities_to_qualitystring
+def array_to_qualitystring(
+    qualities: array.array[int] | None,
+    offset: int = 33,
+) -> str | None:
+    """Convert an `array.array('B', ...)` of Phred quality scores into a SAM ASCII string."""
+    if qualities is None:
+        return None
+    if not isinstance(qualities, array.array):
+        raise TypeError(
+            f"Argument 'qualities' has incorrect type (expected array.array, got {type(qualities).__name__})"
+        )
+    if qualities.typecode != "B":
+        raise ValueError(
+            f"Buffer dtype mismatch, expected 'const unsigned char' but got '{qualities.typecode}'"
+        )
+    return bytes(q + offset for q in qualities).decode("ascii")
 
 
-def reverse_complement(seq: str | bytes) -> str:
-    """Return the IUPAC reverse complement of a nucleotide sequence."""
-    s = seq.decode("ascii") if isinstance(seq, (bytes, bytearray)) else str(seq)
-    return s.translate(_RC_TABLE)[::-1]
+def reverse_complement(seq: str | bytes | bytearray) -> str | bytes | bytearray:
+    """Return the IUPAC reverse complement of a nucleotide sequence, preserving input type."""
+    if isinstance(seq, bytes):
+        return seq.translate(_RC_BYTES_TABLE)[::-1]
+    if isinstance(seq, bytearray):
+        return seq.translate(_RC_BYTES_TABLE)[::-1]
+    return str(seq).translate(_RC_TABLE)[::-1]
+
+
+def reverse_complement_inplace(seq: bytearray) -> None:
+    """Reverse-complement a `bytearray` sequence in place."""
+    if not isinstance(seq, bytearray):
+        raise TypeError(
+            f"Argument 'seq' has incorrect type (expected bytearray, got {type(seq).__name__})"
+        )
+    seq[:] = seq.translate(_RC_BYTES_TABLE)[::-1]
+
+
+class GZIterator(Iterator[str]):
+    """Iterate over lines of a gzip-compressed or plain text file, stripping line endings."""
+
+    def __init__(
+        self,
+        filename: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        buffer_size: int = 65536,
+        encoding: str = "ascii",
+    ) -> None:
+        self._encoding = encoding
+        with open(filename, "rb") as probe:
+            magic = probe.read(2)
+        self._fh: Any
+        if magic == b"\x1f\x8b":
+            self._fh = gzip.open(filename, "rb")
+        else:
+            self._fh = open(filename, "rb", buffering=buffer_size)
+
+    def __iter__(self) -> GZIterator:
+        return self
+
+    def __next__(self) -> str:
+        line = self._fh.readline()
+        if not line:
+            self._fh.close()
+            raise StopIteration
+        return line.decode(self._encoding).rstrip("\r\n")
 
 
 class tabix_generic_iterator(Iterator[Any]):

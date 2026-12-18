@@ -281,10 +281,10 @@ impl SeekableInput {
             }
         }
         let fmt = sniff_format(&head);
-        if let Some(pos) = origin {
-            if self.seek(SeekFrom::Start(pos)).is_ok() {
-                return Ok((fmt, self));
-            }
+        if let Some(pos) = origin
+            && self.seek(SeekFrom::Start(pos)).is_ok()
+        {
+            return Ok((fmt, self));
         }
         Ok((fmt, Self::Prefixed(Box::new(PrefixReader::new(head, self)))))
     }
