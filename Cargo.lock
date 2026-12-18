@@ -412,7 +412,7 @@ dependencies = [
 [[package]]
 name = "noodles-bam"
 version = "0.100.0"
-source = "git+https://github.com/ravishar313/samx.git?rev=07db93846bb0bb714e2602ae912e073f7a8915cd#07db93846bb0bb714e2602ae912e073f7a8915cd"
+source = "git+https://github.com/ravishar313/samx.git?rev=1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c#1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c"
 dependencies = [
  "bstr",
  "indexmap",
@@ -477,7 +477,7 @@ dependencies = [
 [[package]]
 name = "noodles-cram"
 version = "0.104.0"
-source = "git+https://github.com/ravishar313/samx.git?rev=07db93846bb0bb714e2602ae912e073f7a8915cd#07db93846bb0bb714e2602ae912e073f7a8915cd"
+source = "git+https://github.com/ravishar313/samx.git?rev=1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c#1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c"
 dependencies = [
  "bitflags",
  "bstr",
@@ -510,7 +510,7 @@ dependencies = [
 [[package]]
 name = "noodles-fasta"
 version = "0.70.0"
-source = "git+https://github.com/ravishar313/samx.git?rev=07db93846bb0bb714e2602ae912e073f7a8915cd#07db93846bb0bb714e2602ae912e073f7a8915cd"
+source = "git+https://github.com/ravishar313/samx.git?rev=1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c#1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c"
 dependencies = [
  "bstr",
  "memchr",
@@ -561,7 +561,7 @@ dependencies = [
 [[package]]
 name = "noodles-sam"
 version = "0.95.0"
-source = "git+https://github.com/ravishar313/samx.git?rev=07db93846bb0bb714e2602ae912e073f7a8915cd#07db93846bb0bb714e2602ae912e073f7a8915cd"
+source = "git+https://github.com/ravishar313/samx.git?rev=1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c#1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c"
 dependencies = [
  "bitflags",
  "bstr",
@@ -830,14 +830,16 @@ dependencies = [
 [[package]]
 name = "samx-core"
 version = "0.2.0"
-source = "git+https://github.com/ravishar313/samx.git?rev=07db93846bb0bb714e2602ae912e073f7a8915cd#07db93846bb0bb714e2602ae912e073f7a8915cd"
+source = "git+https://github.com/ravishar313/samx.git?rev=1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c#1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c"
 dependencies = [
+ "base64",
  "crc32fast",
  "flate2",
  "libdeflate-sys",
  "memchr",
  "noodles",
  "regex",
+ "ring",
  "rustls",
  "ureq",
 ]

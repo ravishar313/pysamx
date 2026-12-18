@@ -450,75 +450,27 @@ where
 
     match (fmt, resolved) {
         (StreamFormat::Bam, ResolvedSpan::Span { tid, beg, end }) => {
-            if is_url(path) {
-                let opts = ReaderOptions {
-                    reference: reference_filename.map(PathBuf::from),
-                    threads: extra_t,
-                    ..Default::default()
-                };
-                if let Ok(mut reader) =
-                    IndexedReader::open_with_header(path, index_path, &opts, Some(header))
-                {
-                    reader.set_filter(filter.cloned());
-                    let name = header
-                        .parsed()
-                        .reference_sequences()
-                        .get_index(*tid as usize)
-                        .map(|(n, _)| n.to_vec())
-                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid tid"))?;
-                    let region = Region::Ref {
-                        name,
-                        start: (*beg as u64) + 1,
-                        end: if *end == i64::MAX {
-                            None
-                        } else {
-                            Some(*end as u64)
-                        },
-                    };
-                    let mut cb_err: Option<io::Error> = None;
-                    let used_raw = reader.query_raw(header, &region, |raw| {
-                        if pred.matches_raw(raw) {
-                            if let Err(e) = on_record(VisitedRecord::Raw(raw)) {
-                                cb_err = Some(e);
-                                return Ok(false);
-                            }
-                        }
-                        Ok(true)
-                    })?;
-                    if let Some(e) = cb_err {
-                        return Err(e);
+            let can_try_raw = if is_url(path) {
+                !path.starts_with("htsget://")
+            } else {
+                effective_index(path, fmt, index_path).is_some()
+            };
+            if can_try_raw {
+                if let Ok(index) = load_bam_index(path, index_path) {
+                    let chunks =
+                        query_chunks(index.as_ref(), *tid as usize, *beg as u64, *end as u64)?;
+                    let mut query = RawBamQuery::new(path, extra_t, chunks, *tid, *beg, *end)?;
+                    if let Some(f) = filter {
+                        query.set_filter(Some(f.clone()));
                     }
-                    if !used_raw {
-                        reader.query(header, &region, |rec| {
-                            let b = record_buf_to_bam(header, rec)?;
-                            if pred.matches_bam(&b) {
-                                if let Err(e) = on_record(VisitedRecord::Bam(&b)) {
-                                    cb_err = Some(e);
-                                    return Ok(false);
-                                }
-                            }
-                            Ok(true)
-                        })?;
-                        if let Some(e) = cb_err {
-                            return Err(e);
+                    let mut buf = Vec::new();
+                    while query.read_record(&mut buf)? {
+                        if pred.matches_raw(&buf) {
+                            on_record(VisitedRecord::Raw(&buf))?;
                         }
                     }
                     return Ok(());
                 }
-            } else if effective_index(path, fmt, index_path).is_some() {
-                let index = load_bam_index(path, index_path)?;
-                let chunks = query_chunks(index.as_ref(), *tid as usize, *beg as u64, *end as u64)?;
-                let mut query = RawBamQuery::new(path, extra_t, chunks, *tid, *beg, *end)?;
-                if let Some(f) = filter {
-                    query.set_filter(Some(f.clone()));
-                }
-                let mut buf = Vec::new();
-                while query.read_record(&mut buf)? {
-                    if pred.matches_raw(&buf) {
-                        on_record(VisitedRecord::Raw(&buf))?;
-                    }
-                }
-                return Ok(());
             }
             // Unindexed BAM fallback: sequential scan with span filter.
             let f = samx_core::io::open_stream(path)?;
@@ -1036,22 +988,39 @@ pub(crate) fn fetch_arrow_with_expr_impl(
     let source = match (fmt, &resolved) {
         (_, ResolvedSpan::Empty) => ArrowSource::Done,
         (StreamFormat::Bam, ResolvedSpan::Span { tid, beg, end })
-            if !is_url(&clean_path) && effective_index(&clean_path, fmt, idx_path.as_deref()).is_some() =>
+            if (!is_url(&clean_path) && effective_index(&clean_path, fmt, idx_path.as_deref()).is_some())
+                || (is_url(&clean_path) && !clean_path.starts_with("htsget://")) =>
         {
-            let index = load_bam_index(&clean_path, idx_path.as_deref()).map_err(io_err)?;
-            let chunks = query_chunks(index.as_ref(), *tid as usize, *beg as u64, *end as u64)
-                .map_err(io_err)?;
-            let mut query = RawBamQuery::new(&clean_path, extra_t, chunks, *tid, *beg, *end)
-                .map_err(io_err)?;
-            if let Some(f) = &filter {
-                query.set_filter(Some(f.clone()));
-            }
-            ArrowSource::BamQuery {
-                query: SendRawBamQuery(query),
-                buf: Vec::new(),
+            match load_bam_index(&clean_path, idx_path.as_deref()) {
+                Ok(index) => {
+                    let chunks =
+                        query_chunks(index.as_ref(), *tid as usize, *beg as u64, *end as u64)
+                            .map_err(io_err)?;
+                    let mut query =
+                        RawBamQuery::new(&clean_path, extra_t, chunks, *tid, *beg, *end)
+                            .map_err(io_err)?;
+                    if let Some(f) = &filter {
+                        query.set_filter(Some(f.clone()));
+                    }
+                    ArrowSource::BamQuery {
+                        query: SendRawBamQuery(query),
+                        buf: Vec::new(),
+                    }
+                }
+                Err(_) if is_url(&clean_path) => {
+                    let f = samx_core::io::open_stream(&clean_path).map_err(io_err)?;
+                    let mut reader = RawBamReader::new(BufReader::new(f), extra_t);
+                    let _ = reader.read_header().map_err(io_err)?;
+                    ArrowSource::BamSeq {
+                        reader: SendRawBamReader(reader),
+                        buf: Vec::new(),
+                        resolved,
+                    }
+                }
+                Err(e) => return Err(io_err(e)),
             }
         }
-        (StreamFormat::Bam, _) if !is_url(&clean_path) || matches!(resolved, ResolvedSpan::All) => {
+        (StreamFormat::Bam, _) => {
             let f = samx_core::io::open_stream(&clean_path).map_err(io_err)?;
             let mut reader = RawBamReader::new(BufReader::new(f), extra_t);
             let _ = reader.read_header().map_err(io_err)?;

@@ -791,6 +791,7 @@ fn resolve_region(
 /// and module-level `pileup_file(...)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_pileup(
+    py: Python<'_>,
     filename: &str,
     contig: Option<&str>,
     start: Option<i64>,
@@ -859,9 +860,9 @@ pub(crate) fn open_pileup(
     };
 
     let has_region_arg = contig.is_some() || region.is_some_and(|r| !r.is_empty());
-    let mut input =
-        Input::open(filename, index_filename, has_region_arg, &input_opts)
-            .map_err(|e| open_err(filename, e))?;
+    let mut input = py
+        .detach(|| Input::open(filename, index_filename, has_region_arg, &input_opts))
+        .map_err(|e| open_err(filename, e))?;
     let header = Arc::new(input.header.clone());
 
     let region_bounds = match resolve_region(&header, contig, start, stop, region)? {
@@ -877,9 +878,11 @@ pub(crate) fn open_pileup(
 
     let refs = if use_ref {
         let fa_path = fasta_path.as_deref().expect("checked use_ref");
-        let fai = Faidx::load3(fa_path, None, None, FaFormat::Fasta).map_err(|()| {
-            PyOSError::new_err(format!("failed to load FASTA file '{fa_path}'"))
-        })?;
+        let fai = py
+            .detach(|| Faidx::load3(fa_path, None, None, FaFormat::Fasta))
+            .map_err(|()| {
+                PyOSError::new_err(format!("failed to load FASTA file '{fa_path}'"))
+            })?;
         Some(RefCache::new(fai))
     } else {
         None
@@ -964,6 +967,7 @@ pub(crate) fn open_pileup(
 ))]
 #[allow(clippy::too_many_arguments)]
 fn pileup_file(
+    py: Python<'_>,
     filename: &str,
     contig: Option<&str>,
     start: Option<i64>,
@@ -989,6 +993,7 @@ fn pileup_file(
     threads: usize,
 ) -> PyResult<PyIteratorColumn> {
     open_pileup(
+        py,
         filename,
         contig,
         start,

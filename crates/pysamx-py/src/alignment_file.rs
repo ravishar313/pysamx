@@ -18,7 +18,7 @@ use pyo3::exceptions::{
 use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyBytes, PyDict, PyList, PyTuple};
 
-use pysamx_core::io_bridge::{SeekableInput, SharedBuffer, StreamFormat, sniff_reader};
+use pysamx_core::io_bridge::{SeekableInput, SharedBuffer, StreamFormat};
 use samx_core::cram_write::CramOptions;
 use samx_core::header::Header;
 use samx_core::io::{AlignmentWriter, OutFormat, ReaderOptions, WriterOptions};
@@ -192,6 +192,7 @@ unsafe impl Send for SendRawBamQuery {}
 
 enum Target {
     Path(String),
+    #[cfg(unix)]
     Fd(std::fs::File),
     BytesIO(SharedBuffer),
     FileLike(Py<PyAny>),
@@ -729,13 +730,13 @@ impl SeqReader {
 }
 
 fn open_seq_reader(
-    mut input: SeekableInput,
+    input: SeekableInput,
     hint: Option<StreamFormat>,
     reference_filename: Option<&str>,
     name_hint: &str,
     extra_t: usize,
 ) -> io::Result<(SeqReader, Header, StreamFormat)> {
-    let detected = sniff_reader(&mut input)?;
+    let (detected, mut input) = input.sniff_and_rewind()?;
     let fmt = match (hint, detected) {
         (Some(StreamFormat::Bam), StreamFormat::Empty) => StreamFormat::Bam,
         (Some(StreamFormat::Cram), StreamFormat::Empty) => StreamFormat::Cram,
@@ -801,7 +802,7 @@ fn open_seq_reader(
             let mut text = Vec::new();
             reader.header_reader().read_to_end(&mut text)?;
             let header = Header::from_text(text)?;
-            let data_start = reader.get_mut().stream_position()?;
+            let data_start = reader.get_mut().stream_position().unwrap_or(0);
             Ok((
                 SeqReader::Sam {
                     reader,
@@ -815,7 +816,7 @@ fn open_seq_reader(
         StreamFormat::Cram => {
             let mut tmp_reader = cram::io::Reader::new(&mut input);
             let header = read_cram_header(&mut tmp_reader)?;
-            let data_start = input.stream_position()?;
+            let data_start = input.stream_position().unwrap_or(0);
             let ref_path = reference_filename.map(Path::new);
             let repo = samx_core::cram_repository(ref_path, header.parsed())?;
             let reader = cram::io::reader::Builder::default()
@@ -1522,8 +1523,16 @@ impl PyAlignmentFile {
         }
 
         match (self.format, resolved) {
-            (StreamFormat::Bam, ResolvedFetch::Span { tid, beg, end }) if !is_remote => {
-                let index = load_bam_index(path, self.index_path.as_deref()).map_err(io_err)?;
+            (StreamFormat::Bam, ResolvedFetch::Span { tid, beg, end })
+                if !path.starts_with("htsget://") =>
+            {
+                let index = load_bam_index(path, self.index_path.as_deref()).map_err(|e| {
+                    if is_remote && e.kind() == io::ErrorKind::NotFound {
+                        PyValueError::new_err("fetch called on bamfile without index")
+                    } else {
+                        io_err(e)
+                    }
+                })?;
                 let chunks =
                     query_chunks(index.as_ref(), tid as usize, beg as u64, end as u64)
                         .map_err(io_err)?;
@@ -1758,6 +1767,7 @@ impl PyAlignmentFile {
                     let out = samx_core::io::open_output(&p).map_err(io_err)?;
                     (Some(p), out, None, extra_t)
                 }
+                #[cfg(unix)]
                 Target::Fd(file) => (None, Box::new(file), None, extra_t),
                 Target::FileLike(obj) => {
                     let (sw, pyw) = SharedPyWriter::new(obj);
@@ -1836,6 +1846,7 @@ impl PyAlignmentFile {
                     .map_err(io_err)?;
                 (Some(p), idx, SeekableInput::Stream(s), None, None)
             }
+            #[cfg(unix)]
             Target::Fd(file) => (None, explicit_idx, SeekableInput::File(file), None, None),
             Target::BytesIO(buf) => {
                 let cur = buf.independent_cursor(buf.position());
@@ -2873,6 +2884,7 @@ impl PyAlignmentFile {
     #[allow(clippy::too_many_arguments)]
     fn pileup(
         &self,
+        py: Python<'_>,
         contig: Option<&str>,
         start: Option<i64>,
         stop: Option<i64>,
@@ -2903,6 +2915,7 @@ impl PyAlignmentFile {
             ));
         };
         crate::pileup::open_pileup(
+            py,
             &filename,
             contig,
             start,

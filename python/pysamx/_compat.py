@@ -12,9 +12,9 @@ from pysamx import _pysamx  # type: ignore[attr-defined]
 # `pysam.config` compatibility namespace
 config = ModuleType("pysam.config")
 config.HTSLIB = "samx-core"  # type: ignore[attr-defined]
-config.ENABLE_GCS = 0  # type: ignore[attr-defined]
+config.ENABLE_GCS = 1  # type: ignore[attr-defined]
 config.ENABLE_PLUGINS = 0  # type: ignore[attr-defined]
-config.ENABLE_S3 = 0  # type: ignore[attr-defined]
+config.ENABLE_S3 = 1  # type: ignore[attr-defined]
 config.HAVE_COMMONCRYPTO = 0  # type: ignore[attr-defined]
 config.HAVE_HMAC = 0  # type: ignore[attr-defined]
 config.HAVE_LIBBZ2 = 1  # type: ignore[attr-defined]

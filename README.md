@@ -6,7 +6,7 @@
 
 - **Zero C toolchain / `libhts` dependency:** Compiled pure Rust (`samx-core` + `noodles`) via PyO3 `0.30.1` (`gil_used = false`). Works natively on Windows, macOS, Linux, and free-threaded Python without WSL or system `htslib`.
 - **Drop-in `pysam` API parity:** `AlignmentFile`, `AlignmentHeader`, `AlignedSegment` (including tags & `MM`/`ML` `modified_bases`), `PileupColumn`/`PileupRead`, `FastaFile`, `FastxFile`/`FastqProxy`, `BGZFile`, `TabixFile` + `tabix_compress`/`tabix_index` + row parsers (`asTuple`, `asBed`, `asGTF`, `asGFF3`, `asVCF`), `VariantFile`/`VariantHeader`/`VariantRecord` (VCF/VCF.gz/BCF), `samtools` CLI wrappers backed by `samx`, and `pysamx.install_as_pysam()` shim.
-- **Memory-safe & Pythonic:** Catchable `ValueError`/`OSError` instead of C segfaults, picklable headers/records (`AlignedSegment`, `AlignmentHeader`, `FastqProxy`, `VariantHeader`, `VariantRecord`), `io.BytesIO` & OS file-descriptor support, remote HTTP/HTTPS Range I/O via `samx-core`, and true GIL-free scaling on Python `3.14t`.
+- **Memory-safe & Pythonic:** Catchable `ValueError`/`OSError` instead of C segfaults, picklable headers/records (`AlignedSegment`, `AlignmentHeader`, `FastqProxy`, `VariantHeader`, `VariantRecord`), `io.BytesIO` & OS file-descriptor support, cloud-native remote I/O (`http://`, `https://`, `s3://`, `gs://`, `htsget://`) via `samx-core`, and true GIL-free scaling on Python `3.14t`.
 - **Non-breaking additive Rust fast paths:**
   - Streaming pushed-down filters on `AlignmentFile.fetch(..., min_mapq=, exclude_flags=, require_flags=, expr=)` (using `samx-core`'s filter expressions on raw BAM bytes before allocating Python objects).
   - Zero-copy Arrow C Data Interface (`__arrow_c_stream__`) via `fetch_arrow()` / `fetch_arrow_file()` straight into Polars, PyArrow, or DuckDB.
@@ -84,7 +84,7 @@ Measured on `helium` against the pinned Docker `pysam 0.24.1` oracle on the larg
 ## Verification Summary
 
 - **Rust unit tests (`cargo test --workspace`):** 7/7 passed, 0 warnings.
-- **Python suite (`pytest` on CPython 3.12.16):** 100/100 passed — unit, integration, remote HTTP Range I/O, Hypothesis property fuzzing, 2,000-handle / 200k-record zero-leak soak, and `pathlib.Path` zero-growth check.
+- **Python suite (`pytest` on CPython 3.12.16):** 101/101 passed — unit, integration, cloud remote I/O (`http://`, `s3://`, `gs://`, `htsget://` + remote `pileup`/`faidx`), Hypothesis property fuzzing, 2,000-handle / 200k-record zero-leak soak, and `pathlib.Path` zero-growth check.
 - **Static typing (`mypy python/pysamx`):** 0 issues across all Python modules and `.pyi` stubs.
 - **Differential oracle vs Docker `pysam 0.24.1`:** 7/7 parity suites passed (`canary`, `header_segment`, `alignment_file`, `pileup`, `seq_bgz_cli`, `tabix`, `variant_file`).
 - **Bidirectional cross-read vs `pysam 0.24.1`:** 100% parity across BAM, SAM, CRAM, BGZF, Tabix `.tbi`/`.csi`, and VCF.gz/BCF.

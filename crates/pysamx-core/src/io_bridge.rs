@@ -238,6 +238,56 @@ pub enum SeekableInput {
     Buffer(Cursor<Vec<u8>>),
     Shared(SharedBuffer),
     Custom(Box<dyn ReadSeekSend>),
+    /// Forward-only stream whose leading bytes were buffered during format sniffing
+    /// (e.g. `htsget://`, non-Range HTTP servers, or pipes).
+    Prefixed(Box<PrefixReader<SeekableInput>>),
+}
+
+impl SeekableInput {
+    /// Sniff format and return a reader positioned back at the logical start.
+    /// Uses `seek` when supported; falls back to buffering the leading bytes (or the first
+    /// BGZF block) for non-seekable streams such as `htsget://` or pipes.
+    pub fn sniff_and_rewind(mut self) -> io::Result<(StreamFormat, Self)> {
+        let origin = self.stream_position().ok();
+        let mut head = Vec::with_capacity(SNIFF_BYTES);
+        let mut chunk = [0u8; 18];
+        let mut got = 0usize;
+        while got < chunk.len() {
+            match self.read(&mut chunk[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        head.extend_from_slice(&chunk[..got]);
+        if bgzf_check_header(&head) == Some(true) {
+            let bsize = usize::from(u16::from_le_bytes([head[16], head[17]])) + 1;
+            if bsize > head.len() {
+                let start = head.len();
+                head.resize(bsize, 0);
+                let mut filled = start;
+                while filled < bsize {
+                    match self.read(&mut head[filled..]) {
+                        Ok(0) => {
+                            head.truncate(filled);
+                            break;
+                        }
+                        Ok(n) => filled += n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        let fmt = sniff_format(&head);
+        if let Some(pos) = origin {
+            if self.seek(SeekFrom::Start(pos)).is_ok() {
+                return Ok((fmt, self));
+            }
+        }
+        Ok((fmt, Self::Prefixed(Box::new(PrefixReader::new(head, self)))))
+    }
 }
 
 impl Read for SeekableInput {
@@ -248,6 +298,7 @@ impl Read for SeekableInput {
             Self::Buffer(c) => c.read(buf),
             Self::Shared(b) => b.read(buf),
             Self::Custom(r) => r.read(buf),
+            Self::Prefixed(p) => p.read(buf),
         }
     }
 }
@@ -260,6 +311,10 @@ impl Seek for SeekableInput {
             Self::Buffer(c) => c.seek(pos),
             Self::Shared(b) => b.seek(pos),
             Self::Custom(r) => r.seek(pos),
+            Self::Prefixed(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "stream is not seekable",
+            )),
         }
     }
 }
