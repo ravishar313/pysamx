@@ -1,0 +1,8 @@
+@HD	VN:1.6
+@SQ	SN:c	LN:100
+@PG	ID:a	PN:a
+@PG	ID:b	PN:b	PP:a
+@PG	ID:samtools	PN:samtools	PP:b
+@PG	ID:c	PN:c
+@CO	after
+r1	0	c	5	30	4M	*	0	0	ACGT	IIII

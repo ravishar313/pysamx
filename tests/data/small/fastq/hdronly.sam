@@ -1,0 +1,4 @@
+@HD	VN:1.6	SO:queryname
+@SQ	SN:chr1	LN:2000
+@RG	ID:grp1	SM:s1
+@RG	ID:grp2	SM:s2

@@ -1,0 +1,18 @@
+[package]
+name = "pysamx-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Core Rust engine extensions for pysamx (Tabix, VCF/BCF, Arrow/NumPy, stream I/O) on top of samx-core"
+
+[dependencies]
+samx-core = { workspace = true }
+noodles = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+memchr = { workspace = true }
+flate2 = { workspace = true }
+libdeflate-sys = { workspace = true }
+rayon = { workspace = true }

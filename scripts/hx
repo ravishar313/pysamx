@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Run a command on helium in a fresh synced copy of this working tree.
+# Mac edits code & runs git; helium handles Rust builds, maturin, Docker oracle, and benchmarks.
+#
+#   scripts/hx 'maturin develop --release && pytest'
+#   scripts/hx 'python -m pysamx_harness run'
+#
+# Reuses /data/shared/samx-env's rustup/cargo/sccache/uv-cache/docker, with isolated target & venv
+# under /data/shared/pysamx-env so pysamx never collides with samx.
+set -euo pipefail
+HOST=${PYSAMX_HOST:-helium}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+NAME=$(basename "$ROOT")
+if [ -n "${PYSAMX_KEY:-}" ]; then
+  KEY="$PYSAMX_KEY"; DIR="/data/shared/pysamx-wt/$PYSAMX_KEY"
+elif [ "$NAME" = pysamx ]; then
+  KEY=main; DIR=/data/shared/pysamx
+else
+  KEY=$NAME; DIR=/data/shared/pysamx-wt/$NAME
+fi
+E=/data/shared/samx-env
+PE=/data/shared/pysamx-env
+cd "$ROOT"
+ssh -o BatchMode=yes "$HOST" "mkdir -p $DIR $PE/target/$KEY $PE/venv/$KEY"
+rsync -a --delete \
+  --exclude=.git \
+  --exclude=.claude \
+  --exclude=/target \
+  --exclude=/.venv \
+  --exclude='python/pysamx/*.so' \
+  --exclude='python/pysamx/*.pyd' \
+  --exclude=/tests/data/large \
+  --exclude=/fuzz/corpus \
+  --exclude=/fuzz/artifacts \
+  --exclude=/fuzz/runs \
+  --filter=':- .gitignore' \
+  ./ "$HOST:$DIR/"
+set +e
+ssh -o BatchMode=yes "$HOST" ". $E/env.sh && export CARGO_TARGET_DIR=$PE/target/$KEY UV_PROJECT_ENVIRONMENT=$PE/venv/$KEY VIRTUAL_ENV=$PE/venv/$KEY && export PATH=\$VIRTUAL_ENV/bin:\$PATH && cd $DIR && { $*; }"
+rc=$?
+set -e
+if [ -z "${PYSAMX_KEY:-}" ]; then
+  rsync -a "$HOST:$DIR/metrics/" metrics/ 2>/dev/null || true
+  rsync -a "$HOST:$DIR/Cargo.lock" Cargo.lock 2>/dev/null || true
+  rsync -a "$HOST:$DIR/uv.lock" uv.lock 2>/dev/null || true
+fi
+exit $rc

@@ -1,0 +1,17 @@
+/target
+*.egg-info
+dist/
+build/
+__pycache__/
+*.pyc
+*.so
+*.pyd
+.venv/
+.pytest_cache/
+.mypy_cache/
+.tmp/
+/tests/data/large/
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/runs/
+/fuzz/fuzz-*.log

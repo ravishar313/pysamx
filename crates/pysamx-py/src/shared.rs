@@ -1,0 +1,255 @@
+//! Lead-owned shared helpers across `pysamx-py` modules:
+//! - `io::Error` -> Python exception mapping
+//! - `Bam` construction, serialization, and `RecordBuf` conversion
+
+use std::io;
+
+use noodles::bam;
+use noodles::sam::alignment::RecordBuf;
+use pyo3::exceptions::{PyFileNotFoundError, PyOSError, PyPermissionError, PyValueError};
+use pyo3::prelude::*;
+use samx_core::header::Header;
+use samx_core::pileup::bam::Bam;
+
+/// Map Rust `io::Error` to idiomatic Python exceptions matching `pysam`.
+pub fn io_err(e: io::Error) -> PyErr {
+    match e.kind() {
+        io::ErrorKind::NotFound => PyFileNotFoundError::new_err(e.to_string()),
+        io::ErrorKind::PermissionDenied => PyPermissionError::new_err(e.to_string()),
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => {
+            PyValueError::new_err(e.to_string())
+        }
+        _ => PyOSError::new_err(e.to_string()),
+    }
+}
+
+/// Construct an empty valid `Bam` matching `pysam.AlignedSegment()` defaults
+/// (`tid=-1, pos=-1, mapq=0, flag=0, mtid=-1, mpos=-1, tlen=0, qname=""`).
+pub fn empty_bam() -> Bam {
+    let mut data = vec![0u8; 33]; // 32-byte core + 1-byte NUL qname
+    data[0..4].copy_from_slice(&(-1i32).to_le_bytes()); // tid
+    data[4..8].copy_from_slice(&(-1i32).to_le_bytes()); // pos
+    data[8] = 1; // l_read_name (includes trailing NUL)
+    data[9] = 0; // mapq
+    // bin = 4680 (unmapped at pos -1), n_cigar = 0, flag = 0, l_seq = 0
+    data[10..12].copy_from_slice(&4680u16.to_le_bytes());
+    data[20..24].copy_from_slice(&(-1i32).to_le_bytes()); // mtid
+    data[24..28].copy_from_slice(&(-1i32).to_le_bytes()); // mpos
+    data[28..32].copy_from_slice(&0i32.to_le_bytes()); // tlen
+    data[32] = 0; // NUL terminator
+    let mut b = Bam::default();
+    b.load(data).expect("empty BAM is always valid");
+    b
+}
+
+/// Compute htslib `bam_reg2bin(beg, end)` for writing BAM records.
+pub fn reg2bin(beg: i64, end: i64) -> u16 {
+    if beg < 0 {
+        return 4680;
+    }
+    let end = (end - 1).max(beg);
+    if beg >> 14 == end >> 14 {
+        return (((1 << 15) - 1) / 7 + (beg >> 14)) as u16;
+    }
+    if beg >> 17 == end >> 17 {
+        return (((1 << 12) - 1) / 7 + (beg >> 17)) as u16;
+    }
+    if beg >> 20 == end >> 20 {
+        return (((1 << 9) - 1) / 7 + (beg >> 20)) as u16;
+    }
+    if beg >> 23 == end >> 23 {
+        return (((1 << 6) - 1) / 7 + (beg >> 23)) as u16;
+    }
+    if beg >> 26 == end >> 26 {
+        return (((1 << 3) - 1) / 7 + (beg >> 26)) as u16;
+    }
+    0
+}
+
+/// Build a valid raw BAM record (without leading `block_size`) from explicit components,
+/// then load it into a `Bam`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_bam(
+    tid: i32,
+    pos: i64,
+    mapq: u8,
+    flag: u16,
+    mtid: i32,
+    mpos: i64,
+    tlen: i64,
+    qname: &[u8],
+    cigar: &[u32],
+    seq_packed: &[u8],
+    l_seq: usize,
+    qual: &[u8],
+    aux: &[u8],
+) -> io::Result<Bam> {
+    if qname.len() > 254 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "query_name exceeds 254 bytes",
+        ));
+    }
+    let l_read_name = qname.len() + 1;
+    let needs_cg = cigar.len() > u16::MAX as usize;
+    let rlen: i64 = if flag & 0x4 != 0 {
+        0
+    } else {
+        cigar
+            .iter()
+            .filter(|&&c| samx_core::pileup::bam::cigar_type(c & 0xf) & 2 != 0)
+            .map(|&c| i64::from(c >> 4))
+            .sum()
+    };
+    let end = pos + if rlen == 0 { 1 } else { rlen };
+    let bin = if pos < 0 { 4680 } else { reg2bin(pos, end) };
+
+    let written_cigar: Vec<u32> = if needs_cg {
+        vec![((l_seq as u32) << 4) | 4, ((rlen as u32) << 4) | 3]
+    } else {
+        cigar.to_vec()
+    };
+    let n_cigar = written_cigar.len() as u16;
+
+    let mut data = Vec::with_capacity(
+        32 + l_read_name + written_cigar.len() * 4 + seq_packed.len() + l_seq + aux.len() + 16,
+    );
+    data.extend_from_slice(&tid.to_le_bytes());
+    data.extend_from_slice(&(pos.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32).to_le_bytes());
+    data.push(l_read_name as u8);
+    data.push(mapq);
+    data.extend_from_slice(&bin.to_le_bytes());
+    data.extend_from_slice(&n_cigar.to_le_bytes());
+    data.extend_from_slice(&flag.to_le_bytes());
+    data.extend_from_slice(&(l_seq as i32).to_le_bytes());
+    data.extend_from_slice(&mtid.to_le_bytes());
+    data.extend_from_slice(&(mpos.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32).to_le_bytes());
+    data.extend_from_slice(&(tlen.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32).to_le_bytes());
+    data.extend_from_slice(qname);
+    data.push(0);
+    for c in &written_cigar {
+        data.extend_from_slice(&c.to_le_bytes());
+    }
+    data.extend_from_slice(seq_packed);
+    if qual.len() == l_seq {
+        data.extend_from_slice(qual);
+    } else {
+        data.resize(data.len() + l_seq, 0xff);
+    }
+    data.extend_from_slice(aux);
+    if needs_cg {
+        data.extend_from_slice(b"CGBI");
+        data.extend_from_slice(&(cigar.len() as u32).to_le_bytes());
+        for c in cigar {
+            data.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let mut bam = Bam::default();
+    bam.load(data)?;
+    if pos > i64::from(i32::MAX) || mpos > i64::from(i32::MAX) || tlen.abs() > i64::from(i32::MAX) {
+        bam.set_wide(pos, mpos, tlen);
+    }
+    Ok(bam)
+}
+
+/// Convert `Bam` back to on-disk BAM bytes (re-emitting `CG` tag if `cigar.len() > 65535`).
+pub fn bam_to_disk_bytes(bam: &Bam) -> Vec<u8> {
+    if bam.cigar.len() <= u16::MAX as usize {
+        let mut out = bam.data.clone();
+        // Refresh bin field in case pos/cigar/flag changed.
+        let bin = if bam.pos() < 0 {
+            4680u16
+        } else {
+            reg2bin(bam.pos(), bam.endpos())
+        };
+        out[10..12].copy_from_slice(&bin.to_le_bytes());
+        return out;
+    }
+    let rebuilt = build_bam(
+        bam.tid(),
+        bam.pos(),
+        bam.mapq(),
+        bam.flag(),
+        bam.mtid(),
+        bam.mpos(),
+        bam.isize(),
+        bam.qname(),
+        &bam.cigar,
+        bam.seq(),
+        bam.l_qseq(),
+        bam.qual(),
+        bam.aux(),
+    )
+    .expect("valid Bam always serializes");
+    // For needs_cg, Bam::load moved CG inline again, so serialize directly:
+    let l_read_name = bam.qname().len() + 1;
+    let l_seq = bam.l_qseq();
+    let rlen = bam.rlen();
+    let bin = if bam.pos() < 0 {
+        4680u16
+    } else {
+        reg2bin(bam.pos(), bam.endpos())
+    };
+    let mut out = Vec::with_capacity(rebuilt.data.len() + 16);
+    out.extend_from_slice(&bam.tid().to_le_bytes());
+    out.extend_from_slice(&(bam.pos() as i32).to_le_bytes());
+    out.push(l_read_name as u8);
+    out.push(bam.mapq());
+    out.extend_from_slice(&bin.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&bam.flag().to_le_bytes());
+    out.extend_from_slice(&(l_seq as i32).to_le_bytes());
+    out.extend_from_slice(&bam.mtid().to_le_bytes());
+    out.extend_from_slice(&(bam.mpos() as i32).to_le_bytes());
+    out.extend_from_slice(&(bam.isize() as i32).to_le_bytes());
+    out.extend_from_slice(bam.qname());
+    out.push(0);
+    out.extend_from_slice(&(((l_seq as u32) << 4) | 4).to_le_bytes());
+    out.extend_from_slice(&(((rlen as u32) << 4) | 3).to_le_bytes());
+    out.extend_from_slice(bam.seq());
+    out.extend_from_slice(bam.qual());
+    out.extend_from_slice(bam.aux());
+    out.extend_from_slice(b"CGBI");
+    out.extend_from_slice(&(bam.cigar.len() as u32).to_le_bytes());
+    for c in &bam.cigar {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    out
+}
+
+/// Convert a `noodles::sam::alignment::RecordBuf` (from CRAM/SAM readers) into a `Bam`.
+pub fn record_buf_to_bam(header: &Header, rec: &RecordBuf) -> io::Result<Bam> {
+    use noodles::sam::alignment::io::Write as _;
+    let mut encoded = Vec::new();
+    let mut writer = bam::io::Writer::from(&mut encoded);
+    writer.write_alignment_record(header.parsed(), rec)?;
+    if encoded.len() < 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "encoded BAM record shorter than block_size",
+        ));
+    }
+    let raw = encoded.split_off(4);
+    let mut b = Bam::default();
+    b.load(raw)?;
+    Ok(b)
+}
+
+/// Convert a `Bam` into a `noodles::sam::alignment::RecordBuf` (for CRAM/SAM writers).
+pub fn bam_to_record_buf(header: &Header, bam: &Bam) -> io::Result<RecordBuf> {
+    let disk = bam_to_disk_bytes(bam);
+    let mut framed = Vec::with_capacity(4 + disk.len());
+    framed.extend_from_slice(&(disk.len() as u32).to_le_bytes());
+    framed.extend_from_slice(&disk);
+    let mut cursor = io::Cursor::new(&framed);
+    let mut reader = bam::io::Reader::from(&mut cursor);
+    let mut rec = RecordBuf::default();
+    let n = reader.read_record_buf(header.parsed(), &mut rec)?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "failed to decode BAM record",
+        ));
+    }
+    Ok(rec)
+}

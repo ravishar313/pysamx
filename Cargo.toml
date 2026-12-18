@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/pysamx-core", "crates/pysamx-py"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ravishar313/pysamx"
+rust-version = "1.91.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.dist]
+inherits = "release"
+lto = "fat"
+panic = "abort"
+strip = true
+
+[workspace.dependencies]
+samx-core = { git = "https://github.com/ravishar313/samx.git", rev = "89a4d2e9dfefd83847403130c7b1796c1a74f8a9" }
+noodles = { version = "0.121.0", features = ["sam", "bam", "cram", "bgzf", "core", "csi", "fasta", "fastq", "tabix", "vcf", "bcf", "bed", "gff", "gtf"] }
+pyo3 = "0.30.1"
+anyhow = "1.0"
+thiserror = "2.0"
+memchr = "2.8"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+libdeflate-sys = "1.27.1"
+rayon = "1.10"
+
+# Mirror samx's vendored noodles fixes (Cargo ignores [patch.crates-io] inside dependencies).
+# Removed automatically once upstreamed into noodles.
+[patch.crates-io]
+noodles-bam = { git = "https://github.com/ravishar313/samx.git", rev = "89a4d2e9dfefd83847403130c7b1796c1a74f8a9" }
+noodles-cram = { git = "https://github.com/ravishar313/samx.git", rev = "89a4d2e9dfefd83847403130c7b1796c1a74f8a9" }
+noodles-fasta = { git = "https://github.com/ravishar313/samx.git", rev = "89a4d2e9dfefd83847403130c7b1796c1a74f8a9" }
+noodles-sam = { git = "https://github.com/ravishar313/samx.git", rev = "89a4d2e9dfefd83847403130c7b1796c1a74f8a9" }

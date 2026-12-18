@@ -1,0 +1,59 @@
+[build-system]
+requires = ["maturin>=1.10,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "pysamx"
+version = "0.1.0"
+description = "Fast, memory-safe Rust/PyO3 drop-in replacement for pysam built on samx-core"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT OR Apache-2.0" }
+authors = [{ name = "Ravi Sharma" }]
+keywords = ["pysam", "samtools", "bioinformatics", "genomics", "sam", "bam", "cram", "vcf", "bcf", "tabix"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: Free Threading :: 2 - Beta",
+  "Programming Language :: Rust",
+  "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "hypothesis>=6.100",
+  "numpy>=1.26",
+  "polars>=1.0",
+  "pyarrow>=17.0",
+  "mypy>=1.11",
+]
+bench = [
+  "numpy>=1.26",
+  "polars>=1.0",
+  "pyarrow>=17.0",
+]
+
+[tool.maturin]
+bindings = "pyo3"
+manifest-path = "crates/pysamx-py/Cargo.toml"
+python-source = "python"
+module-name = "pysamx._pysamx"
+strip = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

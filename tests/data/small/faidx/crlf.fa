@@ -1,0 +1,16 @@
+>seq1 first sequence
+ACGTACGTAC
+GTACGTACGT
+ACG
+>seq2
+ACGTNACGTN
+RYKMSWBDHV
+acgtnacgtn
+ryk
+>seq3 desc with  spaces	and tab
+GATTACA
+>seq4:with:colons
+AACCGGTTAA
+CCGGTTAACC
+>seq5
+ACGUacgu

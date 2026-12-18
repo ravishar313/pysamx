@@ -1,0 +1,5 @@
+{
+  "image": "pysamx-reference:0.24.1",
+  "pysam_version": "0.24.1",
+  "python_version": "3.12"
+}

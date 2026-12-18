@@ -1,0 +1,6 @@
+@HD	VN:1.6
+@RG	ID:a
+@RG	ID:b
+r1	4	*	0	0	*	*	0	0	ACGT	IIII	RG:Z:a
+r2	4	*	0	0	*	*	0	0	ACGT	IIII	RG:Z:b
+r3	4	*	0	0	*	*	0	0	ACGT	IIII

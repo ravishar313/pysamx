@@ -1,0 +1,3 @@
+seq1:1-4
+nosuchseq:1-10
+seq3

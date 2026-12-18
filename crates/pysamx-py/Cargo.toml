@@ -1,0 +1,26 @@
+[package]
+name = "pysamx-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "PyO3 Python extension module for pysamx"
+
+[lib]
+name = "_pysamx"
+crate-type = ["cdylib"]
+
+[features]
+default = []
+abi3 = ["pyo3/abi3-py39"]
+
+[dependencies]
+pysamx-core = { path = "../pysamx-core" }
+samx-core = { workspace = true }
+noodles = { workspace = true }
+pyo3 = { workspace = true, features = ["extension-module"] }
+anyhow = { workspace = true }
+memchr = { workspace = true }
+flate2 = { workspace = true }
+libdeflate-sys = { workspace = true }

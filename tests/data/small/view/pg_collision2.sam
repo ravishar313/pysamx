@@ -1,0 +1,4 @@
+@HD	VN:1.6
+@PG	ID:samtools	PN:samtools
+@PG	ID:samtools.1	PN:samtools	PP:samtools
+r1	4	*	0	0	*	*	0	0	ACGT	IIII
