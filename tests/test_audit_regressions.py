@@ -1144,3 +1144,116 @@ def test_r5_large_contig_header_linear_and_line_bomb_bounded(tmp_path: Path) -> 
     with pytest.raises(ValueError):
         pysamx.VariantFile(bomb)
     assert (time.perf_counter() - t1) < 5.0
+
+
+def test_r6_corrupt_bcf_nsample_and_header_bombs_bounded(tmp_path: Path) -> None:
+    """Corrupt BCF n_fmt_sample, truncated l_text, and BCF ##k=v header bombs must fail fast."""
+    import gzip
+    import struct
+    import time
+
+    h = pysamx.VariantHeader()
+    h.contigs.add("chr1", length=1000)
+    h.formats.add("GT", 1, "String", "Genotype")
+    h.add_sample("S1")
+    ok_bcf = tmp_path / "ok.bcf"
+    with pysamx.VariantFile(ok_bcf, "wbu", header=h) as w:
+        r = w.new_record(contig="chr1", start=1, stop=2, alleles=("A", "C"))
+        r.samples[0]["GT"] = (0, 1)
+        w.write(r)
+
+    raw = ok_bcf.read_bytes()
+    rec_off = 9 + struct.unpack("<I", raw[5:9])[0]
+    for word in (0xFFFFFFFF, 0x40FFFFFF, 0x10FFFFFF, 0x01FFFFFF, 0x00FFFFFF, 0x01000002):
+        bad = tmp_path / f"bad_{word:08x}.bcf"
+        bad.write_bytes(raw[: rec_off + 8 + 20] + struct.pack("<I", word) + raw[rec_off + 8 + 24 :])
+        t0 = time.perf_counter()
+        with pytest.raises((ValueError, OSError)):
+            list(pysamx.VariantFile(bad))
+        assert (time.perf_counter() - t0) < 2.0
+
+    # Inflated / truncated BCF l_text
+    for fake_len in (0xFFFFFFFF, 10_000):
+        bad_hdr = tmp_path / f"bad_ltext_{fake_len:08x}.bcf"
+        bad_hdr.write_bytes(raw[:5] + struct.pack("<I", fake_len) + raw[9:])
+        with pytest.raises((ValueError, OSError)):
+            pysamx.VariantFile(bad_hdr)
+
+    # Compressed BCF ##k=v header bomb (~1.5M lines)
+    bomb_body = (
+        b"##fileformat=VCFv4.2\n"
+        + (b"##k=v\n" * 1_500_000)
+        + b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\x00"
+    )
+    bomb_bcf = tmp_path / "bomb.bcf"
+    with gzip.open(bomb_bcf, "wb", compresslevel=1) as gz:
+        gz.write(b"BCF\x02\x02" + struct.pack("<I", len(bomb_body)))
+        gz.write(bomb_body)
+    t1 = time.perf_counter()
+    with pytest.raises((ValueError, OSError)):
+        pysamx.VariantFile(bomb_bcf)
+    assert (time.perf_counter() - t1) < 5.0
+
+
+def test_r6_variant_filter_add_semantics(tmp_path: Path) -> None:
+    """rec.filter.add() must match pysam/htslib PASS replacement and undeclared-filter KeyError."""
+    vcf_p = tmp_path / "filt.vcf"
+    vcf_p.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1,length=1000>\n"
+        '##FILTER=<ID=LowQual,Description="Low qual">\n'
+        '##FILTER=<ID=HighQual,Description="High qual">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr1\t10\t.\tA\tC\t50\tPASS\t.\n"
+        "chr1\t20\t.\tA\tC\t10\tLowQual\t.\n"
+        "chr1\t30\t.\tA\tC\t.\t.\t.\n",
+        encoding="utf-8",
+    )
+    with pysamx.VariantFile(vcf_p) as vf:
+        r_pass, r_low, r_dot = list(vf)
+        r_pass.filter.add("LowQual")
+        assert list(r_pass.filter.keys()) == ["LowQual"]
+        assert str(r_pass).split("\t")[6] == "LowQual"
+
+        r_low.filter.add("PASS")
+        assert list(r_low.filter.keys()) == ["PASS"]
+        assert str(r_low).split("\t")[6] == "PASS"
+
+        r_low.filter.add(b"HighQual")
+        assert list(r_low.filter.keys()) == ["HighQual"]
+        r_low.filter.add(".")
+        assert list(r_low.filter.keys()) == ["PASS"]
+
+        r_dot.filter.add("LowQual")
+        r_dot.filter.add("LowQual")
+        assert list(r_dot.filter.keys()) == ["LowQual"]
+        r_dot.filter.add("HighQual")
+        assert list(r_dot.filter.keys()) == ["LowQual", "HighQual"]
+
+        with pytest.raises(KeyError):
+            r_pass.filter.add("nope")
+        with pytest.raises(KeyError):
+            r_pass.filter.add("")
+        with pytest.raises(TypeError):
+            r_pass.filter.add(123)  # type: ignore[arg-type]
+
+        out_bcf = tmp_path / "filt_out.bcf"
+        with pysamx.VariantFile(out_bcf, "wb", header=vf.header) as w:
+            w.write(r_pass)
+            w.write(r_low)
+            w.write(r_dot)
+    with pysamx.VariantFile(out_bcf) as vr:
+        cols = [str(r).split("\t")[6] for r in vr]
+    assert cols == ["LowQual", "PASS", "LowQual;HighQual"]
+
+
+def test_r6_corrupt_fai_negative_length_no_panic(tmp_path: Path) -> None:
+    """Corrupt .fai with negative or overflowing length must return '' cleanly without panicking."""
+    fa = tmp_path / "bad.fa"
+    fa.write_text(">chr1\nACGT\n", encoding="utf-8")
+    (tmp_path / "bad.fa.fai").write_text("chr1\t-5\t6\t4\t5\n", encoding="utf-8")
+    with pysamx.FastaFile(fa) as f:
+        assert f.fetch("chr1") == ""
+        assert f.fetch("chr1", 0, 4) == ""
+        assert f.fetch(region="chr1:1-4") == ""
+

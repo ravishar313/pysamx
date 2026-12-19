@@ -359,10 +359,10 @@ impl PyFastaFile {
                 let (id, beg, stop) = if let Some(reg) = region {
                     let idx = backend.index();
                     if let Some(id) = idx.id(reg.as_bytes()) {
-                        let len = idx.entries[id].len as i64;
+                        let len = (idx.entries[id].len as i64).max(0);
                         (id, 0, len)
                     } else if let Some((id, b, e)) = backend.parse_region(reg.as_bytes()) {
-                        let len = backend.index().entries[id].len as i64;
+                        let len = (backend.index().entries[id].len as i64).max(0);
                         let b = b.clamp(0, len);
                         let e = e.clamp(0, len);
                         (id, b, e)
@@ -410,7 +410,7 @@ impl PyFastaFile {
                             "sequence '{ref_name}' not present"
                         )));
                     };
-                    let len = idx.entries[id].len as i64;
+                    let len = (idx.entries[id].len as i64).max(0);
                     let b = start.unwrap_or(0).clamp(0, len);
                     let e = end.unwrap_or(len).clamp(0, len);
                     (id, b, e)

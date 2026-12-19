@@ -1885,34 +1885,85 @@ fn read_text_header<R: BufRead>(reader: &mut R) -> io::Result<vcf::Header> {
 
 fn read_bcf_header<R: Read>(reader: &mut bcf::io::Reader<R>) -> io::Result<vcf::Header> {
     const BCF_HEADER_LIMIT: usize = 512 * 1024 * 1024;
+    const BCF_LINE_LIMIT: usize = 256 * 1024 * 1024;
     const BCF_LINE_OVERHEAD: usize = 512;
     catch_bcf(|| {
-        let mut reader = reader.header_reader();
-        if reader.read_magic_number()? != *b"BCF" {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid BCF magic",
-            ));
-        }
-        reader.read_format_version()?;
-        let mut raw = reader.raw_vcf_header_reader()?;
-        let mut bytes = Vec::new();
-        raw.by_ref()
-            .take(BCF_HEADER_LIMIT as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        let line_count = bytes.iter().filter(|&&b| b == b'\n').count();
-        if bytes.len() > BCF_HEADER_LIMIT
-            || bytes
-                .len()
-                .saturating_add(line_count.saturating_mul(BCF_LINE_OVERHEAD))
-                > BCF_HEADER_LIMIT
         {
+            let mut header_reader = reader.header_reader();
+            if header_reader.read_magic_number()? != *b"BCF" {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid BCF magic",
+                ));
+            }
+            header_reader.read_format_version()?;
+        }
+        let inner = reader.get_mut();
+        let mut l_text_buf = [0u8; 4];
+        inner.read_exact(&mut l_text_buf)?;
+        let l_text = u32::from_le_bytes(l_text_buf) as usize;
+        if l_text == 0 || l_text > BCF_HEADER_LIMIT {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid BCF header",
             ));
         }
-        raw.discard_to_end()?;
+        let mut bytes = Vec::new();
+        let mut remaining = l_text;
+        let mut line_count = 0usize;
+        let mut cur_line_len = 0usize;
+        let mut reached_nul = false;
+        let mut chunk = [0u8; 64 * 1024];
+        while remaining > 0 {
+            let to_read = remaining.min(chunk.len());
+            let n = match inner.read(&mut chunk[..to_read]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated BCF header",
+                    ));
+                }
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            remaining -= n;
+            if !reached_nul {
+                let slice = &chunk[..n];
+                let text_part = if let Some(nul_pos) = slice.iter().position(|&b| b == 0) {
+                    reached_nul = true;
+                    &slice[..nul_pos]
+                } else {
+                    slice
+                };
+                for &b in text_part {
+                    if b == b'\n' {
+                        line_count += 1;
+                        cur_line_len = 0;
+                    } else {
+                        cur_line_len += 1;
+                        if cur_line_len > BCF_LINE_LIMIT {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid BCF header",
+                            ));
+                        }
+                    }
+                }
+                bytes.extend_from_slice(text_part);
+                if bytes.len() > BCF_HEADER_LIMIT
+                    || bytes
+                        .len()
+                        .saturating_add(line_count.saturating_mul(BCF_LINE_OVERHEAD))
+                        > BCF_HEADER_LIMIT
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid BCF header",
+                    ));
+                }
+            }
+        }
         parse_header_str(&decode_vcf_bytes_lossless(&bytes))
     })
 }
@@ -2214,6 +2265,44 @@ fn decode_bcf_record(
     let indiv = samples.as_ref();
     let n_fmt = samples.format_count();
     let n_sample = samples.len();
+    let expected_samples = header.sample_names().len();
+    if n_sample != expected_samples && !(n_sample == 0 && n_fmt == 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid BCF sample count: record has {n_sample}, header has {expected_samples}"
+            ),
+        ));
+    }
+    if n_fmt > indiv.len() / 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid BCF FORMAT count",
+        ));
+    }
+    {
+        let mut check_off = 0usize;
+        for _ in 0..n_fmt {
+            let _key_idx = bcf_typed_int_index(indiv, &mut check_off)?;
+            let (_ty, width, stride) = bcf_typed_header_and_len(indiv, &mut check_off)?;
+            let payload_len = stride
+                .checked_mul(width)
+                .and_then(|v| v.checked_mul(n_sample))
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid BCF FORMAT length")
+                })?;
+            let payload_end = check_off.checked_add(payload_len).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid BCF FORMAT length")
+            })?;
+            if payload_end > indiv.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated BCF FORMAT data",
+                ));
+            }
+            check_off = payload_end;
+        }
+    }
     let mut keys: Vec<String> = Vec::with_capacity(n_fmt);
     let mut rows: Vec<Vec<Option<SampleValue>>> =
         (0..n_sample).map(|_| Vec::with_capacity(n_fmt)).collect();
@@ -3662,5 +3751,73 @@ mod vcf_regressions {
         bad_bai.extend_from_slice(&1i32.to_le_bytes());
         bad_bai.extend_from_slice(&100_000_000i32.to_le_bytes());
         assert!(crate::tabix::validate_tbi_csi_bytes(&bad_bai).is_err());
+    }
+
+    #[test]
+    fn corrupt_bcf_nsample_and_truncated_l_text_rejected_fast() -> io::Result<()> {
+        let text = concat!(
+            "##fileformat=VCFv4.2\n",
+            "##contig=<ID=chr1,length=1000>\n",
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n",
+        );
+        let h = parse_header_str(text)?;
+        let rec = parse_record_line(&h, "chr1\t10\t.\tA\tC\t.\tPASS\t.\tGT\t0/1\n")?;
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        struct SharedVec(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for SharedVec {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (mut w, wh) = VariantWriter::open(
+            Box::new(SharedVec(std::sync::Arc::clone(&buf))),
+            VariantFormat::BcfUncompressed,
+            None,
+            &h,
+        )?;
+        w.write_record(&wh, &rec)?;
+        w.finish()?;
+        let valid = buf.lock().unwrap().clone();
+        let l_text = u32::from_le_bytes([valid[5], valid[6], valid[7], valid[8]]) as usize;
+        let rec_off = 9 + l_text;
+
+        // Corrupt n_fmt_sample words must fail immediately without huge allocations.
+        for word in [
+            0xffff_ffffu32,
+            0x40ff_ffffu32,
+            0x01ff_ffffu32,
+            0x00ff_ffffu32,
+            0x0100_0002u32,
+            0xff00_0001u32,
+        ] {
+            let mut bad = valid.clone();
+            bad[rec_off + 8 + 20..rec_off + 8 + 24].copy_from_slice(&word.to_le_bytes());
+            let (mut r, rh, _, _) = VariantReader::open(
+                SeekableInput::Custom(Box::new(Cursor::new(bad))),
+                Some(VariantFormat::BcfUncompressed),
+            )?;
+            let mut out = RecordBuf::default();
+            assert!(
+                r.read_record(&rh, &mut out).is_err(),
+                "expected error for n_fmt_sample={word:#010x}"
+            );
+        }
+
+        // Inflated l_text (4 GiB) or truncated l_text (10 KiB with ~200 B present) must fail at open.
+        for fake_len in [u32::MAX, 10_000u32] {
+            let mut bad_hdr = valid.clone();
+            bad_hdr[5..9].copy_from_slice(&fake_len.to_le_bytes());
+            let res = VariantReader::open(
+                SeekableInput::Custom(Box::new(Cursor::new(bad_hdr))),
+                Some(VariantFormat::BcfUncompressed),
+            );
+            assert!(res.is_err(), "expected error for fake l_text={fake_len}");
+        }
+        Ok(())
     }
 }

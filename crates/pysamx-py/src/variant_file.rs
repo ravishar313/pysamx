@@ -2238,12 +2238,32 @@ impl PyVariantRecordFilter {
         guard.record.filters().as_ref().iter().cloned().collect()
     }
 
-    fn add(&self, name: &str) -> PyResult<()> {
-        let mut guard = lock_unpoison(&self.inner);
-        if name.is_empty() || name == "." {
+    fn add(&self, name: &Bound<'_, PyAny>) -> PyResult<()> {
+        let s: String = if let Ok(st) = name.extract::<String>() {
+            st
+        } else if let Ok(b) = name.extract::<Vec<u8>>() {
+            String::from_utf8(b)
+                .map_err(|_| PyValueError::new_err("filter name must be valid UTF-8"))?
+        } else {
+            return Err(PyTypeError::new_err(
+                "Argument must be string, bytes or unicode.",
+            ));
+        };
+        if s == "." || s == "PASS" {
+            let mut guard = lock_unpoison(&self.inner);
+            let filters = guard.record.filters_mut().as_mut();
+            filters.clear();
+            filters.insert("PASS".to_owned());
             return Ok(());
         }
-        guard.record.filters_mut().as_mut().insert(name.to_owned());
+        let header = Arc::clone(&lock_unpoison(&self.inner).header);
+        if !lock_unpoison(&header).filters().contains_key(&s) {
+            return Err(PyKeyError::new_err(format!("Invalid filter: {s}")));
+        }
+        let mut guard = lock_unpoison(&self.inner);
+        let filters = guard.record.filters_mut().as_mut();
+        filters.shift_remove("PASS");
+        filters.insert(s);
         Ok(())
     }
 

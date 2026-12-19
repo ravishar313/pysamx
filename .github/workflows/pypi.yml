@@ -25,29 +25,24 @@ jobs:
           - target: aarch64
             runner: ubuntu-22.04-arm
             manylinux: 2_28
-          - target: x86_64
-            runner: ubuntu-22.04
-            manylinux: musllinux_1_2
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build wheels (CPython 3.9–3.14 + 3.13t/3.14t)
+      - name: Build wheels (CPython 3.9–3.14)
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
           args: --release --out dist -i python3.9 python3.10 python3.11 python3.12 python3.13 python3.14
           manylinux: ${{ matrix.manylinux }}
-      - name: Build free-threaded wheels (3.13t, 3.14t)
-        if: matrix.manylinux != 'musllinux_1_2'
+      - name: Build free-threaded wheel (3.14t)
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist -i python3.13t python3.14t
+          args: --release --out dist -i python3.14t
           manylinux: ${{ matrix.manylinux }}
       - name: Smoke-test wheel
-        if: matrix.manylinux != 'musllinux_1_2'
         run: |
           python -m venv /tmp/venv
           /tmp/venv/bin/pip install --no-deps dist/*cp312-*.whl
