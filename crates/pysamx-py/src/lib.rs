@@ -41,6 +41,11 @@ fn set_verbosity(level: i32) -> i32 {
     pysamx_core::verbosity::set_verbosity(level)
 }
 
+#[pyfunction]
+fn _flush_open_writers(py: Python<'_>) {
+    shared::flush_all_open_writers(py);
+}
+
 #[pymodule(gil_used = false)]
 fn _pysamx(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
@@ -48,7 +53,9 @@ fn _pysamx(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(htslib_version, m)?)?;
     m.add_function(wrap_pyfunction!(get_verbosity, m)?)?;
     m.add_function(wrap_pyfunction!(set_verbosity, m)?)?;
+    m.add_function(wrap_pyfunction!(_flush_open_writers, m)?)?;
 
+    shared::register(m)?;
     header::register(m)?;
     segment::register(m)?;
     alignment_file::register(m)?;

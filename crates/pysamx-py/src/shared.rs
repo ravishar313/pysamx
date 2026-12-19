@@ -2,14 +2,221 @@
 //! - `io::Error` -> Python exception mapping
 //! - `Bam` construction, serialization, and `RecordBuf` conversion
 
+use std::collections::HashMap;
 use std::io;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 
 use noodles::bam;
 use noodles::sam::alignment::RecordBuf;
-use pyo3::exceptions::{PyFileNotFoundError, PyOSError, PyPermissionError, PyValueError};
+use pyo3::exceptions::{
+    PyFileNotFoundError, PyOSError, PyPermissionError, PyRuntimeError, PyValueError,
+};
 use pyo3::prelude::*;
+use pyo3::sync::MutexExt;
+use pyo3::{PyTraverseError, PyVisit};
 use samx_core::header::Header;
 use samx_core::pileup::bam::Bam;
+
+/// Common base class for `AlignmentFile`, `VariantFile`, and `TabixFile`,
+/// matching `pysam.HTSFile`.
+#[pyclass(name = "HTSFile", module = "pysamx", subclass)]
+pub struct PyHTSFile;
+
+impl PyHTSFile {
+    #[inline]
+    pub fn base() -> Self {
+        Self
+    }
+}
+
+#[pymethods]
+impl PyHTSFile {
+    #[new]
+    fn new() -> Self {
+        Self
+    }
+}
+
+type WriterFlusher = Box<dyn FnOnce(Python<'_>) + Send>;
+
+/// GC-visible owner for Python file-like stream adapters.
+///
+/// Rust I/O adapters keep only `Weak<Py<PyAny>>` so reference cycles can be
+/// collected by Python's cyclic GC. An optional `on_clear` callback flushes
+/// any open writer BEFORE `self.obj` is dropped if GC breaks the cycle through
+/// `PyStreamOwner` first.
+#[pyclass(name = "_StreamOwner", module = "pysamx")]
+pub struct PyStreamOwner {
+    obj: Option<Arc<Py<PyAny>>>,
+    on_clear: Mutex<Option<WriterFlusher>>,
+}
+
+impl PyStreamOwner {
+    pub fn new(obj: Arc<Py<PyAny>>) -> Self {
+        Self {
+            obj: Some(obj),
+            on_clear: Mutex::new(None),
+        }
+    }
+
+    pub fn downgrade(&self) -> Option<Weak<Py<PyAny>>> {
+        self.obj.as_ref().map(Arc::downgrade)
+    }
+
+    pub fn set_on_clear(&self, cb: WriterFlusher) {
+        *self.on_clear.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    }
+
+    pub fn clear_on_clear(&self) {
+        let _ = self
+            .on_clear
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+}
+
+#[pymethods]
+impl PyStreamOwner {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Some(obj) = &self.obj {
+            visit.call(obj.as_ref())?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self, py: Python<'_>) {
+        if let Some(cb) = self
+            .on_clear
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(py)));
+        }
+        self.obj = None;
+    }
+}
+
+static NEXT_WRITER_ID: AtomicU64 = AtomicU64::new(1);
+static OPEN_WRITERS: LazyLock<Mutex<HashMap<u64, WriterFlusher>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Register an atexit flusher for an open write-mode handle. The closure must
+/// only hold weak references so normal GC and `Drop` are never prevented.
+pub fn register_open_writer(cb: WriterFlusher) -> u64 {
+    let id = NEXT_WRITER_ID.fetch_add(1, Ordering::Relaxed);
+    OPEN_WRITERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, cb);
+    id
+}
+
+/// Remove a previously registered writer flusher on explicit `close()` or `Drop`.
+pub fn unregister_open_writer(id: u64) {
+    if id != 0 {
+        OPEN_WRITERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+    }
+}
+
+/// Flush all still-open registered writers during Python `atexit` while Python
+/// file-like objects are still alive.
+pub fn flush_all_open_writers(py: Python<'_>) {
+    let flushers: Vec<WriterFlusher> = {
+        let mut map = OPEN_WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+        map.drain().map(|(_, cb)| cb).collect()
+    };
+    for cb in flushers {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(py)));
+    }
+}
+
+static NEXT_THREAD_ID: AtomicU64 = AtomicU64::new(1);
+thread_local! {
+    static LOCAL_THREAD_ID: u64 = NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn current_thread_id() -> u64 {
+    LOCAL_THREAD_ID.with(|id| *id)
+}
+
+/// RAII guard for a `Mutex` that tracks its owning thread ID to prevent
+/// single-thread re-entrant hangs inside Python file-like I/O callbacks.
+pub struct TrackedGuard<'a, T> {
+    guard: MutexGuard<'a, T>,
+    owner_tid: &'a AtomicU64,
+}
+
+impl<T> Deref for TrackedGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> DerefMut for TrackedGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for TrackedGuard<'_, T> {
+    fn drop(&mut self) {
+        self.owner_tid.store(0, Ordering::Release);
+    }
+}
+
+/// Acquire `mutex` while attached to Python, failing fast with `RuntimeError`
+/// if the current thread already holds it (re-entrant file-like callback).
+pub fn lock_no_reenter<'a, T>(
+    mutex: &'a Mutex<T>,
+    owner_tid: &'a AtomicU64,
+    py: Python<'_>,
+    class_name: &str,
+) -> PyResult<TrackedGuard<'a, T>> {
+    let me = current_thread_id();
+    if owner_tid.load(Ordering::Acquire) == me {
+        return Err(PyRuntimeError::new_err(format!(
+            "reentrant call inside {class_name}"
+        )));
+    }
+    let guard = mutex
+        .lock_py_attached(py)
+        .unwrap_or_else(|e| e.into_inner());
+    owner_tid.store(me, Ordering::Release);
+    Ok(TrackedGuard { guard, owner_tid })
+}
+
+/// Acquire `mutex` while detached from Python, failing fast with `RuntimeError`
+/// if the current thread already holds it.
+pub fn lock_no_reenter_detached<'a, T>(
+    mutex: &'a Mutex<T>,
+    owner_tid: &'a AtomicU64,
+    class_name: &str,
+) -> PyResult<TrackedGuard<'a, T>> {
+    let me = current_thread_id();
+    if owner_tid.load(Ordering::Acquire) == me {
+        return Err(PyRuntimeError::new_err(format!(
+            "reentrant call inside {class_name}"
+        )));
+    }
+    let guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    owner_tid.store(me, Ordering::Release);
+    Ok(TrackedGuard { guard, owner_tid })
+}
+
+pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyHTSFile>()?;
+    m.add_class::<PyStreamOwner>()?;
+    Ok(())
+}
 
 /// Map Rust `io::Error` to idiomatic Python exceptions matching `pysam`.
 pub fn io_err(e: io::Error) -> PyErr {

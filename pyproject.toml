@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "pysamx"
 version = "0.1.0"
-description = "Fast, memory-safe Rust/PyO3 drop-in replacement for pysam built on samx-core"
+description = "Fast, memory-safe Rust/PyO3 replacement for pysam built on samx-core"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT OR Apache-2.0" }
@@ -30,7 +30,9 @@ classifiers = [
   "Programming Language :: Rust",
   "Topic :: Scientific/Engineering :: Bio-Informatics",
 ]
-dependencies = []
+dependencies = [
+  "samx>=0.3.0",
+]
 
 [project.urls]
 Homepage = "https://github.com/ravishar313/pysamx"
