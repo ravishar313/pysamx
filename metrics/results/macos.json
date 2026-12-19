@@ -1,6 +1,6 @@
 {
   "arch": "arm64",
-  "bench_summary": "scan=244ms (3.18\u00d7), cov=11.7ms (9.96\u00d7)",
+  "bench_summary": "scan=248ms (3.34\u00d7), cov=12.0ms (9.73\u00d7)",
   "cargo_test_ok": true,
   "digests": {
     "large/chr20_2M_bam": "2013896:26348531ecfa024c",
@@ -17,13 +17,13 @@
     "small/diff_variant_file": "f42443d60b0e7330",
     "small/diff_vcf_corpus": "644ae0c3c15a92dd"
   },
-  "ft314_summary": "65 passed (gil=False)",
+  "ft314_summary": "81 passed, 3 skipped (gil=False)",
   "mismatches": {},
   "os": "macOS-27.2.1-arm64-arm-64bit",
   "parity_ok": true,
   "platform": "macos",
   "pytest_ok": true,
-  "pytest_passed": 114,
+  "pytest_passed": 120,
   "python": "3.12.9",
-  "timestamp_utc": "2026-12-19T14:59:33.407761+00:00"
+  "timestamp_utc": "2026-12-19T16:16:58.253536+00:00"
 }

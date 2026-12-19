@@ -56,18 +56,28 @@ def compute_parity_digests(large_dir: Path | None = None) -> dict[str, str]:
     diff_dir = REPO_ROOT / "tests" / "diff"
     data_dir = REPO_ROOT / "tests" / "data" / "small"
 
-    for case_path in sorted(diff_dir.glob("**/diff_*.py")):
-        source = case_path.read_text(encoding="utf-8")
-        ns: dict[str, Any] = {}
-        exec(compile(source, str(case_path), "exec"), ns)
-        with tempfile.TemporaryDirectory(prefix="pysamx_pchk_") as td:
-            res = ns["run_probe"](pysamx, data_dir, Path(td))
-        # Normalize OS-specific absolute paths in filename fields to basenames / forward slashes
-        norm = _normalize_for_hash(res)
-        # Strip temporary workdir prefix if embedded in any string value
-        raw = json.dumps(norm, sort_keys=True, separators=(",", ":"))
-        raw = raw.replace(str(data_dir).replace("\\", "/"), "<DATA>")
-        digests[f"small/{case_path.stem}"] = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    # Disable host-specific upstream VCF cache during cross-OS parity digesting
+    # so Linux, macOS, and Windows hash the exact same repo-contained corpus.
+    prev_upstream_vcf = os.environ.get("PYSAMX_UPSTREAM_VCF")
+    os.environ["PYSAMX_UPSTREAM_VCF"] = os.devnull
+    try:
+        for case_path in sorted(diff_dir.glob("**/diff_*.py")):
+            source = case_path.read_text(encoding="utf-8")
+            ns: dict[str, Any] = {}
+            exec(compile(source, str(case_path), "exec"), ns)
+            with tempfile.TemporaryDirectory(prefix="pysamx_pchk_") as td:
+                res = ns["run_probe"](pysamx, data_dir, Path(td))
+            # Normalize OS-specific absolute paths in filename fields to basenames / forward slashes
+            norm = _normalize_for_hash(res)
+            # Strip temporary workdir prefix if embedded in any string value
+            raw = json.dumps(norm, sort_keys=True, separators=(",", ":"))
+            raw = raw.replace(str(data_dir).replace("\\", "/"), "<DATA>")
+            digests[f"small/{case_path.stem}"] = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    finally:
+        if prev_upstream_vcf is None:
+            os.environ.pop("PYSAMX_UPSTREAM_VCF", None)
+        else:
+            os.environ["PYSAMX_UPSTREAM_VCF"] = prev_upstream_vcf
 
     if large_dir is None:
         cand = Path(r"C:\large") if sys.platform == "win32" else Path("/data/shared/samx-data/large")

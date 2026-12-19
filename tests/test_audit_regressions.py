@@ -436,40 +436,59 @@ def test_b2_gtf_gff3_fastx_concurrent_gc_no_deadlock(tmp_path: Path) -> None:
         (pysamx.asGFF3(), "chr1\tsrc\texon\t10\t20\t.\t+\t.\tID=E1;Parent=T1\n"),
     ):
         proxy = next(pysamx.tabix_iterator([line], parser))
-        stop = threading.Event()
+        stop_workers = threading.Event()
+        stop_gc = threading.Event()
+        gc_done = threading.Event()
         errors: list[BaseException] = []
+        gc_runs = [0]
 
         def _worker(p: object = proxy) -> None:
             try:
-                for _ in range(1500):
+                iters = 0
+                while iters < 1500 or not gc_done.is_set():
                     p.keys()  # type: ignore[attr-defined]
+                    iters += 1
+                    if stop_workers.is_set():
+                        break
             except BaseException as exc:  # pragma: no cover - error path
                 errors.append(exc)
 
         def _gc_loop() -> None:
-            while not stop.is_set():
+            while not stop_gc.is_set():
                 gc.collect()
+                gc_runs[0] += 1
+                if gc_runs[0] >= 12:
+                    gc_done.set()
+                # Brief yield prevents CPython 3.14t Windows STW starvation on tight gc loops.
+                stop_gc.wait(0.001)
 
-        gc_t = threading.Thread(target=_gc_loop, daemon=True)
+        # Start workers before the GC loop so thread bootstrap is not starved by STW on Windows 3.14t.
         workers = [threading.Thread(target=_worker) for _ in range(3)]
-        gc_t.start()
+        gc_t = threading.Thread(target=_gc_loop, daemon=True)
         for w in workers:
             w.start()
+        gc_t.start()
         for w in workers:
             w.join(timeout=10.0)
             assert not w.is_alive(), "Deadlock detected in GTF/GFF3 concurrent GC stress"
-        stop.set()
+        stop_workers.set()
+        stop_gc.set()
         gc_t.join(timeout=5.0)
+        assert not gc_t.is_alive()
+        assert gc_runs[0] >= 12
         assert not errors
 
     # FastxFile(persist=False) concurrent GC stress
     fq = tmp_path / "gc.fq"
     fq.write_text("".join(f"@r{i}\nACGTACGT\n+\nIIIIIIII\n" for i in range(2000)), encoding="utf-8")
     stop_fx = threading.Event()
-    gc_fx = threading.Thread(
-        target=lambda: [gc.collect() for _ in iter(lambda: stop_fx.is_set(), True)],
-        daemon=True,
-    )
+
+    def _fx_gc_loop() -> None:
+        while not stop_fx.is_set():
+            gc.collect()
+            stop_fx.wait(0.001)
+
+    gc_fx = threading.Thread(target=_fx_gc_loop, daemon=True)
     gc_fx.start()
     try:
         with pysamx.FastxFile(fq, persist=False) as fx:
@@ -734,6 +753,7 @@ def test_audit3_pileup_concurrent_gc_no_deadlock(tmp_path: Path) -> None:
         def collector() -> None:
             while not stop.is_set():
                 gc.collect()
+                stop.wait(0.001)
 
         threads = [
             threading.Thread(target=getter, daemon=True),
