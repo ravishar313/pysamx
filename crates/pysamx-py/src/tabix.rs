@@ -15,7 +15,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PySlice, PyString, PyTuple};
 use pysamx_core::tabix::{self, TabixHandle, TabixIndexOptions, TabixRecordIter};
 
-use crate::shared::io_err;
+use crate::shared::{PyCallableBool, io_err};
 
 fn extract_path(obj: &Bound<'_, PyAny>) -> PyResult<String> {
     if let Ok(s) = obj.extract::<String>() {
@@ -2285,8 +2285,9 @@ impl PyTabixFile {
         self.closed_flag.load(Ordering::Acquire)
     }
 
-    fn is_open(&self) -> bool {
-        !self.closed()
+    #[getter]
+    fn is_open(&self) -> PyCallableBool {
+        PyCallableBool::new(!self.closed())
     }
 
     fn close(&self) {

@@ -41,7 +41,7 @@ use pysamx_core::vcf::{
 };
 
 use crate::shared::{
-    PyHTSFile, PyStreamOwner, io_err, lock_no_reenter, lock_no_reenter_detached,
+    PyCallableBool, PyHTSFile, PyStreamOwner, io_err, lock_no_reenter, lock_no_reenter_detached,
     register_open_writer, unregister_open_writer,
 };
 
@@ -973,6 +973,15 @@ impl PyVariantHeaderContig {
         self.id
     }
 
+    #[getter]
+    fn header_record(&self) -> PyVariantHeaderRecord {
+        let line = match self.length {
+            Some(len) => format!("##contig=<ID={},length={len}>", self.name),
+            None => format!("##contig=<ID={}>", self.name),
+        };
+        PyVariantHeaderRecord { line }
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "VariantHeaderContig(name={:?}, length={:?}, id={})",
@@ -1163,6 +1172,14 @@ impl PyVariantHeaderFilter {
         self.id
     }
 
+    #[getter]
+    fn record(&self) -> PyVariantHeaderRecord {
+        let escaped = self.description.replace('\\', "\\\\").replace('"', "\\\"");
+        PyVariantHeaderRecord {
+            line: format!("##FILTER=<ID={},Description=\"{escaped}\">", self.name),
+        }
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "VariantHeaderFilter(name={:?}, description={:?}, id={})",
@@ -1301,6 +1318,21 @@ impl PyVariantHeaderInfoEntry {
     #[getter]
     fn id(&self) -> usize {
         self.id
+    }
+
+    #[getter]
+    fn record(&self) -> PyVariantHeaderRecord {
+        let num = match self.number {
+            (Some(n), _) => n.to_string(),
+            (None, s) => s.to_owned(),
+        };
+        let escaped = self.description.replace('\\', "\\\\").replace('"', "\\\"");
+        PyVariantHeaderRecord {
+            line: format!(
+                "##INFO=<ID={},Number={num},Type={},Description=\"{escaped}\">",
+                self.name, self.ty
+            ),
+        }
     }
 
     fn __repr__(&self) -> String {
@@ -1453,6 +1485,21 @@ impl PyVariantHeaderFormatEntry {
     #[getter]
     fn id(&self) -> usize {
         self.id
+    }
+
+    #[getter]
+    fn record(&self) -> PyVariantHeaderRecord {
+        let num = match self.number {
+            (Some(n), _) => n.to_string(),
+            (None, s) => s.to_owned(),
+        };
+        let escaped = self.description.replace('\\', "\\\\").replace('"', "\\\"");
+        PyVariantHeaderRecord {
+            line: format!(
+                "##FORMAT=<ID={},Number={num},Type={},Description=\"{escaped}\">",
+                self.name, self.ty
+            ),
+        }
     }
 
     fn __repr__(&self) -> String {
@@ -1614,32 +1661,170 @@ impl PyVariantHeaderSamples {
     }
 }
 
+fn parse_structured_header_attrs(raw_val: &str) -> Option<Vec<(String, String)>> {
+    let inner = raw_val.strip_prefix('<')?.strip_suffix('>')?;
+    let mut out = Vec::new();
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key = inner[key_start..i].trim().to_owned();
+        i += 1; // skip '='
+        let val_start = i;
+        let mut in_quotes = false;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' && in_quotes {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = !in_quotes;
+            } else if b == b',' && !in_quotes {
+                break;
+            }
+            i += 1;
+        }
+        let val = inner[val_start..i].to_owned();
+        if !key.is_empty() {
+            out.push((key, val));
+        }
+        if i < bytes.len() && bytes[i] == b',' {
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
 #[pyclass(name = "VariantHeaderRecord", module = "pysamx")]
 #[derive(Clone)]
 pub struct PyVariantHeaderRecord {
     line: String,
 }
 
+impl PyVariantHeaderRecord {
+    fn raw_key_val(&self) -> (&str, &str) {
+        let body = self.line.strip_prefix("##").unwrap_or(&self.line);
+        body.split_once('=').unwrap_or((body, ""))
+    }
+
+    fn parsed_attrs(&self) -> Option<Vec<(String, String)>> {
+        let (_, val) = self.raw_key_val();
+        parse_structured_header_attrs(val)
+    }
+}
+
 #[pymethods]
 impl PyVariantHeaderRecord {
     #[getter]
     fn key(&self) -> String {
-        let body = self.line.strip_prefix("##").unwrap_or(&self.line);
-        body.split_once('=')
-            .map(|(k, _)| k.to_owned())
-            .unwrap_or_else(|| body.to_owned())
+        self.raw_key_val().0.to_owned()
     }
 
     #[getter]
-    fn value(&self) -> String {
-        let body = self.line.strip_prefix("##").unwrap_or(&self.line);
-        body.split_once('=')
-            .map(|(_, v)| v.to_owned())
+    fn r#type(&self) -> &'static str {
+        let (k, v) = self.raw_key_val();
+        if v.starts_with('<') && v.ends_with('>') {
+            match k {
+                "FILTER" => "FILTER",
+                "INFO" => "INFO",
+                "FORMAT" => "FORMAT",
+                "contig" => "CONTIG",
+                _ => "STRUCTURED",
+            }
+        } else {
+            "GENERIC"
+        }
+    }
+
+    #[getter]
+    fn value(&self) -> Option<String> {
+        let (_, v) = self.raw_key_val();
+        if v.starts_with('<') && v.ends_with('>') {
+            None
+        } else {
+            Some(v.to_owned())
+        }
+    }
+
+    fn keys(&self) -> Vec<String> {
+        self.parsed_attrs()
             .unwrap_or_default()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
+    }
+
+    fn values(&self) -> Vec<String> {
+        self.parsed_attrs()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect()
+    }
+
+    fn items(&self) -> Vec<(String, String)> {
+        self.parsed_attrs().unwrap_or_default()
+    }
+
+    fn iterkeys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.keys())?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    fn itervalues(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.values())?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    fn iteritems(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.items())?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    #[pyo3(signature = (key, default=None))]
+    fn get(&self, py: Python<'_>, key: &str, default: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
+        if let Some(attrs) = self.parsed_attrs()
+            && let Some((_, v)) = attrs.into_iter().find(|(k, _)| k == key)
+        {
+            return Ok(PyString::new(py, &v).into_any().unbind());
+        }
+        Ok(default.unwrap_or_else(|| py.None()))
+    }
+
+    fn __getitem__(&self, key: &str) -> PyResult<String> {
+        if let Some(attrs) = self.parsed_attrs()
+            && let Some((_, v)) = attrs.into_iter().find(|(k, _)| k == key)
+        {
+            return Ok(v);
+        }
+        Err(PyKeyError::new_err(key.to_owned()))
+    }
+
+    fn __len__(&self) -> usize {
+        self.parsed_attrs().map_or(0, |a| a.len())
+    }
+
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.iterkeys(py)
     }
 
     fn __contains__(&self, sub: &str) -> bool {
-        self.line.contains(sub)
+        if let Some(attrs) = self.parsed_attrs() {
+            attrs.iter().any(|(k, _)| k == sub)
+        } else {
+            false
+        }
     }
 
     fn __str__(&self) -> String {
@@ -2024,6 +2209,62 @@ impl PyVariantRecordFilter {
         lock_unpoison(&self.inner).record.filters().as_ref().len()
     }
 
+    fn __bool__(&self) -> bool {
+        self.__len__() > 0
+    }
+
+    fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<PyVariantHeaderFilter> {
+        let (header, name) = {
+            let guard = lock_unpoison(&self.inner);
+            let filters = guard.record.filters().as_ref();
+            let resolved = if let Ok(s) = key.extract::<String>() {
+                if !filters.contains(&s) {
+                    return Err(PyKeyError::new_err(format!("filter {s:?} not present")));
+                }
+                s
+            } else if let Ok(mut idx) = key.extract::<isize>() {
+                let len = filters.len() as isize;
+                if idx < 0 {
+                    idx += len;
+                }
+                if idx < 0 || idx >= len {
+                    return Err(PyIndexError::new_err("filter index out of range"));
+                }
+                filters
+                    .get_index(idx as usize)
+                    .cloned()
+                    .ok_or_else(|| PyIndexError::new_err("filter index out of range"))?
+            } else {
+                return Err(PyTypeError::new_err("filter key must be str or int"));
+            };
+            (Arc::clone(&guard.header), resolved)
+        };
+        PyVariantHeaderFilters { header }.__getitem__(&name)
+    }
+
+    fn __delitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<()> {
+        let mut guard = lock_unpoison(&self.inner);
+        let filters = guard.record.filters_mut().as_mut();
+        if let Ok(s) = key.extract::<String>() {
+            if !filters.shift_remove(&s) {
+                return Err(PyKeyError::new_err(format!("filter {s:?} not present")));
+            }
+            return Ok(());
+        }
+        if let Ok(mut idx) = key.extract::<isize>() {
+            let len = filters.len() as isize;
+            if idx < 0 {
+                idx += len;
+            }
+            if idx < 0 || idx >= len {
+                return Err(PyIndexError::new_err("filter index out of range"));
+            }
+            filters.shift_remove_index(idx as usize);
+            return Ok(());
+        }
+        Err(PyTypeError::new_err("filter key must be str or int"))
+    }
+
     fn __contains__(&self, name: &str) -> bool {
         lock_unpoison(&self.inner)
             .record
@@ -2340,6 +2581,74 @@ impl PyVariantRecordFormat {
             .keys()
             .as_ref()
             .len()
+    }
+
+    fn __bool__(&self) -> bool {
+        self.__len__() > 0
+    }
+
+    fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<PyVariantHeaderFormatEntry> {
+        let (header, name) = {
+            let guard = lock_unpoison(&self.inner);
+            let keys = guard.record.samples().keys().as_ref();
+            let resolved = if let Ok(s) = key.extract::<String>() {
+                if !keys.contains(&s) {
+                    return Err(PyKeyError::new_err(format!(
+                        "FORMAT field {s:?} not present"
+                    )));
+                }
+                s
+            } else if let Ok(mut idx) = key.extract::<isize>() {
+                let len = keys.len() as isize;
+                if idx < 0 {
+                    idx += len;
+                }
+                if idx < 0 || idx >= len {
+                    return Err(PyIndexError::new_err("FORMAT index out of range"));
+                }
+                keys.get_index(idx as usize)
+                    .cloned()
+                    .ok_or_else(|| PyIndexError::new_err("FORMAT index out of range"))?
+            } else {
+                return Err(PyTypeError::new_err("FORMAT key must be str or int"));
+            };
+            (Arc::clone(&guard.header), resolved)
+        };
+        PyVariantHeaderFormats { header }.__getitem__(&name)
+    }
+
+    fn __delitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<()> {
+        let mut guard = lock_unpoison(&self.inner);
+        let pos = {
+            let keys = guard.record.samples().keys().as_ref();
+            if let Ok(s) = key.extract::<String>() {
+                keys.get_index_of(&s)
+                    .ok_or_else(|| PyKeyError::new_err(format!("FORMAT field {s:?} not present")))?
+            } else if let Ok(mut idx) = key.extract::<isize>() {
+                let len = keys.len() as isize;
+                if idx < 0 {
+                    idx += len;
+                }
+                if idx < 0 || idx >= len {
+                    return Err(PyIndexError::new_err("FORMAT index out of range"));
+                }
+                idx as usize
+            } else {
+                return Err(PyTypeError::new_err("FORMAT key must be str or int"));
+            }
+        };
+        let (mut keys, mut rows): (
+            vcf::variant::record_buf::samples::Keys,
+            Vec<Vec<Option<SampleValue>>>,
+        ) = std::mem::take(guard.record.samples_mut()).into();
+        keys.as_mut().shift_remove_index(pos);
+        for row in &mut rows {
+            if pos < row.len() {
+                row.remove(pos);
+            }
+        }
+        *guard.record.samples_mut() = Samples::new(keys, rows);
+        Ok(())
     }
 
     fn __contains__(&self, key: &str) -> bool {
@@ -2701,6 +3010,10 @@ impl PyVariantRecordSample {
             .keys()
             .as_ref()
             .len()
+    }
+
+    fn __bool__(&self) -> bool {
+        self.__len__() > 0
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyResult<Py<PyAny>> {
@@ -3962,8 +4275,8 @@ impl PyVariantFile {
     }
 
     #[getter]
-    fn is_open(&self) -> bool {
-        !self.closed.load(Ordering::Acquire)
+    fn is_open(&self) -> PyCallableBool {
+        PyCallableBool::new(!self.closed.load(Ordering::Acquire))
     }
 
     #[getter]

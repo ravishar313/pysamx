@@ -241,23 +241,52 @@ pub fn sniff_variant_reader<R: Read + Seek>(r: &mut R) -> io::Result<VariantForm
     result
 }
 
-/// Preserve invalid UTF-8 bytes while keeping valid UTF-8 on a borrowed fast path.
+/// Private-use escape sentinel used by `decode_vcf_bytes_lossless` /
+/// `encode_vcf_bytes_lossless` so raw non-UTF-8 bytes round-trip losslessly
+/// without colliding with valid UTF-8 `U+E080..=U+E0FF` code points.
+const BYTE_ESC: char = '\u{E000}';
+/// Internal marker for an empty element inside a FORMAT string array (`a,,c`)
+/// so `noodles-bcf` accepts it before `rewrite_bcf_record_strings` strips it.
+const EMPTY_ELEM_MARK: &str = "\u{E000}\u{E001}";
+
+/// Preserve invalid UTF-8 bytes while keeping valid UTF-8 (without `U+E000`) on
+/// a zero-copy borrowed fast path.
 pub fn decode_vcf_bytes_lossless(mut bytes: &[u8]) -> Cow<'_, str> {
-    if let Ok(s) = std::str::from_utf8(bytes) {
+    if let Ok(s) = std::str::from_utf8(bytes)
+        && !s.contains(BYTE_ESC)
+    {
         return Cow::Borrowed(s);
     }
     let mut out = String::with_capacity(bytes.len());
     loop {
         match std::str::from_utf8(bytes) {
             Ok(s) => {
-                out.push_str(s);
+                for ch in s.chars() {
+                    if ch == BYTE_ESC {
+                        out.push(BYTE_ESC);
+                        out.push(BYTE_ESC);
+                    } else {
+                        out.push(ch);
+                    }
+                }
                 break;
             }
             Err(err) => {
                 let (valid, rest) = bytes.split_at(err.valid_up_to());
-                out.push_str(std::str::from_utf8(valid).expect("validated UTF-8 prefix"));
+                for ch in std::str::from_utf8(valid)
+                    .expect("validated UTF-8 prefix")
+                    .chars()
+                {
+                    if ch == BYTE_ESC {
+                        out.push(BYTE_ESC);
+                        out.push(BYTE_ESC);
+                    } else {
+                        out.push(ch);
+                    }
+                }
                 let n = err.error_len().unwrap_or(rest.len());
                 for &b in &rest[..n] {
+                    out.push(BYTE_ESC);
                     out.push(char::from_u32(0xe000 + u32::from(b)).unwrap());
                 }
                 bytes = &rest[n..];
@@ -269,13 +298,67 @@ pub fn decode_vcf_bytes_lossless(mut bytes: &[u8]) -> Cow<'_, str> {
 
 /// Restore bytes escaped by `decode_vcf_bytes_lossless`.
 pub fn encode_vcf_bytes_lossless(s: &str) -> Cow<'_, [u8]> {
-    if !s.chars().any(|c| (0xe080..=0xe0ff).contains(&(c as u32))) {
+    if !s.contains(BYTE_ESC) {
         return Cow::Borrowed(s.as_bytes());
     }
     let mut out = Vec::with_capacity(s.len());
-    for c in s.chars() {
-        if (0xe080..=0xe0ff).contains(&(c as u32)) {
-            out.push((c as u32 - 0xe000) as u8);
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == BYTE_ESC {
+            match chars.next() {
+                Some(BYTE_ESC) => {
+                    out.extend_from_slice(BYTE_ESC.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                Some(next) if (0xe080..=0xe0ff).contains(&(next as u32)) => {
+                    out.push((next as u32 - 0xe000) as u8);
+                }
+                Some(other) => {
+                    out.extend_from_slice(BYTE_ESC.encode_utf8(&mut [0; 4]).as_bytes());
+                    out.extend_from_slice(other.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                None => {
+                    out.extend_from_slice(BYTE_ESC.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+            }
+        } else {
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Unescape both lossless raw-byte escapes (`U+E000` + `U+E080..=U+E0FF`) and
+/// internal empty-element markers (`U+E000` + `U+E001`) for binary BCF payloads.
+fn unescape_bcf_string_bytes(bytes: &[u8]) -> Cow<'_, [u8]> {
+    const ESC_UTF8: [u8; 3] = [0xee, 0x80, 0x80];
+    if !bytes.windows(3).any(|w| w == ESC_UTF8) {
+        return Cow::Borrowed(bytes);
+    }
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return Cow::Borrowed(bytes);
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == BYTE_ESC {
+            match chars.next() {
+                Some(BYTE_ESC) => {
+                    out.extend_from_slice(BYTE_ESC.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                Some('\u{E001}') => {
+                    // Empty string element inside a FORMAT string array -> 0 bytes.
+                }
+                Some(next) if (0xe080..=0xe0ff).contains(&(next as u32)) => {
+                    out.push((next as u32 - 0xe000) as u8);
+                }
+                Some(other) => {
+                    out.extend_from_slice(BYTE_ESC.encode_utf8(&mut [0; 4]).as_bytes());
+                    out.extend_from_slice(other.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                None => {
+                    out.extend_from_slice(BYTE_ESC.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+            }
         } else {
             out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
         }
@@ -288,6 +371,15 @@ fn catch_bcf<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid BCF data",
+        ))
+    })
+}
+
+fn catch_index<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "corrupt or invalid index",
         ))
     })
 }
@@ -1258,7 +1350,7 @@ impl VariantIndex {
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase());
-        match ext.as_deref() {
+        catch_index(|| match ext.as_deref() {
             Some("tbi") => Ok(Self::Tabix(tabix::fs::read(path)?)),
             Some("csi") => Ok(Self::Csi(csi::fs::read(path)?)),
             _ => {
@@ -1267,7 +1359,7 @@ impl VariantIndex {
                     .map(Self::Tabix)
                     .or_else(|_| csi::fs::read(path).map(Self::Csi))
             }
-        }
+        })
     }
 
     /// Locate `<data_path>.tbi` or `<data_path>.csi` automatically.
@@ -1665,34 +1757,83 @@ fn read_next_vcf_record_buf<R: BufRead>(
     }
 }
 
+fn is_valid_vcf_header_prefix(line: &[u8]) -> bool {
+    if line.starts_with(b"#CHROM\t") {
+        return true;
+    }
+    if let Some(rest) = line.strip_prefix(b"##") {
+        let scan = &rest[..rest.len().min(256)];
+        if let Some(eq) = scan.iter().position(|&b| b == b'=') {
+            return eq > 0
+                && scan[..eq]
+                    .iter()
+                    .all(|&b| b > 0x20 && b < 0x7f && b != b'#');
+        }
+    }
+    false
+}
+
 fn read_text_header<R: BufRead>(reader: &mut R) -> io::Result<vcf::Header> {
-    const HEADER_LIMIT: usize = 64 * 1024 * 1024;
-    const LINE_LIMIT: usize = 1024 * 1024;
+    const HEADER_LIMIT: usize = 512 * 1024 * 1024;
+    const LINE_LIMIT: usize = 256 * 1024 * 1024;
+    const MAX_BLANK_LINES: usize = 16;
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid VCF header");
     let mut text = String::new();
-    let mut total = 0;
+    let mut total = 0usize;
+    let mut blank_lines = 0usize;
     loop {
         // Inspect the first byte before allocating or scanning a potentially binary line.
         let first = reader.fill_buf()?.first().copied().ok_or_else(invalid)?;
-        if !matches!(first, b'#' | b'\r' | b'\n') {
-            return Err(invalid());
-        }
-        let mut line = Vec::new();
-        let limit = LINE_LIMIT.min(HEADER_LIMIT - total);
-        let n = reader
-            .by_ref()
-            .take(limit as u64 + 1)
-            .read_until(b'\n', &mut line)?;
-        total += n;
-        if n == 0 || n > limit || line.contains(&0) {
-            return Err(invalid());
-        }
-        if line.iter().all(|b| matches!(b, b'\r' | b'\n')) {
+        if matches!(first, b'\r' | b'\n') {
+            blank_lines += 1;
+            if blank_lines > MAX_BLANK_LINES {
+                return Err(invalid());
+            }
+            let mut blank = Vec::new();
+            let n = reader.by_ref().take(64).read_until(b'\n', &mut blank)?;
+            if n == 0 || !blank.iter().all(|b| matches!(b, b'\r' | b'\n')) {
+                return Err(invalid());
+            }
             continue;
         }
-        if line[0] != b'#' {
+        if first != b'#' {
             return Err(invalid());
         }
+        let line_cap = LINE_LIMIT.min(HEADER_LIMIT.saturating_sub(total));
+        let mut line = Vec::new();
+        let mut prefix_checked = false;
+        loop {
+            let avail = reader.fill_buf()?;
+            if avail.is_empty() {
+                return Err(invalid());
+            }
+            let max_step = if !prefix_checked { 258 } else { 65_536 };
+            let window = &avail[..avail.len().min(max_step)];
+            let newline_pos = window.iter().position(|&b| b == b'\n');
+            let take_len = newline_pos.map_or(window.len(), |p| p + 1);
+            let slice = &window[..take_len];
+            if slice.contains(&0) {
+                return Err(invalid());
+            }
+            if line.len().saturating_add(take_len) > line_cap {
+                return Err(invalid());
+            }
+            line.extend_from_slice(slice);
+            reader.consume(take_len);
+            if !prefix_checked && (newline_pos.is_some() || line.len() >= 258) {
+                if !is_valid_vcf_header_prefix(&line) {
+                    return Err(invalid());
+                }
+                prefix_checked = true;
+            }
+            if newline_pos.is_some() {
+                break;
+            }
+        }
+        if !prefix_checked && !is_valid_vcf_header_prefix(&line) {
+            return Err(invalid());
+        }
+        total += line.len();
         let last = line.starts_with(b"#CHROM\t");
         text.push_str(&decode_vcf_bytes_lossless(&line));
         if last {
@@ -1702,6 +1843,7 @@ fn read_text_header<R: BufRead>(reader: &mut R) -> io::Result<vcf::Header> {
 }
 
 fn read_bcf_header<R: Read>(reader: &mut bcf::io::Reader<R>) -> io::Result<vcf::Header> {
+    const BCF_HEADER_LIMIT: usize = 512 * 1024 * 1024;
     catch_bcf(|| {
         let mut reader = reader.header_reader();
         if reader.read_magic_number()? != *b"BCF" {
@@ -1714,9 +1856,9 @@ fn read_bcf_header<R: Read>(reader: &mut bcf::io::Reader<R>) -> io::Result<vcf::
         let mut raw = reader.raw_vcf_header_reader()?;
         let mut bytes = Vec::new();
         raw.by_ref()
-            .take(64 * 1024 * 1024 + 1)
+            .take(BCF_HEADER_LIMIT as u64 + 1)
             .read_to_end(&mut bytes)?;
-        if bytes.len() > 64 * 1024 * 1024 {
+        if bytes.len() > BCF_HEADER_LIMIT {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid BCF header",
@@ -1742,57 +1884,216 @@ fn read_bcf_record<R: Read>(
     })
 }
 
-/// Decode raw BCF without noodles' strict duplicate/empty String-array checks.
+fn bcf_typed_int_index(bytes: &[u8], offset: &mut usize) -> io::Result<usize> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid BCF integer key");
+    let (ty, range) = bcf_typed_range(bytes, offset)?;
+    *offset = range.end;
+    let slice = &bytes[range];
+    let v: i64 = match (ty, slice.len()) {
+        (1, 1) => i64::from(slice[0] as i8),
+        (2, 2) => i64::from(i16::from_le_bytes([slice[0], slice[1]])),
+        (3, 4) => i64::from(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]])),
+        _ => return Err(invalid()),
+    };
+    usize::try_from(v).map_err(|_| invalid())
+}
+
+fn decode_bcf_info_typed_value(
+    header: &vcf::Header,
+    key: &str,
+    ty: u8,
+    payload: &[u8],
+) -> io::Result<Option<InfoValue>> {
+    let info_ty = header.infos().get(key).map(|m| m.ty());
+    let single = info_value_is_single(header, key).unwrap_or(true);
+    if info_ty == Some(InfoType::Flag) {
+        return Ok(Some(InfoValue::Flag));
+    }
+    if ty == 0 || payload.is_empty() {
+        return Ok(None);
+    }
+    match ty {
+        1..=3 => {
+            let mut vals: Vec<Option<i32>> = Vec::new();
+            match ty {
+                1 => {
+                    for &b in payload {
+                        let v = b as i8;
+                        if v == i8::MIN + 1 {
+                            break;
+                        }
+                        vals.push((v != i8::MIN).then_some(i32::from(v)));
+                    }
+                }
+                2 => {
+                    for &ch in payload.as_chunks::<2>().0 {
+                        let v = i16::from_le_bytes(ch);
+                        if v == i16::MIN + 1 {
+                            break;
+                        }
+                        vals.push((v != i16::MIN).then_some(i32::from(v)));
+                    }
+                }
+                3 => {
+                    for &ch in payload.as_chunks::<4>().0 {
+                        let v = i32::from_le_bytes(ch);
+                        if v == i32::MIN + 1 {
+                            break;
+                        }
+                        vals.push((v != i32::MIN).then_some(v));
+                    }
+                }
+                _ => unreachable!(),
+            }
+            if vals.is_empty() {
+                return Ok(None);
+            }
+            if single && vals.len() == 1 {
+                Ok(vals[0].map(InfoValue::Integer))
+            } else {
+                Ok(Some(InfoValue::Array(InfoArray::Integer(vals))))
+            }
+        }
+        5 => {
+            let mut vals: Vec<Option<f32>> = Vec::new();
+            for &ch in payload.as_chunks::<4>().0 {
+                let bits = u32::from_le_bytes(ch);
+                if bits == 0x7f80_0002 {
+                    break;
+                }
+                if bits == 0x7f80_0001 {
+                    vals.push(None);
+                } else {
+                    vals.push(Some(f32::from_bits(bits)));
+                }
+            }
+            if vals.is_empty() {
+                return Ok(None);
+            }
+            if single && vals.len() == 1 {
+                Ok(vals[0].map(InfoValue::Float))
+            } else {
+                Ok(Some(InfoValue::Array(InfoArray::Float(vals))))
+            }
+        }
+        7 => {
+            let end = payload
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(payload.len());
+            let text = decode_vcf_bytes_lossless(&payload[..end]);
+            match info_ty {
+                Some(InfoType::Character) => {
+                    if text.is_empty() {
+                        Ok(None)
+                    } else if single {
+                        let mut chars = text.chars();
+                        match (chars.next(), chars.next()) {
+                            (Some('.'), None) => Ok(None),
+                            (Some(c), None) => Ok(Some(InfoValue::Character(c))),
+                            _ => Ok(Some(InfoValue::String(text.into_owned()))),
+                        }
+                    } else {
+                        Ok(Some(InfoValue::Array(InfoArray::Character(
+                            text.split(',')
+                                .map(|v| if v == "." { None } else { v.chars().next() })
+                                .collect(),
+                        ))))
+                    }
+                }
+                _ => Ok(parse_text_info(&text, InfoType::String, single)),
+            }
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid BCF INFO value type",
+        )),
+    }
+}
+
+fn decode_bcf_sample_value(
+    value: vcf::variant::record::samples::series::Value<'_>,
+) -> io::Result<SampleValue> {
+    use vcf::variant::record::samples::series::{Value as Sv, value::Array as Sa};
+    match value {
+        Sv::Array(Sa::String(arr)) => {
+            let mut vals = Vec::new();
+            for item in arr.iter() {
+                match item {
+                    Ok(Some(s)) => vals.push(Some(s.into_owned())),
+                    Ok(None) => vals.push(None),
+                    Err(e)
+                        if e.kind() == io::ErrorKind::InvalidData
+                            && e.to_string() == "empty value" =>
+                    {
+                        vals.push(Some(String::new()));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(SampleValue::Array(SampleArray::String(vals)))
+        }
+        other => other.try_into(),
+    }
+}
+
+/// Decode raw BCF without noodles' strict UTF-8 / duplicate / empty String-array rejections.
 fn decode_bcf_record(
     header: &vcf::Header,
     raw: &bcf::Record,
     rec: &mut RecordBuf,
 ) -> io::Result<()> {
     use vcf::variant::record::samples::Sample as _;
-    use vcf::variant::record::{
-        AlternateBases as _, Filters as _, Ids as _, Info as _, Samples as _,
-    };
+    use vcf::variant::record::{Filters as _, Info as _, Samples as _};
     *rec = RecordBuf::default();
     *rec.reference_sequence_name_mut() = raw
         .reference_sequence_name(header.string_maps())?
         .to_owned();
     *rec.variant_start_mut() = raw.variant_start().transpose()?;
-    *rec.ids_mut() = raw.ids().iter().map(str::to_owned).collect();
+    // Decode IDs directly from raw bytes so non-UTF-8 (e.g. Latin-1) bytes survive losslessly.
+    let ids_obj = raw.ids();
+    let raw_ids = ids_obj.as_ref();
+    if !raw_ids.is_empty() {
+        *rec.ids_mut() = raw_ids
+            .split(|&b| b == b';')
+            .map(|part| decode_vcf_bytes_lossless(part).into_owned())
+            .collect();
+    }
     *rec.reference_bases_mut() =
         decode_vcf_bytes_lossless(raw.reference_bases().as_ref()).into_owned();
-    for base in raw.alternate_bases().iter() {
-        rec.alternate_bases_mut()
-            .as_mut()
-            .push(base?.map(str::to_owned));
+    // Decode ALT alleles directly from raw typed strings so non-UTF-8 bytes survive losslessly.
+    let alt_obj = raw.alternate_bases();
+    let alt_bytes = alt_obj.as_ref();
+    let mut alt_off = 0usize;
+    while alt_off < alt_bytes.len() {
+        let range = bcf_string_range(alt_bytes, &mut alt_off)?;
+        alt_off = range.end;
+        let slice = &alt_bytes[range];
+        if slice.is_empty() || slice == b"." {
+            rec.alternate_bases_mut().as_mut().push(None);
+        } else {
+            rec.alternate_bases_mut()
+                .as_mut()
+                .push(Some(decode_vcf_bytes_lossless(slice).into_owned()));
+        }
     }
     *rec.quality_score_mut() = raw.quality_score()?;
     for filter in raw.filters().iter(header) {
         rec.filters_mut().as_mut().insert(filter?.to_owned());
     }
     let info = raw.info();
-    let bytes = info.as_ref();
-    let mut offset = 0;
-    for field in info.iter(header) {
-        let (key, value) = field?;
-        let (_, key_range) = bcf_typed_range(bytes, &mut offset)?;
-        offset = key_range.end;
-        let (ty, payload) = bcf_typed_range(bytes, &mut offset)?;
+    let info_bytes = info.as_ref();
+    let mut offset = 0usize;
+    for _ in 0..info.len() {
+        let key_idx = bcf_typed_int_index(info_bytes, &mut offset)?;
+        let key = header
+            .string_maps()
+            .strings()
+            .get_index(key_idx)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid BCF INFO key id"))?;
+        let (ty, payload) = bcf_typed_range(info_bytes, &mut offset)?;
         offset = payload.end;
-        let mut value = if ty == 7
-            && header
-                .infos()
-                .get(key)
-                .is_some_and(|m| m.ty() == InfoType::String)
-        {
-            let text = decode_vcf_bytes_lossless(&bytes[payload]);
-            parse_text_info(
-                &text,
-                InfoType::String,
-                info_value_is_single(header, key).unwrap_or(true),
-            )
-        } else {
-            value.map(TryInto::try_into).transpose()?
-        };
+        let mut value = decode_bcf_info_typed_value(header, key, ty, &info_bytes[payload])?;
         if value.is_none() && !info_value_is_single(header, key).unwrap_or(true) {
             value = header.infos().get(key).and_then(|meta| match meta.ty() {
                 InfoType::Integer => Some(InfoValue::Array(InfoArray::Integer(vec![None]))),
@@ -1813,7 +2114,17 @@ fn decode_bcf_record(
         .map(|sample| {
             sample
                 .iter(header)
-                .map(|v| v.and_then(|(_, value)| value.map(TryInto::try_into).transpose()))
+                .map(|v| match v {
+                    Ok((_, Some(value))) => decode_bcf_sample_value(value).map(Some),
+                    Ok((_, None)) => Ok(None),
+                    Err(e)
+                        if e.kind() == io::ErrorKind::InvalidData
+                            && e.to_string() == "empty value" =>
+                    {
+                        Ok(Some(SampleValue::String(String::new())))
+                    }
+                    Err(e) => Err(e),
+                })
                 .collect::<io::Result<Vec<Option<SampleValue>>>>()
         })
         .collect::<io::Result<Vec<_>>>()?;
@@ -2040,7 +2351,7 @@ pub fn query_indexed_file(
                 }
             });
         match (id, region.as_ref()) {
-            (Some(id), Some(r)) => idx.query(id, r.interval()),
+            (Some(id), Some(r)) => catch_index(|| idx.query(id, r.interval())),
             _ => Ok(Vec::new()),
         }
     };
@@ -2083,6 +2394,7 @@ pub struct VariantWriter {
     inner: VariantWriterInner,
     header: vcf::Header,
     header_written: bool,
+    raw_bcf_mode: bool,
 }
 
 enum VariantWriterInner {
@@ -2092,23 +2404,285 @@ enum VariantWriterInner {
     BcfPlain(bcf::io::Writer<Box<dyn Write + Send>>),
 }
 
-/// Encode through noodles, repairing only the REF payload it normalizes internally.
+fn push_bcf_typed_header(out: &mut Vec<u8>, ty: u8, len: usize) -> io::Result<()> {
+    if len < 15 {
+        out.push(((len as u8) << 4) | (ty & 0x0f));
+    } else {
+        out.push(0xf0 | (ty & 0x0f));
+        if len <= i8::MAX as usize {
+            out.push(0x11);
+            out.push(len as u8);
+        } else if len <= i16::MAX as usize {
+            out.push(0x12);
+            out.extend_from_slice(&(len as i16).to_le_bytes());
+        } else if len <= i32::MAX as usize {
+            out.push(0x13);
+            out.extend_from_slice(&(len as i32).to_le_bytes());
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "BCF typed value exceeds i32::MAX",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn bcf_typed_header_and_len(bytes: &[u8], offset: &mut usize) -> io::Result<(u8, usize, usize)> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid BCF typed value");
+    let descriptor = *bytes.get(*offset).ok_or_else(invalid)?;
+    *offset += 1;
+    let ty = descriptor & 15;
+    let width = match ty {
+        0 => 0,
+        1 | 7 => 1,
+        2 => 2,
+        3 | 5 => 4,
+        _ => return Err(invalid()),
+    };
+    let mut len = usize::from(descriptor >> 4);
+    if len == 15 {
+        let d = *bytes.get(*offset).ok_or_else(invalid)?;
+        *offset += 1;
+        if d >> 4 != 1 {
+            return Err(invalid());
+        }
+        let iw = match d & 15 {
+            1 => 1,
+            2 => 2,
+            3 => 4,
+            _ => return Err(invalid()),
+        };
+        let end = offset.checked_add(iw).ok_or_else(invalid)?;
+        let src = bytes.get(*offset..end).ok_or_else(invalid)?;
+        if src.last().is_some_and(|b| b & 0x80 != 0) {
+            return Err(invalid());
+        }
+        len = src
+            .iter()
+            .enumerate()
+            .map(|(i, b)| usize::from(*b) << (8 * i))
+            .sum();
+        *offset = end;
+    }
+    Ok((ty, width, len))
+}
+
+fn rewrite_bcf_record_strings(
+    encoded: &[u8],
+    ref_override: Option<&[u8]>,
+    unescape: bool,
+) -> io::Result<Vec<u8>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid encoded BCF record");
+    if encoded.len() < 32 {
+        return Err(invalid());
+    }
+    let l_shared = u32::from_le_bytes([encoded[0], encoded[1], encoded[2], encoded[3]]) as usize;
+    let l_indiv = u32::from_le_bytes([encoded[4], encoded[5], encoded[6], encoded[7]]) as usize;
+    let shared_end = 8usize.checked_add(l_shared).ok_or_else(invalid)?;
+    let total_end = shared_end.checked_add(l_indiv).ok_or_else(invalid)?;
+    if total_end > encoded.len() || shared_end < 32 {
+        return Err(invalid());
+    }
+    let n_info = usize::from(u16::from_le_bytes([encoded[24], encoded[25]]));
+    let n_allele = usize::from(u16::from_le_bytes([encoded[26], encoded[27]]));
+    let n_sample = u32::from_le_bytes([encoded[28], encoded[29], encoded[30], 0]) as usize;
+    let n_fmt = usize::from(encoded[31]);
+
+    let mut new_shared = Vec::with_capacity(l_shared);
+    new_shared.extend_from_slice(&encoded[8..32]);
+    let mut off = 32usize;
+
+    // 1. ID
+    let id_range = bcf_string_range(encoded, &mut off)?;
+    off = id_range.end;
+    let id_bytes = if unescape {
+        unescape_bcf_string_bytes(&encoded[id_range])
+    } else {
+        Cow::Borrowed(&encoded[id_range])
+    };
+    push_bcf_typed_header(&mut new_shared, 7, id_bytes.len())?;
+    new_shared.extend_from_slice(&id_bytes);
+
+    // 2. REF
+    let ref_range = bcf_string_range(encoded, &mut off)?;
+    off = ref_range.end;
+    let ref_bytes: Cow<'_, [u8]> = if let Some(ov) = ref_override {
+        Cow::Borrowed(ov)
+    } else if unescape {
+        unescape_bcf_string_bytes(&encoded[ref_range])
+    } else {
+        Cow::Borrowed(&encoded[ref_range])
+    };
+    push_bcf_typed_header(&mut new_shared, 7, ref_bytes.len())?;
+    new_shared.extend_from_slice(&ref_bytes);
+
+    // 3. ALTs
+    for _ in 1..n_allele {
+        let alt_range = bcf_string_range(encoded, &mut off)?;
+        off = alt_range.end;
+        let alt_bytes = if unescape {
+            unescape_bcf_string_bytes(&encoded[alt_range])
+        } else {
+            Cow::Borrowed(&encoded[alt_range])
+        };
+        push_bcf_typed_header(&mut new_shared, 7, alt_bytes.len())?;
+        new_shared.extend_from_slice(&alt_bytes);
+    }
+
+    // 4. FILTER (verbatim)
+    let flt_start = off;
+    let (_, flt_range) = bcf_typed_range(encoded, &mut off)?;
+    off = flt_range.end;
+    new_shared.extend_from_slice(&encoded[flt_start..off]);
+
+    // 5. INFO fields
+    for _ in 0..n_info {
+        let key_start = off;
+        let (_, key_range) = bcf_typed_range(encoded, &mut off)?;
+        off = key_range.end;
+        new_shared.extend_from_slice(&encoded[key_start..off]);
+
+        let val_start = off;
+        let (ty, val_range) = bcf_typed_range(encoded, &mut off)?;
+        off = val_range.end;
+        if ty == 7 && unescape {
+            let unescaped = unescape_bcf_string_bytes(&encoded[val_range]);
+            push_bcf_typed_header(&mut new_shared, 7, unescaped.len())?;
+            new_shared.extend_from_slice(&unescaped);
+        } else {
+            new_shared.extend_from_slice(&encoded[val_start..off]);
+        }
+    }
+    if off != shared_end {
+        return Err(invalid());
+    }
+
+    // 6. Indiv (FORMAT) fields
+    let mut new_indiv = Vec::with_capacity(l_indiv);
+    if !unescape {
+        new_indiv.extend_from_slice(&encoded[shared_end..total_end]);
+    } else {
+        for _ in 0..n_fmt {
+            let key_start = off;
+            let (_, key_range) = bcf_typed_range(encoded, &mut off)?;
+            off = key_range.end;
+            new_indiv.extend_from_slice(&encoded[key_start..off]);
+
+            let val_start = off;
+            let (ty, width, stride) = bcf_typed_header_and_len(encoded, &mut off)?;
+            let payload_len = stride
+                .checked_mul(width)
+                .and_then(|v| v.checked_mul(n_sample))
+                .ok_or_else(invalid)?;
+            let payload_end = off.checked_add(payload_len).ok_or_else(invalid)?;
+            if payload_end > total_end {
+                return Err(invalid());
+            }
+            if ty == 7 && n_sample > 0 && stride > 0 {
+                let mut per_sample: Vec<Vec<u8>> = Vec::with_capacity(n_sample);
+                let mut new_stride = 0usize;
+                for s_idx in 0..n_sample {
+                    let s_start = off + s_idx * stride;
+                    let raw_slice = &encoded[s_start..s_start + stride];
+                    let trim_end = raw_slice.iter().position(|&b| b == 0).unwrap_or(stride);
+                    let unescaped = unescape_bcf_string_bytes(&raw_slice[..trim_end]).into_owned();
+                    new_stride = new_stride.max(unescaped.len());
+                    per_sample.push(unescaped);
+                }
+                push_bcf_typed_header(&mut new_indiv, 7, new_stride)?;
+                for sample_bytes in per_sample {
+                    new_indiv.extend_from_slice(&sample_bytes);
+                    new_indiv.resize(new_indiv.len() + (new_stride - sample_bytes.len()), 0);
+                }
+            } else {
+                new_indiv.extend_from_slice(&encoded[val_start..payload_end]);
+            }
+            off = payload_end;
+        }
+        if off != total_end {
+            return Err(invalid());
+        }
+    }
+
+    let mut out = Vec::with_capacity(8 + new_shared.len() + new_indiv.len());
+    out.extend_from_slice(&(new_shared.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(new_indiv.len() as u32).to_le_bytes());
+    out.extend_from_slice(&new_shared);
+    out.extend_from_slice(&new_indiv);
+    Ok(out)
+}
+
+fn record_contains_byte_esc(rec: &RecordBuf) -> bool {
+    if rec.ids().as_ref().iter().any(|s| s.contains(BYTE_ESC))
+        || rec.reference_bases().contains(BYTE_ESC)
+        || rec
+            .alternate_bases()
+            .as_ref()
+            .iter()
+            .any(|a| a.as_deref().is_some_and(|s| s.contains(BYTE_ESC)))
+    {
+        return true;
+    }
+    if rec.info().as_ref().values().any(|v| match v {
+        Some(InfoValue::String(s)) => s.contains(BYTE_ESC),
+        Some(InfoValue::Array(InfoArray::String(vs))) => vs
+            .iter()
+            .any(|s| s.as_deref().is_some_and(|t| t.contains(BYTE_ESC))),
+        _ => false,
+    }) {
+        return true;
+    }
+    rec.samples().values().any(|row| {
+        row.values().iter().any(|v| match v {
+            Some(SampleValue::String(s)) => s.contains(BYTE_ESC),
+            Some(SampleValue::Array(SampleArray::String(vs))) => vs
+                .iter()
+                .any(|s| s.as_deref().is_some_and(|t| t.contains(BYTE_ESC))),
+            _ => false,
+        })
+    })
+}
+
+/// Encode through noodles, repairing REF normalization, `.`/`""` string-array elements,
+/// and lossless non-UTF-8 byte escapes.
 fn write_bcf_record<W: Write>(
     writer: &mut bcf::io::Writer<W>,
     header: &vcf::Header,
     rec: &RecordBuf,
+    force_encoder: bool,
 ) -> io::Result<()> {
     let needs_ref = rec
         .reference_bases()
         .bytes()
         .any(|b| !b"ACGTN".contains(&b));
-    let needs_info = rec.info().as_ref().values().any(|v| matches!(v, Some(InfoValue::Array(InfoArray::String(v))) if v.iter().any(|s| s.as_deref() == Some(""))));
-    if !needs_ref && !needs_info {
+    let needs_info = rec.info().as_ref().values().any(|v| {
+        matches!(
+            v,
+            Some(InfoValue::Array(InfoArray::String(vs)))
+                if vs.is_empty()
+                    || vs.iter().any(|s| matches!(s.as_deref(), Some("" | ".")))
+        )
+    });
+    let needs_sample_fix = rec.samples().values().any(|row| {
+        row.values().iter().any(|v| match v {
+            Some(SampleValue::String(s)) => s.is_empty(),
+            Some(SampleValue::Array(SampleArray::String(vs))) => {
+                vs.iter().any(|s| matches!(s.as_deref(), Some("" | ".")))
+            }
+            _ => false,
+        })
+    });
+    let needs_unescape = record_contains_byte_esc(rec);
+    if !force_encoder && !needs_ref && !needs_info && !needs_sample_fix && !needs_unescape {
         return writer.write_variant_record(header, rec);
     }
     let mut tmp = rec.clone();
-    if needs_ref {
-        *tmp.reference_bases_mut() = "A".repeat(rec.reference_bases().len());
+    let mut has_empty_elem_marker = false;
+    let ref_bytes =
+        needs_ref.then(|| encode_vcf_bytes_lossless(rec.reference_bases()).into_owned());
+    if let Some(ref rb) = ref_bytes {
+        *tmp.reference_bases_mut() = "A".repeat(rb.len());
     }
     if needs_info {
         for v in tmp.info_mut().as_mut().values_mut() {
@@ -2122,24 +2696,78 @@ fn write_bcf_record<W: Write>(
             }
         }
     }
+    if needs_sample_fix {
+        let (keys, mut rows): (SampleKeys, Vec<Vec<Option<SampleValue>>>) =
+            std::mem::take(tmp.samples_mut()).into();
+        for row in &mut rows {
+            for value in row {
+                match value {
+                    Some(SampleValue::String(s)) if s.is_empty() => {
+                        *value = None;
+                    }
+                    Some(SampleValue::Array(SampleArray::String(values))) => {
+                        for elem in values.iter_mut() {
+                            match elem.as_deref() {
+                                Some(".") => *elem = None,
+                                Some("") => {
+                                    *elem = Some(EMPTY_ELEM_MARK.to_owned());
+                                    has_empty_elem_marker = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        *tmp.samples_mut() = Samples::new(keys, rows);
+    }
     let mut encoder = bcf::io::Writer::from(Vec::new());
     // noodles caches string maps in the writer only when writing its header.
     encoder.write_header(header)?;
     encoder.get_mut().clear();
     encoder.write_variant_record(header, &tmp)?;
-    let mut encoded = encoder.into_inner();
-    if needs_ref {
-        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid encoded BCF REF");
-        let mut offset = 32;
-        let id = bcf_string_range(&encoded, &mut offset)?;
-        offset = id.end;
-        let reference = bcf_string_range(&encoded, &mut offset)?;
-        if reference.len() != rec.reference_bases().len() {
-            return Err(invalid());
-        }
-        encoded[reference].copy_from_slice(rec.reference_bases().as_bytes());
+    let encoded = encoder.into_inner();
+    if needs_ref || needs_unescape || has_empty_elem_marker {
+        let rewritten = rewrite_bcf_record_strings(
+            &encoded,
+            ref_bytes.as_deref(),
+            needs_unescape || has_empty_elem_marker,
+        )?;
+        writer.get_mut().write_all(&rewritten)
+    } else {
+        writer.get_mut().write_all(&encoded)
     }
-    writer.get_mut().write_all(&encoded)
+}
+
+/// Write a BCF header, restoring any raw non-UTF-8 bytes escaped with `BYTE_ESC`.
+/// Returns `Ok(true)` if custom raw header bytes were written (meaning `writer`'s
+/// internal string map cache was bypassed and records must use `force_encoder=true`).
+fn write_bcf_header_lossless<W: Write>(
+    writer: &mut bcf::io::Writer<W>,
+    header: &vcf::Header,
+) -> io::Result<bool> {
+    let mut probe = bcf::io::Writer::from(Vec::new());
+    probe.write_header(header)?;
+    let raw = probe.into_inner();
+    const ESC_UTF8: [u8; 3] = [0xee, 0x80, 0x80];
+    if raw.len() < 10 || !raw[9..].windows(3).any(|w| w == ESC_UTF8) {
+        writer.write_header(header)?;
+        return Ok(false);
+    }
+    let body = raw[9..].strip_suffix(&[0]).unwrap_or(&raw[9..]);
+    let text =
+        std::str::from_utf8(body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut unescaped = encode_vcf_bytes_lossless(text).into_owned();
+    unescaped.push(0);
+    let l_text = u32::try_from(unescaped.len())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let sink = writer.get_mut();
+    sink.write_all(&raw[..5])?;
+    sink.write_all(&l_text.to_le_bytes())?;
+    sink.write_all(&unescaped)?;
+    Ok(true)
 }
 
 /// Locate one BCF typed string, including an extended-length integer descriptor.
@@ -2248,6 +2876,7 @@ impl VariantWriter {
             inner,
             header: h.clone(),
             header_written: false,
+            raw_bcf_mode: false,
         };
         Ok((writer, h))
     }
@@ -2285,13 +2914,19 @@ impl VariantWriter {
                 let mut h = header.clone();
                 h.other_records_mut().shift_remove(HEADER_ORDER);
                 h.other_records_mut().shift_remove(HEADER_SNAPSHOT);
-                w.write_header(&h)
+                if write_bcf_header_lossless(w, &h)? {
+                    self.raw_bcf_mode = true;
+                }
+                Ok(())
             }
             VariantWriterInner::BcfPlain(w) => {
                 let mut h = header.clone();
                 h.other_records_mut().shift_remove(HEADER_ORDER);
                 h.other_records_mut().shift_remove(HEADER_SNAPSHOT);
-                w.write_header(&h)
+                if write_bcf_header_lossless(w, &h)? {
+                    self.raw_bcf_mode = true;
+                }
+                Ok(())
             }
         }
     }
@@ -2300,30 +2935,7 @@ impl VariantWriter {
         if !self.header_written {
             self.write_header(header)?;
         }
-        // Empty String values represent htslib's empty FORMAT string in text. The
-        // noodles BCF encoder accepts the equivalent missing value instead.
-        let mut binary_record;
-        let rec = if self.format().is_bcf()
-            && rec.samples().values().any(|row| {
-                row.values()
-                    .iter()
-                    .any(|v| matches!(v, Some(SampleValue::String(s)) if s.is_empty()))
-            }) {
-            binary_record = rec.clone();
-            let (keys, mut rows): (SampleKeys, Vec<Vec<Option<SampleValue>>>) =
-                std::mem::take(binary_record.samples_mut()).into();
-            for row in &mut rows {
-                for value in row {
-                    if matches!(value, Some(SampleValue::String(s)) if s.is_empty()) {
-                        *value = None;
-                    }
-                }
-            }
-            *binary_record.samples_mut() = Samples::new(keys, rows);
-            &binary_record
-        } else {
-            rec
-        };
+        let raw_bcf_mode = self.raw_bcf_mode;
         match &mut self.inner {
             VariantWriterInner::VcfPlain(w) => w
                 .get_mut()
@@ -2331,8 +2943,8 @@ impl VariantWriter {
             VariantWriterInner::VcfGz(w) => w
                 .get_mut()
                 .write_all(&encode_vcf_bytes_lossless(&format_record(header, rec)?)),
-            VariantWriterInner::BcfGz(w) => write_bcf_record(w, header, rec),
-            VariantWriterInner::BcfPlain(w) => write_bcf_record(w, header, rec),
+            VariantWriterInner::BcfGz(w) => write_bcf_record(w, header, rec, raw_bcf_mode),
+            VariantWriterInner::BcfPlain(w) => write_bcf_record(w, header, rec, raw_bcf_mode),
         }
     }
 
@@ -2406,10 +3018,15 @@ mod vcf_regressions {
         for raw in [
             b"NOTE=M\xfcn".as_slice(),
             b"UTF8=\xc3\xbc;BAD=\xff\xe2\x82;END=x",
+            "PUA=\u{E0E9}\u{E080}\u{E000}ok".as_bytes(),
         ] {
             let decoded = decode_vcf_bytes_lossless(raw);
             assert_eq!(encode_vcf_bytes_lossless(&decoded).as_ref(), raw);
         }
+        // Legitimate UTF-8 PUA characters in U+E080..=U+E0FF must stay untouched.
+        let pua = "pua\u{E0E9}\u{E080}ok";
+        assert_eq!(decode_vcf_bytes_lossless(pua.as_bytes()).as_ref(), pua);
+        assert_eq!(encode_vcf_bytes_lossless(pua).as_ref(), pua.as_bytes());
     }
 
     #[test]
@@ -2429,7 +3046,19 @@ mod vcf_regressions {
         line.push(b'\n');
         let mut reader = Cursor::new(line);
         assert!(read_text_header(&mut reader).is_err());
-        assert_eq!(reader.position(), 1024 * 1024 + 1);
+        assert!(reader.position() <= 258);
+        // Valid >1 MiB #CHROM header line (e.g. 150k+ samples) must be accepted.
+        let mut big_hdr = String::from(
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT",
+        );
+        for i in 0..150_000 {
+            big_hdr.push_str(&format!("\tS{i:06}"));
+        }
+        big_hdr.push('\n');
+        assert!(big_hdr.len() > 1024 * 1024);
+        let mut reader = Cursor::new(big_hdr.into_bytes());
+        let parsed = read_text_header(&mut reader).expect("valid large #CHROM header must parse");
+        assert_eq!(parsed.sample_names().len(), 150_000);
     }
 
     #[test]
@@ -2457,7 +3086,7 @@ mod vcf_regressions {
             let mut writer = bcf::io::Writer::from(Vec::new());
             writer.write_header(&header)?;
             writer.get_mut().clear();
-            write_bcf_record(&mut writer, &header, &rec)?;
+            write_bcf_record(&mut writer, &header, &rec, false)?;
             let mut reader = bcf::io::Reader::from(Cursor::new(writer.into_inner()));
             let mut decoded = RecordBuf::default();
             assert!(read_bcf_record(&mut reader, &header, &mut decoded)?);

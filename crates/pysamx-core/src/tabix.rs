@@ -754,6 +754,15 @@ enum LoadedIndex {
     Csi(csi::Index),
 }
 
+fn catch_index<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "corrupt or invalid index",
+        ))
+    })
+}
+
 impl LoadedIndex {
     fn header(&self) -> Option<&IndexHeader> {
         match self {
@@ -783,10 +792,10 @@ impl LoadedIndex {
         let end =
             Position::try_from(end).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let interval = noodles::core::region::Interval::from(start..=end);
-        match self {
+        catch_index(|| match self {
             Self::Tbi(i) => i.query(tid, interval),
             Self::Csi(i) => i.query(tid, interval),
-        }
+        })
     }
 }
 
@@ -866,21 +875,23 @@ impl TabixHandle {
             }
         };
 
-        let index = if force_csi {
-            match csi::io::Reader::new(Cursor::new(&idx_bytes)).read_index() {
-                Ok(idx) => LoadedIndex::Csi(idx),
-                Err(_) => {
-                    LoadedIndex::Tbi(tabix::io::Reader::new(Cursor::new(&idx_bytes)).read_index()?)
+        let index = catch_index(|| {
+            if force_csi {
+                match csi::io::Reader::new(Cursor::new(&idx_bytes)).read_index() {
+                    Ok(idx) => Ok(LoadedIndex::Csi(idx)),
+                    Err(_) => tabix::io::Reader::new(Cursor::new(&idx_bytes))
+                        .read_index()
+                        .map(LoadedIndex::Tbi),
+                }
+            } else {
+                match tabix::io::Reader::new(Cursor::new(&idx_bytes)).read_index() {
+                    Ok(idx) => Ok(LoadedIndex::Tbi(idx)),
+                    Err(_) => csi::io::Reader::new(Cursor::new(&idx_bytes))
+                        .read_index()
+                        .map(LoadedIndex::Csi),
                 }
             }
-        } else {
-            match tabix::io::Reader::new(Cursor::new(&idx_bytes)).read_index() {
-                Ok(idx) => LoadedIndex::Tbi(idx),
-                Err(_) => {
-                    LoadedIndex::Csi(csi::io::Reader::new(Cursor::new(&idx_bytes)).read_index()?)
-                }
-            }
-        };
+        })?;
 
         let header = index.header().ok_or_else(|| {
             io::Error::new(

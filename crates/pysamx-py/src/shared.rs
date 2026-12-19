@@ -39,6 +39,55 @@ impl PyHTSFile {
     }
 }
 
+/// Dual boolean/callable matching `pysam.libchtslib.CallableValue`:
+/// works both as a truthy/falsy attribute (`if f.is_open:`, `f.is_open == True`)
+/// and as a zero-argument callable (`f.is_open()`).
+#[pyclass(name = "_CallableBool", module = "pysamx", frozen)]
+#[derive(Clone, Copy)]
+pub struct PyCallableBool {
+    value: bool,
+}
+
+impl PyCallableBool {
+    #[inline]
+    pub fn new(value: bool) -> Self {
+        Self { value }
+    }
+}
+
+#[pymethods]
+impl PyCallableBool {
+    fn __bool__(&self) -> bool {
+        self.value
+    }
+
+    fn __call__(&self) -> bool {
+        self.value
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+        if let Ok(cb) = other.extract::<PyRef<'_, PyCallableBool>>() {
+            return Ok(self.value == cb.value);
+        }
+        other.eq(self.value)
+    }
+
+    fn __repr__(&self) -> &'static str {
+        if self.value { "True" } else { "False" }
+    }
+}
+
+/// Contain panics inside third-party index decoders/queries (e.g. corrupt
+/// `.bai`/`.csi`/`.tbi` files in `noodles-csi`) as `io::ErrorKind::InvalidData`.
+pub fn catch_index<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "corrupt or invalid index",
+        ))
+    })
+}
+
 type WriterFlusher = Box<dyn FnOnce(Python<'_>) + Send>;
 
 /// GC-visible owner for Python file-like stream adapters.
@@ -214,6 +263,7 @@ pub fn lock_no_reenter_detached<'a, T>(
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyHTSFile>()?;
+    m.add_class::<PyCallableBool>()?;
     m.add_class::<PyStreamOwner>()?;
     Ok(())
 }

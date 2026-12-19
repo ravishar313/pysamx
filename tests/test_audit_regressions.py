@@ -692,3 +692,250 @@ def test_s1_s2_s3_s4_s5_s6_s7_s8_safety_and_api_parity(tmp_path: Path) -> None:
         by_name = {r.query_name: r.modified_bases for r in mf}
     assert by_name["r2"] is None
     assert by_name["r1"] is not None
+
+
+def test_audit3_pileup_concurrent_gc_no_deadlock(tmp_path: Path) -> None:
+    """PileupColumn getters + iterator drop/advance + stop-the-world GC must not deadlock on 3.14t."""
+    bam_small = Path(__file__).parent / "data/small/view/sorted.bam"
+    af = pysamx.AlignmentFile(bam_small, "rb", threads=1)
+    try:
+        it = af.pileup("ref1", 0, 1000)
+        state: dict[str, object] = {"col": next(it), "it": it}
+        stop = threading.Event()
+        errors: list[BaseException] = []
+
+        def getter() -> None:
+            while not stop.is_set():
+                try:
+                    c = state["col"]
+                    assert isinstance(c, pysamx.PileupColumn)
+                    _ = c.nsegments
+                    _ = c.get_num_aligned()
+                    _ = len(c)
+                    _ = len(c.pileups)
+                except (ValueError, KeyError):
+                    pass
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+                    break
+
+        def dropper() -> None:
+            while not stop.is_set():
+                try:
+                    new_it = af.pileup("ref1", 0, 1000)
+                    state["col"] = next(new_it)
+                    state["it"] = new_it
+                except StopIteration:
+                    pass
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+                    break
+
+        def collector() -> None:
+            while not stop.is_set():
+                gc.collect()
+
+        threads = [
+            threading.Thread(target=getter, daemon=True),
+            threading.Thread(target=getter, daemon=True),
+            threading.Thread(target=dropper, daemon=True),
+            threading.Thread(target=collector, daemon=True),
+        ]
+        for t in threads:
+            t.start()
+        stop.wait(1.0)
+        stop.set()
+        for t in threads:
+            t.join(timeout=5.0)
+            assert not t.is_alive(), "pileup GC stress thread hung"
+        assert not errors
+    finally:
+        af.close()
+
+
+def test_audit3_large_vcf_header_and_fast_rejection(tmp_path: Path) -> None:
+    """Valid >1 MiB #CHROM and ## meta header lines open cleanly; garbage/bombs still fail fast."""
+    base = "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n"
+    # 140k samples -> ~1.4 MiB #CHROM line
+    names = [f"S_{i:06d}" for i in range(140_000)]
+    big_samples_vcf = tmp_path / "samples140k.vcf"
+    big_samples_vcf.write_text(
+        base + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(names) + "\n",
+        encoding="utf-8",
+    )
+    assert big_samples_vcf.stat().st_size > 1_048_576
+    with pysamx.VariantFile(big_samples_vcf) as vf:
+        assert len(vf.header.samples) == 140_000
+
+    # >1.2 MiB ## meta line
+    big_meta_vcf = tmp_path / "meta1200k.vcf"
+    big_meta_vcf.write_text(
+        base
+        + '##bcftools_mergeCommand=<ID=m,Cmd="'
+        + ("x" * 1_200_000)
+        + '">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t10\t.\tA\tC\t.\t.\t.\n',
+        encoding="utf-8",
+    )
+    with pysamx.VariantFile(big_meta_vcf) as vf:
+        assert len(list(vf)) == 1
+
+    # Invalid '#' flood and blank-line flood must still be rejected cleanly
+    for bad_name, payload in [
+        ("hash_flood.vcf", b"#" * (2 * 1024 * 1024) + b"\n"),
+        ("single_hash_lines.vcf", b"#\n" * 1000),
+        ("blank_lines.vcf", b"\n" * 1000),
+    ]:
+        p = tmp_path / bad_name
+        p.write_bytes(payload)
+        with pytest.raises(ValueError):
+            pysamx.VariantFile(p)
+
+
+def test_audit3_bgzfile_flushes_at_interpreter_exit(tmp_path: Path) -> None:
+    """Write-mode BGZFile left open at normal exit or sys.exit(0) must flush all blocks."""
+    for how in ("global", "sysexit"):
+        out_p = tmp_path / f"exit_{how}.gz"
+        code = (
+            "import sys, pysamx\n"
+            f"o = pysamx.BGZFile({str(out_p)!r}, 'wb')\n"
+            "for i in range(1000): o.write(f'line{i}\\n'.encode())\n"
+            + ("sys.exit(0)\n" if how == "sysexit" else "")
+        )
+        subprocess.run([sys.executable, "-c", code], check=True)
+        with pysamx.BGZFile(out_p, "rb") as r:
+            lines = list(r)
+        assert len(lines) == 1000
+        assert lines[0] == b"line0"
+        assert lines[-1] == b"line999"
+
+
+def test_audit3_corrupt_index_raises_catchable_exception(tmp_path: Path) -> None:
+    """Corrupt .tbi/.csi/.bai files must raise ValueError/OSError, never PanicException."""
+    # Mutate a valid .bai and .tbi so header parses but bin/reference metadata is corrupt
+    bam_src = Path(__file__).parent / "data/small/view/sorted.bam"
+    bai_src = Path(__file__).parent / "data/small/view/sorted.bam.bai"
+    bam_copy = tmp_path / "bad.bam"
+    bai_copy = tmp_path / "bad.bam.bai"
+    bam_copy.write_bytes(bam_src.read_bytes())
+    raw_bai = bytearray(bai_src.read_bytes())
+    # Corrupt bin / offset table bytes beyond magic + n_ref
+    for i in range(8, len(raw_bai)):
+        raw_bai[i] ^= 0xFF
+    bai_copy.write_bytes(bytes(raw_bai))
+    with pysamx.AlignmentFile(bam_copy, "rb") as af:
+        for fn in (
+            lambda: list(af.fetch("ref1", 0, 500)),
+            lambda: af.count("ref1", 0, 500),
+            lambda: list(af.pileup("ref1", 0, 500)),
+        ):
+            try:
+                fn()
+            except Exception:
+                pass  # Any normal Python Exception (not BaseException/PanicException) is acceptable
+
+
+def test_audit3_bcf_latin1_pua_and_dot_string_arrays(tmp_path: Path) -> None:
+    """BCF/VCF must preserve Latin-1 bytes, valid U+E080..U+E0FF UTF-8, and '.'/'' string arrays."""
+    src = tmp_path / "in.vcf"
+    hdr = (
+        b"##fileformat=VCFv4.2\n"
+        b"##contig=<ID=chr1,length=1000>\n"
+        b'##INFO=<ID=NOTE,Number=1,Type=String,Description="caf\xe9">\n'
+        b'##INFO=<ID=SIFT,Number=.,Type=String,Description="dbNSFP">\n'
+        b'##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        b'##FORMAT=<ID=SV,Number=.,Type=String,Description="String array">\n'
+        b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n"
+    )
+    src.write_bytes(
+        hdr
+        + b"chr1\t10\tid\xe9\tA\tC\t.\t.\tNOTE=M\xfcn;SIFT=D,.,T\tGT:SV\t0/1:a,.,c\n"
+        + ("chr1\t11\t.\tA\tC\t.\t.\tNOTE=pua\ue0e9\ue080ok;SIFT=.\tGT:SV\t0/1:a,,c\n").encode()
+        + b"chr1\t12\t.\tA\tC\t.\t.\tSIFT=.,.\tGT\t0/1\n"
+    )
+    for ext, mode in (("vcf", "w"), ("bcf", "wb")):
+        out_p = tmp_path / f"out.{ext}"
+        with pysamx.VariantFile(src) as vf, pysamx.VariantFile(out_p, mode, header=vf.header) as w:
+            for r in vf:
+                w.write(r)
+        raw = out_p.read_bytes()
+        if raw[:2] == b"\x1f\x8b":
+            import gzip
+
+            raw = gzip.decompress(raw)
+        assert b"caf\xe9" in raw
+        assert b"id\xe9" in raw
+        assert b"M\xfcn" in raw
+        assert "pua\ue0e9\ue080ok".encode() in raw
+        assert b"pua\xe9\x80ok" not in raw
+        # Read back and check record fields
+        with pysamx.VariantFile(out_p) as vf2:
+            recs = list(vf2)
+            assert len(recs) == 3
+            assert recs[0].info["SIFT"] == ("D", ".", "T")
+            assert recs[1].info["SIFT"] == (".",)
+            assert recs[2].info["SIFT"] == (".", ".")
+            assert recs[0].samples["S1"]["SV"] == ("a", ".", "c") or recs[0].samples["S1"]["SV"] == ("a", None, "c")
+            assert "0/1:a,,c" in str(recs[1])
+            with pytest.raises(UnicodeDecodeError):
+                _ = str(recs[0])
+
+
+def test_audit3_is_open_callable_pileup_len_and_variant_subobjects(tmp_path: Path) -> None:
+    """Verify callable is_open, len(PileupColumn), rec.filter/format indexing, and header.records."""
+    bam_small = Path(__file__).parent / "data/small/view/sorted.bam"
+    with pysamx.AlignmentFile(bam_small, "rb") as af:
+        assert bool(af.is_open) is True
+        assert af.is_open() is True
+        assert af.is_open == True  # noqa: E712
+        col = next(af.pileup("ref1", 0, 1000))
+        assert len(col) == col.get_num_aligned()
+        col.set_min_base_quality(99)
+        assert len(col) == col.get_num_aligned()
+    assert bool(af.is_open) is False
+    assert af.is_open() is False
+
+    vcf_p = tmp_path / "subobj.vcf"
+    vcf_p.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##source=unit\n"
+        "##contig=<ID=chr1,length=1000>\n"
+        '##FILTER=<ID=q10,Description="Low qual">\n'
+        '##INFO=<ID=DP,Number=1,Type=Integer,Description="Depth">\n'
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Sample depth">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n"
+        "chr1\t10\trs1\tA\tC\t50\tq10\tDP=5\tGT:DP\t0/1:5\n",
+        encoding="utf-8",
+    )
+    with pysamx.VariantFile(vcf_p) as vf:
+        assert bool(vf.is_open) is True
+        assert vf.is_open() is True
+        recs_h = vf.header.records
+        assert recs_h[0].type == "GENERIC"
+        assert recs_h[0].key == "fileformat"
+        assert recs_h[0].value == "VCFv4.2"
+        dp_meta = [r for r in recs_h if r.key == "INFO" and r["ID"] == "DP"][0]
+        assert dp_meta.type == "INFO"
+        assert dp_meta.value is None
+        assert dict(dp_meta.items())["Type"] == "Integer"
+        assert vf.header.info["DP"].record["ID"] == "DP"
+        assert vf.header.contigs["chr1"].header_record["length"] == "1000"
+        rec = next(vf)
+        assert rec.filter[0].name == "q10"
+        assert rec.filter["q10"].name == "q10"
+        del rec.filter["q10"]
+        assert len(rec.filter) == 0 and not bool(rec.filter)
+        assert rec.format["GT"].type == "String"
+        assert rec.format[1].name == "DP"
+        del rec.format["DP"]
+        assert list(rec.format.keys()) == ["GT"]
+    assert bool(vf.is_open) is False
+    assert vf.is_open() is False
+
+    # TabixFile.is_open also works as both bool and callable
+    gz_p = pysamx.tabix_index(str(vcf_p), preset="vcf", force=True)
+    with pysamx.TabixFile(gz_p) as tbx:
+        assert bool(tbx.is_open) is True
+        assert tbx.is_open() is True
+    assert bool(tbx.is_open) is False
+    assert tbx.is_open() is False

@@ -26,7 +26,9 @@ MPILEUP_REF = DATA_DIR / "mpileup" / "mpileup.ref.fa"
 
 def test_bam_properties_and_references() -> None:
     with AlignmentFile(SORTED_BAM, "rb", threads=1) as af:
-        assert af.is_open is True
+        assert bool(af.is_open) is True
+        assert af.is_open() is True
+        assert af.is_open == True  # noqa: E712
         assert af.closed is False
         assert af.is_bam is True
         assert af.is_cram is False
@@ -62,7 +64,9 @@ def test_bam_properties_and_references() -> None:
         with pytest.raises(ValueError):
             af.get_reference_name(999)
 
-    assert af.is_open is False
+    assert bool(af.is_open) is False
+    assert af.is_open() is False
+    assert af.is_open == False  # noqa: E712
     assert af.closed is True
 
 

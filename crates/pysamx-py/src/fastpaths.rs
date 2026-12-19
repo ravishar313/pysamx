@@ -32,7 +32,7 @@ use samx_core::region::{IndexedReader, Region, find_index, parse as parse_region
 use samx_core::remote::is_url;
 
 use crate::segment::PyAlignedSegment;
-use crate::shared::{io_err, record_buf_to_bam};
+use crate::shared::{catch_index, io_err, record_buf_to_bam};
 
 const DEFAULT_FLAG_FILTER: u16 = 0x704;
 const DEFAULT_BATCH_SIZE: usize = 65_536;
@@ -474,8 +474,10 @@ where
                 effective_index(path, fmt, index_path).is_some()
             };
             if can_try_raw {
-                let index = load_bam_index(path, index_path)?;
-                let chunks = query_chunks(index.as_ref(), *tid as usize, *beg as u64, *end as u64)?;
+                let index = catch_index(|| load_bam_index(path, index_path))?;
+                let chunks = catch_index(|| {
+                    query_chunks(index.as_ref(), *tid as usize, *beg as u64, *end as u64)
+                })?;
                 let mut query = RawBamQuery::new(path, extra_t, chunks, *tid, *beg, *end)?;
                 if let Some(f) = filter {
                     query.set_filter(Some(f.clone()));
@@ -544,18 +546,21 @@ where
                     threads: extra_t,
                     ..Default::default()
                 };
-                let mut reader =
-                    IndexedReader::open_with_header(path, index_path, &opts, Some(header))?;
+                let mut reader = catch_index(|| {
+                    IndexedReader::open_with_header(path, index_path, &opts, Some(header))
+                })?;
                 reader.set_filter(filter.cloned());
                 let mut cb_err: Option<io::Error> = None;
-                reader.query_raw(header, &Region::Unmapped, |raw| {
-                    if pred.matches_raw(raw)
-                        && let Err(e) = on_record(VisitedRecord::Raw(raw))
-                    {
-                        cb_err = Some(e);
-                        return Ok(false);
-                    }
-                    Ok(true)
+                catch_index(|| {
+                    reader.query_raw(header, &Region::Unmapped, |raw| {
+                        if pred.matches_raw(raw)
+                            && let Err(e) = on_record(VisitedRecord::Raw(raw))
+                        {
+                            cb_err = Some(e);
+                            return Ok(false);
+                        }
+                        Ok(true)
+                    })
                 })?;
                 if let Some(e) = cb_err {
                     return Err(e);
@@ -586,8 +591,9 @@ where
                 threads: extra_t,
                 ..Default::default()
             };
-            let mut reader =
-                IndexedReader::open_with_header(path, index_path, &opts, Some(header))?;
+            let mut reader = catch_index(|| {
+                IndexedReader::open_with_header(path, index_path, &opts, Some(header))
+            })?;
             reader.set_filter(filter.cloned());
             let region = match target {
                 ResolvedSpan::Unmapped => Region::Unmapped,
@@ -613,28 +619,32 @@ where
                 _ => unreachable!(),
             };
             let mut cb_err: Option<io::Error> = None;
-            let used_raw = reader.query_raw(header, &region, |raw| {
-                if pred.matches_raw(raw)
-                    && let Err(e) = on_record(VisitedRecord::Raw(raw))
-                {
-                    cb_err = Some(e);
-                    return Ok(false);
-                }
-                Ok(true)
-            })?;
-            if let Some(e) = cb_err {
-                return Err(e);
-            }
-            if !used_raw {
-                reader.query(header, &region, |rec| {
-                    let b = record_buf_to_bam(header, rec)?;
-                    if pred.matches_bam(&b)
-                        && let Err(e) = on_record(VisitedRecord::Bam(&b))
+            let used_raw = catch_index(|| {
+                reader.query_raw(header, &region, |raw| {
+                    if pred.matches_raw(raw)
+                        && let Err(e) = on_record(VisitedRecord::Raw(raw))
                     {
                         cb_err = Some(e);
                         return Ok(false);
                     }
                     Ok(true)
+                })
+            })?;
+            if let Some(e) = cb_err {
+                return Err(e);
+            }
+            if !used_raw {
+                catch_index(|| {
+                    reader.query(header, &region, |rec| {
+                        let b = record_buf_to_bam(header, rec)?;
+                        if pred.matches_bam(&b)
+                            && let Err(e) = on_record(VisitedRecord::Bam(&b))
+                        {
+                            cb_err = Some(e);
+                            return Ok(false);
+                        }
+                        Ok(true)
+                    })
                 })?;
                 if let Some(e) = cb_err {
                     return Err(e);
@@ -668,8 +678,9 @@ where
                 threads: extra_t,
                 ..Default::default()
             };
-            let mut reader =
-                IndexedReader::open_with_header(path, index_path, &opts, Some(header))?;
+            let mut reader = catch_index(|| {
+                IndexedReader::open_with_header(path, index_path, &opts, Some(header))
+            })?;
             reader.set_filter(filter.cloned());
             let region = match target {
                 ResolvedSpan::Unmapped => Region::Unmapped,
@@ -695,15 +706,17 @@ where
                 _ => unreachable!(),
             };
             let mut cb_err: Option<io::Error> = None;
-            reader.query(header, &region, |rec| {
-                let b = record_buf_to_bam(header, rec)?;
-                if pred.matches_bam(&b)
-                    && let Err(e) = on_record(VisitedRecord::Bam(&b))
-                {
-                    cb_err = Some(e);
-                    return Ok(false);
-                }
-                Ok(true)
+            catch_index(|| {
+                reader.query(header, &region, |rec| {
+                    let b = record_buf_to_bam(header, rec)?;
+                    if pred.matches_bam(&b)
+                        && let Err(e) = on_record(VisitedRecord::Bam(&b))
+                    {
+                        cb_err = Some(e);
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })
             })?;
             if let Some(e) = cb_err {
                 return Err(e);
@@ -1087,11 +1100,12 @@ pub(crate) fn fetch_arrow_with_expr_impl(
                 && effective_index(&clean_path, fmt, idx_path.as_deref()).is_some())
                 || (is_url(&clean_path) && !clean_path.starts_with("htsget://")) =>
         {
-            match load_bam_index(&clean_path, idx_path.as_deref()) {
+            match catch_index(|| load_bam_index(&clean_path, idx_path.as_deref())) {
                 Ok(index) => {
-                    let chunks =
+                    let chunks = catch_index(|| {
                         query_chunks(index.as_ref(), *tid as usize, *beg as u64, *end as u64)
-                            .map_err(io_err)?;
+                    })
+                    .map_err(io_err)?;
                     let mut query =
                         RawBamQuery::new(&clean_path, extra_t, chunks, *tid, *beg, *end)
                             .map_err(io_err)?;
@@ -1125,12 +1139,14 @@ pub(crate) fn fetch_arrow_with_expr_impl(
                     threads: extra_t,
                     ..Default::default()
                 };
-                let _ = IndexedReader::open_with_header(
-                    &clean_path,
-                    index.to_str(),
-                    &opts,
-                    Some(&header),
-                )
+                let _ = catch_index(|| {
+                    IndexedReader::open_with_header(
+                        &clean_path,
+                        index.to_str(),
+                        &opts,
+                        Some(&header),
+                    )
+                })
                 .map_err(io_err)?;
             }
             let reader = if fmt == StreamFormat::Cram {
@@ -1964,17 +1980,19 @@ pub(crate) fn fetch_regions_with_expr_impl(
                 threads: extra_t,
                 ..Default::default()
             };
-            let mut reader = IndexedReader::open_with_header(
-                &clean_path,
-                idx_path.as_deref(),
-                &opts,
-                Some(&header),
-            )
+            let mut reader = catch_index(|| {
+                IndexedReader::open_with_header(
+                    &clean_path,
+                    idx_path.as_deref(),
+                    &opts,
+                    Some(&header),
+                )
+            })
             .map_err(io_err)?;
             reader.set_filter(filter);
             let mut cb_err: Option<io::Error> = None;
-            let used_raw = reader
-                .query_multi_raw(&header, &regions, |raw| {
+            let used_raw = catch_index(|| {
+                reader.query_multi_raw(&header, &regions, |raw| {
                     if pred.matches_raw(raw) {
                         let mut b = Bam::default();
                         match b.load(raw.to_vec()) {
@@ -1987,13 +2005,14 @@ pub(crate) fn fetch_regions_with_expr_impl(
                     }
                     Ok(true)
                 })
-                .map_err(io_err)?;
+            })
+            .map_err(io_err)?;
             if let Some(e) = cb_err {
                 return Err(io_err(e));
             }
             if !used_raw {
-                reader
-                    .query_multi(&header, &regions, |rec| {
+                catch_index(|| {
+                    reader.query_multi(&header, &regions, |rec| {
                         match record_buf_to_bam(&header, rec) {
                             Ok(b) => {
                                 if pred.matches_bam(&b) {
@@ -2007,7 +2026,8 @@ pub(crate) fn fetch_regions_with_expr_impl(
                             }
                         }
                     })
-                    .map_err(io_err)?;
+                })
+                .map_err(io_err)?;
                 if let Some(e) = cb_err {
                     return Err(io_err(e));
                 }

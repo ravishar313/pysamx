@@ -21,15 +21,16 @@ _HELIUM_DEV_SAMX = Path("/data/shared/samx-env/target/main/release/samx")
 def find_samx_binary() -> str:
     """Locate the `samx` executable in priority order."""
     exe = "samx.exe" if sys.platform == "win32" else "samx"
-    bundled = Path(__file__).resolve().parent / "_bin" / exe
-    if bundled.is_file() and os.access(bundled, os.X_OK):
-        return str(bundled)
 
     env_bin = os.environ.get("PYSAMX_SAMX_BIN")
     if env_bin:
         env_path = Path(env_bin)
         if env_path.is_file() and os.access(env_path, os.X_OK):
             return str(env_path)
+
+    bundled = Path(__file__).resolve().parent / "_bin" / exe
+    if bundled.is_file() and os.access(bundled, os.X_OK):
+        return str(bundled)
 
     # Check the active Python environment's scripts/bin directory so direct
     # `/path/to/venv/bin/python` invocations find the `samx` wheel dependency
@@ -48,8 +49,8 @@ def find_samx_binary() -> str:
         return str(_HELIUM_DEV_SAMX)
 
     raise FileNotFoundError(
-        "Could not locate `samx` binary. Checked bundled pysamx/_bin/samx, "
-        "PYSAMX_SAMX_BIN, active Python scripts directory, PATH, and "
+        "Could not locate `samx` binary. Checked PYSAMX_SAMX_BIN, bundled "
+        "pysamx/_bin/samx, active Python scripts directory, PATH, and "
         "/data/shared/samx-env/target/main/release/samx."
     )
 

@@ -10,7 +10,6 @@ use crate::alignment_file::PyAlignmentFile;
 use noodles::csi::BinningIndex;
 use pyo3::exceptions::{PyFileNotFoundError, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::sync::MutexExt;
 use pyo3::types::{PyList, PyString};
 use pyo3::{PyTraverseError, PyVisit};
 use samx_core::faidx::Faidx;
@@ -28,7 +27,7 @@ use samx_core::remote::is_url;
 
 use crate::faidx::PyFastaFile;
 use crate::segment::PyAlignedSegment;
-use crate::shared::io_err;
+use crate::shared::{catch_index, io_err};
 
 /// Bases by 4-bit code, reverse and forward strand (code 0 is a reference match).
 const LC: &[u8; 16] = b",acmgrsvtwyhkdbn";
@@ -308,17 +307,18 @@ impl PyPileupColumn {
     /// Run either `on_live` directly over `Plp`'s in-place entries (zero allocation, zero `Arc`
     /// clones) when this column is still the iterator's live column, or `on_owned` over owned
     /// `ColEntry`s (materializing from `prev_col` if needed).
-    fn visit_entries<R>(
+    fn visit_entries<R: Send>(
         &self,
-        on_live: impl FnOnce(&mut PileupState) -> R,
-        on_owned: impl FnOnce(&[ColEntry]) -> R,
+        py: Python<'_>,
+        on_live: impl FnOnce(&mut PileupState) -> R + Send,
+        on_owned: impl FnOnce(&[ColEntry]) -> R + Send,
     ) -> PyResult<R> {
-        Python::attach(|py| {
+        let res: Result<R, &'static str> = py.detach(|| {
             let linked = {
                 let guard = self
                     .storage
-                    .lock_py_attached(py)
-                    .map_err(|_| PyRuntimeError::new_err("pileup column lock poisoned"))?;
+                    .lock()
+                    .map_err(|_| "pileup column lock poisoned")?;
                 match &*guard {
                     ColStorage::Owned(entries) => return Ok(on_owned(entries)),
                     ColStorage::Linked { state, epoch } => (state.upgrade(), *epoch),
@@ -327,8 +327,8 @@ impl PyPileupColumn {
 
             if let (Some(state_arc), epoch) = linked {
                 let mut state_guard = state_arc
-                    .lock_py_attached(py)
-                    .map_err(|_| PyRuntimeError::new_err("pileup iterator lock poisoned"))?;
+                    .lock()
+                    .map_err(|_| "pileup iterator lock poisoned")?;
                 if let Some(state) = state_guard.as_mut() {
                     if state.epoch == epoch {
                         return Ok(on_live(state));
@@ -341,13 +341,14 @@ impl PyPileupColumn {
 
             let guard = self
                 .storage
-                .lock_py_attached(py)
-                .map_err(|_| PyRuntimeError::new_err("pileup column lock poisoned"))?;
+                .lock()
+                .map_err(|_| "pileup column lock poisoned")?;
             match &*guard {
                 ColStorage::Owned(entries) => Ok(on_owned(entries)),
                 ColStorage::Linked { .. } => Ok(on_owned(&[])),
             }
-        })
+        });
+        res.map_err(PyRuntimeError::new_err)
     }
 }
 
@@ -392,10 +393,11 @@ impl PyPileupColumn {
 
     /// Reads in this column passing `min_base_quality`.
     #[getter]
-    fn pileups(&self) -> PyResult<Vec<PyPileupRead>> {
+    fn pileups(&self, py: Python<'_>) -> PyResult<Vec<PyPileupRead>> {
         let min_bq = self.min_base_quality.load(Ordering::Relaxed);
-        let header = &self.header;
+        let header = Arc::clone(&self.header);
         self.visit_entries(
+            py,
             |state| {
                 let n = state.plp.entries().len();
                 let mut out = Vec::with_capacity(n);
@@ -407,7 +409,7 @@ impl PyPileupColumn {
                     let (_, bam) = state.sync_live_node(e.node);
                     out.push(PyPileupRead {
                         bam,
-                        header: Some(Arc::clone(header)),
+                        header: Some(Arc::clone(&header)),
                         qpos: e.qpos,
                         indel: e.indel,
                         level: 0,
@@ -425,7 +427,7 @@ impl PyPileupColumn {
                     .filter(|e| passes_min_bq_raw(e.qpos, &e.bam, min_bq))
                     .map(|e| PyPileupRead {
                         bam: Arc::clone(&e.bam),
-                        header: Some(Arc::clone(header)),
+                        header: Some(Arc::clone(&header)),
                         qpos: e.qpos,
                         indel: e.indel,
                         level: 0,
@@ -448,12 +450,13 @@ impl PyPileupColumn {
 
     /// Number of reads in this column passing `min_base_quality` (matches pysam 0.24.1:
     /// equals `len(pileups)` and `len(get_query_sequences())`).
-    fn get_num_aligned(&self) -> PyResult<usize> {
+    fn get_num_aligned(&self, py: Python<'_>) -> PyResult<usize> {
         let min_bq = self.min_base_quality.load(Ordering::Relaxed);
         if min_bq == 0 {
             return Ok(self.n_raw);
         }
         self.visit_entries(
+            py,
             |state| {
                 state
                     .plp
@@ -471,6 +474,10 @@ impl PyPileupColumn {
         )
     }
 
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        self.get_num_aligned(py)
+    }
+
     #[pyo3(signature = (mark_matches=false, mark_ends=false, add_indels=false))]
     fn get_query_sequences(
         &self,
@@ -480,11 +487,13 @@ impl PyPileupColumn {
         add_indels: bool,
     ) -> PyResult<Py<PyAny>> {
         let min_bq = self.min_base_quality.load(Ordering::Relaxed);
-        let ref_seq = self.ref_seq.as_deref().map(Vec::as_slice);
+        let ref_seq = self.ref_seq.clone();
         let pos = self.pos;
 
         let out_list = self.visit_entries(
+            py,
             |state| {
+                let ref_slice = ref_seq.as_deref().map(Vec::as_slice);
                 let mut ins_buf = Vec::new();
                 let entries = state.plp.entries();
                 let mut out = Vec::with_capacity(entries.len());
@@ -503,7 +512,7 @@ impl PyPileupColumn {
                         e.is_head,
                         e.is_tail,
                         pos,
-                        ref_seq,
+                        ref_slice,
                         mark_matches,
                         mark_ends,
                         add_indels,
@@ -513,6 +522,7 @@ impl PyPileupColumn {
                 out
             },
             |entries| {
+                let ref_slice = ref_seq.as_deref().map(Vec::as_slice);
                 let mut ins_buf = Vec::new();
                 let mut out = Vec::with_capacity(entries.len());
                 for read in entries {
@@ -529,7 +539,7 @@ impl PyPileupColumn {
                         read.is_head,
                         read.is_tail,
                         pos,
-                        ref_seq,
+                        ref_slice,
                         mark_matches,
                         mark_ends,
                         add_indels,
@@ -548,9 +558,10 @@ impl PyPileupColumn {
         }
     }
 
-    fn get_query_qualities(&self) -> PyResult<Vec<i32>> {
+    fn get_query_qualities(&self, py: Python<'_>) -> PyResult<Vec<i32>> {
         let min_bq = self.min_base_quality.load(Ordering::Relaxed);
         self.visit_entries(
+            py,
             |state| {
                 state
                     .plp
@@ -584,9 +595,10 @@ impl PyPileupColumn {
         )
     }
 
-    fn get_mapping_qualities(&self) -> PyResult<Vec<i32>> {
+    fn get_mapping_qualities(&self, py: Python<'_>) -> PyResult<Vec<i32>> {
         let min_bq = self.min_base_quality.load(Ordering::Relaxed);
         self.visit_entries(
+            py,
             |state| {
                 state
                     .plp
@@ -606,9 +618,10 @@ impl PyPileupColumn {
         )
     }
 
-    fn get_query_names(&self) -> PyResult<Vec<String>> {
+    fn get_query_names(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         let min_bq = self.min_base_quality.load(Ordering::Relaxed);
         self.visit_entries(
+            py,
             |state| {
                 state
                     .plp
@@ -628,9 +641,10 @@ impl PyPileupColumn {
         )
     }
 
-    fn get_query_positions(&self) -> PyResult<Vec<usize>> {
+    fn get_query_positions(&self, py: Python<'_>) -> PyResult<Vec<usize>> {
         let min_bq = self.min_base_quality.load(Ordering::Relaxed);
         self.visit_entries(
+            py,
             |state| {
                 state
                     .plp
@@ -650,10 +664,10 @@ impl PyPileupColumn {
         )
     }
 
-    fn __str__(&self) -> PyResult<String> {
+    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
         let mut lines = Vec::with_capacity(self.n_raw + 1);
         lines.push(format!("{}\t{}\t{}", self.tid, self.pos, self.n_raw));
-        for pr in self.pileups()? {
+        for pr in self.pileups(py)? {
             lines.push(pr.__str__());
         }
         Ok(lines.join("\n"))
@@ -1006,7 +1020,7 @@ impl PileupState {
     fn next_column(
         &mut self,
         self_weak: &Weak<Mutex<Option<PileupState>>>,
-    ) -> PyResult<Option<PyPileupColumn>> {
+    ) -> Result<Option<PyPileupColumn>, PileupErr> {
         if self.done {
             return Ok(None);
         }
@@ -1072,9 +1086,9 @@ impl PileupState {
                     self.done = true;
                     self.finalize_all();
                     if let Some(ioe) = read_err {
-                        return Err(io_err(ioe));
+                        return Err(PileupErr::Io(ioe));
                     }
-                    return Err(PyRuntimeError::new_err(e.to_string()));
+                    return Err(PileupErr::Runtime(e.to_string()));
                 }
             };
 
@@ -1111,23 +1125,42 @@ impl PileupState {
     }
 }
 
+enum PileupErr {
+    Io(std::io::Error),
+    Runtime(String),
+}
+
+impl PileupErr {
+    fn into_pyerr(self) -> PyErr {
+        match self {
+            Self::Io(e) => io_err(e),
+            Self::Runtime(msg) => PyRuntimeError::new_err(msg),
+        }
+    }
+}
+
 /// Iterator yielding `PileupColumn` objects (`pysam.IteratorColumn`).
 #[pyclass(name = "IteratorColumn", module = "pysamx")]
 pub struct PyIteratorColumn {
     pub(crate) owner: Option<Py<PyAlignmentFile>>,
     state: Arc<Mutex<Option<PileupState>>>,
     has_reference: bool,
-    /// Release the GIL per column only for slow/blocking paths (remote I/O or BAQ).
-    release_gil: bool,
 }
 
 impl Drop for PyIteratorColumn {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.state.lock() {
-            if let Some(state) = guard.as_mut() {
-                state.finalize_all();
+        let finalize = || {
+            if let Ok(mut guard) = self.state.lock() {
+                if let Some(state) = guard.as_mut() {
+                    state.finalize_all();
+                }
+                *guard = None;
             }
-            *guard = None;
+        };
+        // Detach before acquiring `self.state` so deallocation under `_Py_DecRefShared`
+        // cannot block a 3.14t stop-the-world GC pause waiting on another thread.
+        if Python::try_attach(|py| py.detach(finalize)).is_none() {
+            finalize();
         }
     }
 }
@@ -1142,15 +1175,13 @@ impl PyIteratorColumn {
     }
 
     fn __clear__(&mut self, py: Python<'_>) {
-        let mut guard = self
-            .state
-            .lock_py_attached(py)
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(state) = guard.as_mut() {
-            state.finalize_all();
-        }
-        *guard = None;
-        drop(guard);
+        py.detach(|| {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = guard.as_mut() {
+                state.finalize_all();
+            }
+            *guard = None;
+        });
         self.owner = None;
     }
 
@@ -1166,7 +1197,11 @@ impl PyIteratorColumn {
         {
             return Err(PyValueError::new_err("I/O operation on closed file"));
         }
-        let step = |mut guard: std::sync::MutexGuard<'_, Option<PileupState>>| {
+        let res: Result<Option<PyPileupColumn>, PileupErr> = py.detach(|| {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| PileupErr::Runtime("pileup iterator lock poisoned".into()))?;
             let weak = Arc::downgrade(&self.state);
             let Some(state) = guard.as_mut() else {
                 return Ok(None);
@@ -1176,22 +1211,8 @@ impl PyIteratorColumn {
                 *guard = None;
             }
             Ok(next)
-        };
-        if self.release_gil {
-            py.detach(|| {
-                let guard = self
-                    .state
-                    .lock()
-                    .map_err(|_| PyRuntimeError::new_err("pileup iterator lock poisoned"))?;
-                step(guard)
-            })
-        } else {
-            let guard = self
-                .state
-                .lock_py_attached(py)
-                .map_err(|_| PyRuntimeError::new_err("pileup iterator lock poisoned"))?;
-            step(guard)
-        }
+        });
+        res.map_err(PileupErr::into_pyerr)
     }
 
     fn has_reference(&self) -> bool {
@@ -1531,7 +1552,6 @@ fn open_pileup_impl(
                     owner: None,
                     state: Arc::new(Mutex::new(None)),
                     has_reference: use_ref,
-                    release_gil: false,
                 });
             }
             Some(Ok(b)) => Some(b),
@@ -1541,16 +1561,22 @@ fn open_pileup_impl(
             let idx_ref: &dyn BinningIndex = match known_bam_index {
                 Some(idx) => idx,
                 None => {
-                    loaded_index = load_bam_index(filename, index_filename).map_err(|_| {
-                        PyValueError::new_err(format!(
-                            "fetch/pileup called on file without index: '{filename}'"
-                        ))
-                    })?;
+                    loaded_index = catch_index(|| load_bam_index(filename, index_filename))
+                        .map_err(|e| {
+                            if e.kind() == std::io::ErrorKind::InvalidData {
+                                io_err(e)
+                            } else {
+                                PyValueError::new_err(format!(
+                                    "fetch/pileup called on file without index: '{filename}'"
+                                ))
+                            }
+                        })?;
                     loaded_index.as_ref()
                 }
             };
             let chunks =
-                query_chunks(idx_ref, tid as usize, beg as u64, end as u64).map_err(io_err)?;
+                catch_index(|| query_chunks(idx_ref, tid as usize, beg as u64, end as u64))
+                    .map_err(io_err)?;
             let bgzf_threads = if (end - beg) <= SHORT_REGION_SINGLE_THREAD_BP {
                 0
             } else {
@@ -1576,7 +1602,12 @@ fn open_pileup_impl(
                 filter: None,
             };
             let mut input = py
-                .detach(|| Input::open(filename, index_filename, false, &input_opts))
+                .detach(|| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        Input::open(filename, index_filename, false, &input_opts)
+                    }))
+                    .unwrap_or_else(|_| Err(OpenError::Open("corrupt or invalid index".into())))
+                })
                 .map_err(|e| open_err(filename, e))?;
             input.stream_all();
             (PileupSource::General(input), header, None)
@@ -1598,7 +1629,12 @@ fn open_pileup_impl(
             filter: None,
         };
         let mut input = py
-            .detach(|| Input::open(filename, index_filename, has_region_arg, &input_opts))
+            .detach(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Input::open(filename, index_filename, has_region_arg, &input_opts)
+                }))
+                .unwrap_or_else(|_| Err(OpenError::Open("corrupt or invalid index".into())))
+            })
             .map_err(|e| open_err(filename, e))?;
         let header = known_header.unwrap_or_else(|| Arc::new(input.header.clone()));
 
@@ -1609,14 +1645,16 @@ fn open_pileup_impl(
                     owner: None,
                     state: Arc::new(Mutex::new(None)),
                     has_reference: use_ref,
-                    release_gil: false,
                 });
             }
             Some(Ok(b)) => Some(b),
         };
 
         if let Some((tid, beg, end)) = bounds {
-            input.query(tid, beg, end);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                input.query(tid, beg, end);
+            }))
+            .map_err(|_| PyValueError::new_err("corrupt or invalid index"))?;
         } else {
             input.stream_all();
         }
@@ -1651,7 +1689,6 @@ fn open_pileup_impl(
         min_base_quality,
     };
 
-    let release_gil = remote || do_baq;
     let empty_ref_name = Arc::<str>::from("");
 
     Ok(PyIteratorColumn {
@@ -1679,7 +1716,6 @@ fn open_pileup_impl(
             spare_entries: Vec::new(),
         }))),
         has_reference: use_ref,
-        release_gil,
     })
 }
 

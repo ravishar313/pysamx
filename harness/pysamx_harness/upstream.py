@@ -18,6 +18,7 @@ import tarfile
 import tempfile
 import urllib.request
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -438,8 +439,33 @@ def run_upstream(args: argparse.Namespace) -> int:
 
     if args.json_out:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        git_sha = os.environ.get("PYSAMX_GIT_SHA")
+        if not git_sha:
+            sha_p = subprocess.run(
+                ["git", "rev-parse", "--short", "HEAD"],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            git_sha = sha_p.stdout.strip() if sha_p.returncode == 0 else "unknown"
+        env_dirty = os.environ.get("PYSAMX_GIT_DIRTY")
+        if env_dirty is not None:
+            git_dirty: bool | None = env_dirty == "1"
+        else:
+            dirty_p = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            git_dirty = bool(dirty_p.stdout.strip()) if dirty_p.returncode == 0 else None
         payload = {
             "pysam_version": PYSAM_VERSION,
+            "git_sha": git_sha,
+            "git_dirty": git_dirty,
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "cache_dir": str(cache_dir),
             "results": results,
             "audit_blocked_results": audit_results,

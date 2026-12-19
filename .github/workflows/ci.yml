@@ -42,22 +42,23 @@ jobs:
 
       - name: Install Python test dependencies
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install maturin pytest hypothesis numpy polars pyarrow mypy samx==0.3.0
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install maturin pytest hypothesis numpy polars pyarrow mypy samx==0.3.0
 
       - name: Build & test extension (CPython 3.12)
         run: |
-          maturin develop
-          pytest -v
-          mypy python/pysamx
-          python -m mypy.stubtest pysamx
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop
+          .venv/bin/pytest -v
+          .venv/bin/mypy python/pysamx
+          .venv/bin/python -m mypy.stubtest pysamx
 
       - name: Differential parity and bidirectional cross-read (native pysam 0.24.1)
         run: |
           python -m venv /tmp/pysam-oracle
           /tmp/pysam-oracle/bin/python -m pip install pysam==0.24.1
-          PYTHONPATH=harness python -m pysamx_harness.cli run --native-pysam /tmp/pysam-oracle/bin/python
-          PYTHONPATH=harness python -m pysamx_harness.cli cross-read --native-pysam /tmp/pysam-oracle/bin/python
+          PYTHONPATH=harness .venv/bin/python -m pysamx_harness.cli run --native-pysam /tmp/pysam-oracle/bin/python
+          PYTHONPATH=harness .venv/bin/python -m pysamx_harness.cli cross-read --native-pysam /tmp/pysam-oracle/bin/python
 
       - name: Third-party notices check
         run: python3 scripts/third_party_notices.py --check
@@ -111,11 +112,18 @@ jobs:
         run: cargo test -p pysamx-core --locked
 
       - name: Install Python test dependencies
+        shell: bash
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install maturin pytest hypothesis numpy polars pyarrow samx==0.3.0
+          python -m venv .venv
+          VENV_BIN=".venv/bin"
+          if [ -d ".venv/Scripts" ]; then VENV_BIN=".venv/Scripts"; fi
+          "$VENV_BIN/python" -m pip install --upgrade pip
+          "$VENV_BIN/python" -m pip install maturin pytest hypothesis numpy polars pyarrow samx==0.3.0
 
       - name: Build & test extension
+        shell: bash
         run: |
-          maturin develop
-          pytest -v
+          VENV_BIN=".venv/bin"
+          if [ -d ".venv/Scripts" ]; then VENV_BIN=".venv/Scripts"; fi
+          VIRTUAL_ENV="$PWD/.venv" "$VENV_BIN/maturin" develop
+          "$VENV_BIN/pytest" -v

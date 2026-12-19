@@ -174,7 +174,7 @@ def test_header_api_and_mutations():
     assert "MyFilt" in h2.filters
     assert list(h2.samples) == ["S1", "S2", "S3"]
     assert "NEWI" not in h.info  # copy is independent
-    assert any("custom=hello" in line for line in h2.records)
+    assert any("custom=hello" in str(line) for line in h2.records)
     assert "##fileformat=VCFv4.2" in str(h2)
 
 

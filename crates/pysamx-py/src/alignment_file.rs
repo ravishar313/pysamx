@@ -34,9 +34,9 @@ use samx_core::region::{IndexedReader, Region, find_index, parse as parse_region
 use crate::header::PyAlignmentHeader;
 use crate::segment::PyAlignedSegment;
 use crate::shared::{
-    PyHTSFile, PyStreamOwner, bam_to_disk_bytes, bam_to_record_buf, io_err, lock_no_reenter,
-    lock_no_reenter_detached, record_buf_to_bam, register_open_writer, sam_record_buf_to_bam,
-    unregister_open_writer,
+    PyCallableBool, PyHTSFile, PyStreamOwner, bam_to_disk_bytes, bam_to_record_buf, catch_index,
+    io_err, lock_no_reenter, lock_no_reenter_detached, record_buf_to_bam, register_open_writer,
+    sam_record_buf_to_bam, unregister_open_writer,
 };
 
 const CLOSED_ERR: &str = "I/O operation on closed file";
@@ -1795,9 +1795,11 @@ impl PyAlignmentFile {
                         threads: 0,
                         ..Default::default()
                     };
-                    IndexedReader::open_with_header(path, None, &opts, Some(&self.header))
-                        .ok()
-                        .map(|_| PathBuf::from(path))
+                    catch_index(|| {
+                        IndexedReader::open_with_header(path, None, &opts, Some(&self.header))
+                    })
+                    .ok()
+                    .map(|_| PathBuf::from(path))
                 }
                 _ => None,
             };
@@ -1828,8 +1830,14 @@ impl PyAlignmentFile {
                 let path = self.filename.as_deref().ok_or_else(|| {
                     PyValueError::new_err("index statistics require a file with an index")
                 })?;
-                let idx = load_bam_index(path, self.index_path.as_deref())
-                    .map_err(|_| PyValueError::new_err("no index available"))?;
+                let idx = catch_index(|| load_bam_index(path, self.index_path.as_deref()))
+                    .map_err(|e| {
+                        if e.kind() == io::ErrorKind::InvalidData {
+                            io_err(e)
+                        } else {
+                            PyValueError::new_err("no index available")
+                        }
+                    })?;
                 let mut rows = Vec::with_capacity(ref_names.len());
                 let idx_refs: Vec<_> = idx.reference_sequences().collect();
                 for (i, name) in ref_names.iter().enumerate() {
@@ -2072,7 +2080,7 @@ impl PyAlignmentFile {
             (StreamFormat::Bam, ResolvedFetch::Span { tid, beg, end })
                 if !path.starts_with("htsget://") =>
             {
-                let index = match load_bam_index(path, self.index_path.as_deref()) {
+                let index = match catch_index(|| load_bam_index(path, self.index_path.as_deref())) {
                     Ok(idx) => idx,
                     Err(e) if is_http && is_non_seekable_remote_err(&e) => {
                         return self.build_http_fallback_iterator(
@@ -2088,8 +2096,10 @@ impl PyAlignmentFile {
                         });
                     }
                 };
-                let chunks = query_chunks(index.as_ref(), tid as usize, beg as u64, end as u64)
-                    .map_err(io_err)?;
+                let chunks = catch_index(|| {
+                    query_chunks(index.as_ref(), tid as usize, beg as u64, end as u64)
+                })
+                .map_err(io_err)?;
                 let mut query = match RawBamQuery::new(path, extra_t, chunks, tid, beg, end) {
                     Ok(q) => q,
                     Err(e) if is_http && is_non_seekable_remote_err(&e) => {
@@ -2167,12 +2177,14 @@ impl PyAlignmentFile {
                     threads: extra_t,
                     ..Default::default()
                 };
-                let reader = match IndexedReader::open_with_header(
-                    path,
-                    self.index_path.as_deref(),
-                    &opts,
-                    Some(&self.header),
-                ) {
+                let reader = match catch_index(|| {
+                    IndexedReader::open_with_header(
+                        path,
+                        self.index_path.as_deref(),
+                        &opts,
+                        Some(&self.header),
+                    )
+                }) {
                     Ok(reader) => reader,
                     Err(e) if is_http && is_non_seekable_remote_err(&e) => {
                         return self.build_http_fallback_iterator(path, target);
@@ -2220,7 +2232,7 @@ impl PyAlignmentFile {
                 std::thread::Builder::new()
                     .name("pysamx-query".into())
                     .spawn(move || {
-                        let result = (|| -> io::Result<()> {
+                        let result = catch_index(|| -> io::Result<()> {
                             let mut reader = IndexedReader::open_with_header(
                                 &path,
                                 index.as_deref(),
@@ -2248,7 +2260,7 @@ impl PyAlignmentFile {
                                 }
                             }
                             Ok(())
-                        })();
+                        });
                         if let Err(error) = result {
                             let _ = sender.send(Err(error));
                         }
@@ -2719,8 +2731,8 @@ impl PyAlignmentFile {
     }
 
     #[getter]
-    fn is_open(&self) -> bool {
-        !self.is_closed()
+    fn is_open(&self) -> PyCallableBool {
+        PyCallableBool::new(!self.is_closed())
     }
 
     #[getter]

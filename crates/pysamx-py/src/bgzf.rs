@@ -433,11 +433,32 @@ fn write_gzi(data_path: &str, index_path: &str) -> io::Result<()> {
     output.write_all(&count.to_le_bytes())
 }
 
+fn finalize_bgzf_inner(
+    inner: &Mutex<Option<BgzfInner>>,
+    filename: &str,
+    index_path: Option<&str>,
+) -> io::Result<()> {
+    let mut state = {
+        let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.take()
+    };
+    if let Some(BgzfInner::Write { ref mut writer, .. }) = state
+        && let Some(w) = writer.take()
+    {
+        w.finish()?;
+        if let Some(index) = index_path {
+            write_gzi(filename, index)?;
+        }
+    }
+    Ok(())
+}
+
 #[pyclass(name = "BGZFile", module = "pysamx", subclass)]
 pub struct PyBGZFile {
     filename: String,
     index_path: Option<String>,
-    inner: Mutex<Option<BgzfInner>>,
+    inner: Arc<Mutex<Option<BgzfInner>>>,
+    writer_reg_id: AtomicU64,
 }
 
 impl Drop for PyBGZFile {
@@ -464,6 +485,7 @@ impl PyBGZFile {
         }
         let parsed = parse_mode(mode)?;
 
+        let is_write = matches!(parsed, BgzfMode::Write(_));
         let state = match parsed {
             BgzfMode::Read => {
                 if let Some(ref index) = index_path {
@@ -491,10 +513,25 @@ impl PyBGZFile {
             }
         };
 
+        let inner = Arc::new(Mutex::new(Some(state)));
+        let writer_reg_id = if is_write {
+            let weak = Arc::downgrade(&inner);
+            let fname = path.clone();
+            let idx = index_path.clone();
+            crate::shared::register_open_writer(Box::new(move |_py| {
+                if let Some(arc) = weak.upgrade() {
+                    let _ = finalize_bgzf_inner(&arc, &fname, idx.as_deref());
+                }
+            }))
+        } else {
+            0
+        };
+
         Ok(Self {
             filename: path,
             index_path,
-            inner: Mutex::new(Some(state)),
+            inner,
+            writer_reg_id: AtomicU64::new(writer_reg_id),
         })
     }
 
@@ -677,22 +714,9 @@ impl PyBGZFile {
     }
 
     fn close(&self) -> PyResult<()> {
-        let mut state = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.take()
-        };
-        if let Some(BgzfInner::Write { ref mut writer, .. }) = state
-            && let Some(w) = writer.take()
-        {
-            w.finish().map_err(io_err)?;
-            if let Some(ref index) = self.index_path {
-                write_gzi(&self.filename, index).map_err(io_err)?;
-            }
-        }
-        Ok(())
+        let reg_id = self.writer_reg_id.swap(0, Ordering::AcqRel);
+        crate::shared::unregister_open_writer(reg_id);
+        finalize_bgzf_inner(&self.inner, &self.filename, self.index_path.as_deref()).map_err(io_err)
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {

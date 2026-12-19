@@ -218,6 +218,7 @@ def cmd_platform_check(args: argparse.Namespace) -> int:
                 "tests/test_tabix.py",
                 "tests/test_variant_file.py",
                 "tests/test_v01_integration.py",
+                "tests/test_audit_regressions.py",
             ],
             cwd=REPO_ROOT,
             capture_output=True,
@@ -225,6 +226,7 @@ def cmd_platform_check(args: argparse.Namespace) -> int:
             check=False,
         )
         m = re.search(r"(\d+)\s+passed", probe.stdout)
+        m_skip = re.search(r"(\d+)\s+skipped", probe.stdout)
         gil_p = subprocess.run(
             [str(args.ft314_python), "-c", "import sys, pysamx; print(getattr(sys, '_is_gil_enabled', lambda: True)())"],
             capture_output=True,
@@ -233,7 +235,8 @@ def cmd_platform_check(args: argparse.Namespace) -> int:
         )
         gil_off = gil_p.returncode == 0 and gil_p.stdout.strip().endswith("False")
         if probe.returncode == 0 and m:
-            ft314_summary = f"{m.group(1)} passed (gil={'False' if gil_off else 'True'})"
+            skip_str = f", {m_skip.group(1)} skipped" if m_skip else ""
+            ft314_summary = f"{m.group(1)} passed{skip_str} (gil={'False' if gil_off else 'True'})"
         else:
             ft314_summary = "fail"
 

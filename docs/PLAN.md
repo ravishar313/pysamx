@@ -1,6 +1,9 @@
-# `pysamx` — Full Engineering, Testing & Benchmarking Plan
+# `pysamx` — Initial Engineering, Testing & Benchmarking Plan (Historical)
 
-**Goal:** Build **`pysamx`** (`/Users/ravi/Upsurge/pysamx`), a drop-in, memory-safe Rust + PyO3 replacement for **`pysam 0.24.x`** (`htslib 1.24/1.25` semantics) that installs via prebuilt wheels on **Windows, macOS, and Linux** (CPython `3.9–3.15` + free-threaded `3.13t`/`3.14t`), eliminates `htslib` build pain and C segfaults, and adds non-breaking Rust fast paths (pushed-down filters, zero-copy Arrow/NumPy, pickling, `BytesIO`, multi-region sweep).
+> [!NOTE]
+> This is the original pre-implementation planning document. For current `v0.1.0` capabilities, measured benchmarks, and API differences from `pysam 0.24.1`, see [README.md](../README.md) and [KNOWN_DIFFERENCES.md](../KNOWN_DIFFERENCES.md).
+
+**Goal:** Build **`pysamx`** (`/Users/ravi/Upsurge/pysamx`), a memory-safe Rust + PyO3 replacement for the core **`pysam 0.24.x`** API (`htslib 1.24/1.25` semantics) targeting **Windows, macOS, and Linux** (CPython `3.9–3.15` + free-threaded `3.13t`/`3.14t`), eliminating `htslib` build pain and C segfaults while adding non-breaking Rust fast paths (pushed-down filters, zero-copy Arrow/NumPy, pickling, `BytesIO`, multi-region sweep).
 
 > [!IMPORTANT]
 > **Dependency Prerequisite:** Building starts once remote I/O (`s3://`, `gs://`, `https://`) and remote `REF_PATH` land in `samx-core`. `pysamx` will **depend on `samx-core` directly** (never fork/copy its ~38.9k LOC), so cloud streaming, CRAM fixes, and performance wins flow straight into `pysamx`.

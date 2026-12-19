@@ -637,13 +637,14 @@ def test_no_memory_leak_soak(tmp_path: Path) -> None:
             f"Steady-state RSS grew {rss_growth / 1024**2:.2f} MiB"
         )
         snap_after = tracemalloc.take_snapshot()
-        # Only Python allocations attributed to the wrapper package are traced.
+        # Only Python allocations attributed to the imported pysamx package are traced.
         # Native/Rust allocations are checked by resident size above.
+        pkg_dir = Path(pysamx.__file__).resolve().parent.as_posix() + "/"
         py_growth = sum(
             diff.size_diff
             for diff in snap_after.compare_to(snap_before, "lineno")
             if any(
-                "/python/pysamx/" in frame.filename.replace("\\", "/")
+                frame.filename.replace("\\", "/").startswith(pkg_dir)
                 for frame in diff.traceback
             )
         )
