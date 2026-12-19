@@ -231,7 +231,7 @@ pub(crate) fn format_aux_sam(tag: &[u8; 2], v: &[u8]) -> PyResult<String> {
         }
         b'd' => {
             let dv = f64::from_le_bytes([v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]]);
-            format!("{t0}{t1}:f:{dv}")
+            format!("{t0}{t1}:d:{dv}")
         }
         b'Z' | b'H' => {
             let body = &v[1..];

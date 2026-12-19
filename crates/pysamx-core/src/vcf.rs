@@ -5,7 +5,8 @@
 //! record coordinate/INFO/FORMAT helpers, and `Send`-safe stream abstractions suitable for
 //! PyO3 `#[pymodule(gil_used = false)]`.
 
-use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+use std::borrow::Cow;
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use noodles::bgzf;
@@ -30,10 +31,7 @@ use noodles::vcf::variant::record_buf::{
 };
 use noodles::{bcf, vcf};
 
-use crate::io_bridge::{PrefixReader, SNIFF_BYTES, SeekableInput, bgzf_check_header};
-
-/// BCF magic prefix (`BCF\x02`).
-const BCF_MAGIC: &[u8; 3] = b"BCF";
+use crate::io_bridge::{PrefixReader, SeekableInput, bgzf_check_header};
 
 /// Variant stream container format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,73 +176,120 @@ pub fn parse_mode(mode: &str) -> io::Result<VariantOpenMode> {
 }
 
 /// Detect variant format from leading uncompressed or BGZF-compressed bytes.
-pub fn sniff_variant_format(head: &[u8]) -> VariantFormat {
-    if head.len() >= 4 && &head[..3] == BCF_MAGIC && head[3] == 2 {
-        return VariantFormat::BcfUncompressed;
+pub fn sniff_variant_format(head: &[u8]) -> io::Result<VariantFormat> {
+    if head.starts_with(b"BAM\x01") {
+        return Err(invalid_bam());
     }
-    if bgzf_check_header(head) == Some(true) {
-        let mut r = bgzf::io::Reader::new(Cursor::new(head));
-        let mut peek = [0u8; 4];
-        let mut got = 0;
-        while got < 4 {
-            match r.read(&mut peek[got..]) {
-                Ok(0) => break,
-                Ok(n) => got += n,
-                Err(_) => break,
-            }
-        }
-        if got >= 4 && &peek[..3] == BCF_MAGIC && peek[3] == 2 {
-            return VariantFormat::Bcf;
-        }
-        return VariantFormat::VcfGz;
+    if head.starts_with(b"BCF\x02") {
+        return Ok(VariantFormat::BcfUncompressed);
     }
     if head.starts_with(&[0x1f, 0x8b]) {
-        VariantFormat::VcfGz
-    } else {
-        VariantFormat::Vcf
-    }
-}
-
-/// Sniff variant format from a seekable reader and rewind back to its original offset.
-pub fn sniff_variant_reader<R: Read + Seek>(r: &mut R) -> io::Result<VariantFormat> {
-    let origin = r.stream_position()?;
-    let mut head = [0u8; SNIFF_BYTES];
-    let mut filled = 0usize;
-    while filled < head.len() {
-        match r.read(&mut head[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+        let mut peek = [0; 4];
+        let mut decoder = flate2::read::MultiGzDecoder::new(head);
+        let _ = decoder.read_exact(&mut peek);
+        if &peek == b"BAM\x01" {
+            return Err(invalid_bam());
         }
-    }
-    let slice = &head[..filled];
-    let fmt = if slice.len() >= 4 && &slice[..3] == BCF_MAGIC && slice[3] == 2 {
-        VariantFormat::BcfUncompressed
-    } else if bgzf_check_header(slice) == Some(true) {
-        r.seek(SeekFrom::Start(origin))?;
-        let mut bgzf_r = bgzf::io::Reader::new(&mut *r);
-        let mut peek = [0u8; 4];
-        let mut got = 0usize;
-        while got < 4 {
-            match bgzf_r.read(&mut peek[got..]) {
-                Ok(0) => break,
-                Ok(n) => got += n,
-                Err(_) => break,
-            }
-        }
-        if got >= 4 && &peek[..3] == BCF_MAGIC && peek[3] == 2 {
+        return Ok(if &peek == b"BCF\x02" {
             VariantFormat::Bcf
         } else {
             VariantFormat::VcfGz
+        });
+    }
+    Ok(VariantFormat::Vcf)
+}
+
+fn invalid_bam() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid VCF/BCF file (BAM magic detected)",
+    )
+}
+
+/// Sniff the decompressed magic and restore the original stream position, even on error.
+pub fn sniff_variant_reader<R: Read + Seek>(r: &mut R) -> io::Result<VariantFormat> {
+    let origin = r.stream_position()?;
+    let result = (|| {
+        let mut head = [0; 4];
+        let mut n = 0;
+        while n < head.len() {
+            match r.read(&mut head[n..]) {
+                Ok(0) => break,
+                Ok(count) => n += count,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
         }
-    } else if slice.starts_with(&[0x1f, 0x8b]) {
-        VariantFormat::VcfGz
-    } else {
-        VariantFormat::Vcf
-    };
+        if head[..n].starts_with(&[0x1f, 0x8b]) {
+            r.seek(SeekFrom::Start(origin))?;
+            let mut decoder = flate2::read::MultiGzDecoder::new(&mut *r);
+            let mut peek = [0; 4];
+            decoder.read_exact(&mut peek)?;
+            if &peek == b"BAM\x01" {
+                return Err(invalid_bam());
+            }
+            Ok(if &peek == b"BCF\x02" {
+                VariantFormat::Bcf
+            } else {
+                VariantFormat::VcfGz
+            })
+        } else {
+            sniff_variant_format(&head[..n])
+        }
+    })();
     r.seek(SeekFrom::Start(origin))?;
-    Ok(fmt)
+    result
+}
+
+/// Preserve invalid UTF-8 bytes while keeping valid UTF-8 on a borrowed fast path.
+pub fn decode_vcf_bytes_lossless(mut bytes: &[u8]) -> Cow<'_, str> {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(bytes.len());
+    loop {
+        match std::str::from_utf8(bytes) {
+            Ok(s) => {
+                out.push_str(s);
+                break;
+            }
+            Err(err) => {
+                let (valid, rest) = bytes.split_at(err.valid_up_to());
+                out.push_str(std::str::from_utf8(valid).expect("validated UTF-8 prefix"));
+                let n = err.error_len().unwrap_or(rest.len());
+                for &b in &rest[..n] {
+                    out.push(char::from_u32(0xe000 + u32::from(b)).unwrap());
+                }
+                bytes = &rest[n..];
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Restore bytes escaped by `decode_vcf_bytes_lossless`.
+pub fn encode_vcf_bytes_lossless(s: &str) -> Cow<'_, [u8]> {
+    if !s.chars().any(|c| (0xe080..=0xe0ff).contains(&(c as u32))) {
+        return Cow::Borrowed(s.as_bytes());
+    }
+    let mut out = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        if (0xe080..=0xe0ff).contains(&(c as u32)) {
+            out.push((c as u32 - 0xe000) as u8);
+        } else {
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn catch_bcf<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid BCF data",
+        ))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -934,6 +979,9 @@ pub fn format_record(header: &vcf::Header, rec: &RecordBuf) -> io::Result<String
 }
 
 fn format_float(f: f32) -> String {
+    if f.is_nan() {
+        return "nan".into();
+    }
     // htslib's VCF text conversion uses six significant digits (%g).
     if !f.is_finite() || f == 0.0 {
         return f.to_string();
@@ -1444,7 +1492,7 @@ fn parse_vcf_line_lenient(header: &vcf::Header, line: &str, rec: &mut RecordBuf)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     *rec.variant_start_mut() = Position::new(pos);
     set_record_id(rec, Some(cols[2]));
-    *rec.reference_bases_mut() = cols[3].to_ascii_uppercase();
+    *rec.reference_bases_mut() = cols[3].to_owned();
     set_record_alts(
         rec,
         Some(&cols[4].split(',').map(str::to_owned).collect::<Vec<_>>()),
@@ -1608,7 +1656,7 @@ fn read_next_vcf_record_buf<R: BufRead>(
         if reader.read_until(b'\n', &mut line)? == 0 {
             return Ok(false);
         }
-        let text = String::from_utf8_lossy(&line);
+        let text = decode_vcf_bytes_lossless(&line);
         if text.trim().is_empty() || text.starts_with('#') {
             continue;
         }
@@ -1618,38 +1666,159 @@ fn read_next_vcf_record_buf<R: BufRead>(
 }
 
 fn read_text_header<R: BufRead>(reader: &mut R) -> io::Result<vcf::Header> {
+    const HEADER_LIMIT: usize = 64 * 1024 * 1024;
+    const LINE_LIMIT: usize = 1024 * 1024;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid VCF header");
     let mut text = String::new();
+    let mut total = 0;
     loop {
-        let mut line = Vec::new();
-        if reader.read_until(b'\n', &mut line)? == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "missing VCF header",
-            ));
+        // Inspect the first byte before allocating or scanning a potentially binary line.
+        let first = reader.fill_buf()?.first().copied().ok_or_else(invalid)?;
+        if !matches!(first, b'#' | b'\r' | b'\n') {
+            return Err(invalid());
         }
-        let line = String::from_utf8_lossy(&line);
-        text.push_str(&line);
-        if line.starts_with("#CHROM") {
-            break;
+        let mut line = Vec::new();
+        let limit = LINE_LIMIT.min(HEADER_LIMIT - total);
+        let n = reader
+            .by_ref()
+            .take(limit as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        total += n;
+        if n == 0 || n > limit || line.contains(&0) {
+            return Err(invalid());
+        }
+        if line.iter().all(|b| matches!(b, b'\r' | b'\n')) {
+            continue;
+        }
+        if line[0] != b'#' {
+            return Err(invalid());
+        }
+        let last = line.starts_with(b"#CHROM\t");
+        text.push_str(&decode_vcf_bytes_lossless(&line));
+        if last {
+            return parse_header_str(&text);
         }
     }
-    parse_header_str(&text)
 }
 
 fn read_bcf_header<R: Read>(reader: &mut bcf::io::Reader<R>) -> io::Result<vcf::Header> {
-    let mut reader = reader.header_reader();
-    if reader.read_magic_number()? != *b"BCF" {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid BCF magic",
-        ));
+    catch_bcf(|| {
+        let mut reader = reader.header_reader();
+        if reader.read_magic_number()? != *b"BCF" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid BCF magic",
+            ));
+        }
+        reader.read_format_version()?;
+        let mut raw = reader.raw_vcf_header_reader()?;
+        let mut bytes = Vec::new();
+        raw.by_ref()
+            .take(64 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 64 * 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid BCF header",
+            ));
+        }
+        raw.discard_to_end()?;
+        parse_header_str(&decode_vcf_bytes_lossless(&bytes))
+    })
+}
+
+fn read_bcf_record<R: Read>(
+    reader: &mut bcf::io::Reader<R>,
+    header: &vcf::Header,
+    rec: &mut RecordBuf,
+) -> io::Result<bool> {
+    catch_bcf(|| {
+        let mut raw = bcf::Record::default();
+        if reader.read_record(&mut raw)? == 0 {
+            return Ok(false);
+        }
+        decode_bcf_record(header, &raw, rec)?;
+        Ok(true)
+    })
+}
+
+/// Decode raw BCF without noodles' strict duplicate/empty String-array checks.
+fn decode_bcf_record(
+    header: &vcf::Header,
+    raw: &bcf::Record,
+    rec: &mut RecordBuf,
+) -> io::Result<()> {
+    use vcf::variant::record::samples::Sample as _;
+    use vcf::variant::record::{
+        AlternateBases as _, Filters as _, Ids as _, Info as _, Samples as _,
+    };
+    *rec = RecordBuf::default();
+    *rec.reference_sequence_name_mut() = raw
+        .reference_sequence_name(header.string_maps())?
+        .to_owned();
+    *rec.variant_start_mut() = raw.variant_start().transpose()?;
+    *rec.ids_mut() = raw.ids().iter().map(str::to_owned).collect();
+    *rec.reference_bases_mut() =
+        decode_vcf_bytes_lossless(raw.reference_bases().as_ref()).into_owned();
+    for base in raw.alternate_bases().iter() {
+        rec.alternate_bases_mut()
+            .as_mut()
+            .push(base?.map(str::to_owned));
     }
-    reader.read_format_version()?;
-    let mut raw = reader.raw_vcf_header_reader()?;
-    let mut bytes = Vec::new();
-    raw.read_to_end(&mut bytes)?;
-    raw.discard_to_end()?;
-    parse_header_str(&String::from_utf8_lossy(&bytes))
+    *rec.quality_score_mut() = raw.quality_score()?;
+    for filter in raw.filters().iter(header) {
+        rec.filters_mut().as_mut().insert(filter?.to_owned());
+    }
+    let info = raw.info();
+    let bytes = info.as_ref();
+    let mut offset = 0;
+    for field in info.iter(header) {
+        let (key, value) = field?;
+        let (_, key_range) = bcf_typed_range(bytes, &mut offset)?;
+        offset = key_range.end;
+        let (ty, payload) = bcf_typed_range(bytes, &mut offset)?;
+        offset = payload.end;
+        let mut value = if ty == 7
+            && header
+                .infos()
+                .get(key)
+                .is_some_and(|m| m.ty() == InfoType::String)
+        {
+            let text = decode_vcf_bytes_lossless(&bytes[payload]);
+            parse_text_info(
+                &text,
+                InfoType::String,
+                info_value_is_single(header, key).unwrap_or(true),
+            )
+        } else {
+            value.map(TryInto::try_into).transpose()?
+        };
+        if value.is_none() && !info_value_is_single(header, key).unwrap_or(true) {
+            value = header.infos().get(key).and_then(|meta| match meta.ty() {
+                InfoType::Integer => Some(InfoValue::Array(InfoArray::Integer(vec![None]))),
+                InfoType::Float => Some(InfoValue::Array(InfoArray::Float(vec![None]))),
+                InfoType::Character => Some(InfoValue::Array(InfoArray::Character(vec![None]))),
+                _ => None,
+            });
+        }
+        rec.info_mut().insert(key.to_owned(), value);
+    }
+    let samples = raw.samples()?;
+    let keys = samples
+        .column_names(header)
+        .map(|v| v.map(str::to_owned))
+        .collect::<io::Result<SampleKeys>>()?;
+    let rows = samples
+        .iter()
+        .map(|sample| {
+            sample
+                .iter(header)
+                .map(|v| v.and_then(|(_, value)| value.map(TryInto::try_into).transpose()))
+                .collect::<io::Result<Vec<Option<SampleValue>>>>()
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    *rec.samples_mut() = Samples::new(keys, rows);
+    Ok(())
 }
 
 /// `Send`-safe VCF / VCF.gz / BCF / uncompressed-BCF sequential reader.
@@ -1658,6 +1827,7 @@ pub enum VariantReader {
     VcfGz(vcf::io::Reader<bgzf::io::Reader<SeekableInput>>),
     VcfGzip(BufReader<flate2::read::MultiGzDecoder<SeekableInput>>),
     BcfGz(bcf::io::Reader<bgzf::io::Reader<SeekableInput>>),
+    BcfGzip(bcf::io::Reader<BufReader<flate2::read::MultiGzDecoder<SeekableInput>>>),
     BcfPlain(bcf::io::Reader<BufReader<SeekableInput>>),
 }
 
@@ -1678,18 +1848,19 @@ impl VariantReader {
                 .read_to_end(&mut head)?;
         }
         let gzip = head.starts_with(&[0x1f, 0x8b]) && bgzf_check_header(&head) != Some(true);
-        let format = forced_format.unwrap_or_else(|| {
-            if gzip {
-                VariantFormat::VcfGz
-            } else {
-                sniff_variant_format(&head)
-            }
-        });
+        let mut format = forced_format.unwrap_or(sniff_variant_format(&head)?);
         if !origin.is_some_and(|pos| input.seek(SeekFrom::Start(pos)).is_ok()) {
             input = SeekableInput::Prefixed(Box::new(PrefixReader::new(head, input)));
         }
         let mut reader = if gzip {
-            Self::VcfGzip(BufReader::new(flate2::read::MultiGzDecoder::new(input)))
+            let mut decoded = BufReader::new(flate2::read::MultiGzDecoder::new(input));
+            let detected = sniff_variant_format(decoded.fill_buf()?)?;
+            if detected.is_bcf() {
+                format = VariantFormat::Bcf;
+                Self::BcfGzip(bcf::io::Reader::from(decoded))
+            } else {
+                Self::VcfGzip(decoded)
+            }
         } else {
             match format {
                 VariantFormat::Vcf => Self::VcfPlain(vcf::io::Reader::new(BufReader::new(input))),
@@ -1713,7 +1884,7 @@ impl VariantReader {
         match self {
             Self::VcfPlain(_) => VariantFormat::Vcf,
             Self::VcfGz(_) | Self::VcfGzip(_) => VariantFormat::VcfGz,
-            Self::BcfGz(_) => VariantFormat::Bcf,
+            Self::BcfGz(_) | Self::BcfGzip(_) => VariantFormat::Bcf,
             Self::BcfPlain(_) => VariantFormat::BcfUncompressed,
         }
     }
@@ -1724,6 +1895,7 @@ impl VariantReader {
             Self::VcfGz(r) => read_text_header(r.get_mut()),
             Self::VcfGzip(r) => read_text_header(r),
             Self::BcfGz(r) => read_bcf_header(r),
+            Self::BcfGzip(r) => read_bcf_header(r),
             Self::BcfPlain(r) => read_bcf_header(r),
         }
     }
@@ -1734,8 +1906,9 @@ impl VariantReader {
             Self::VcfPlain(r) => read_next_vcf_record_buf(r.get_mut(), header, rec),
             Self::VcfGzip(r) => read_next_vcf_record_buf(r, header, rec),
             Self::VcfGz(r) => read_next_vcf_record_buf(r.get_mut(), header, rec),
-            Self::BcfGz(r) => Ok(r.read_record_buf(header, rec)? > 0),
-            Self::BcfPlain(r) => Ok(r.read_record_buf(header, rec)? > 0),
+            Self::BcfGz(r) => read_bcf_record(r, header, rec),
+            Self::BcfGzip(r) => read_bcf_record(r, header, rec),
+            Self::BcfPlain(r) => read_bcf_record(r, header, rec),
         }
     }
 
@@ -1743,7 +1916,7 @@ impl VariantReader {
     pub fn tell(&mut self) -> io::Result<u64> {
         match self {
             Self::VcfPlain(r) => r.get_mut().stream_position(),
-            Self::VcfGzip(_) => Err(io::Error::new(
+            Self::VcfGzip(_) | Self::BcfGzip(_) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "ordinary gzip is not seekable",
             )),
@@ -1757,7 +1930,7 @@ impl VariantReader {
     pub fn seek(&mut self, pos: u64) -> io::Result<u64> {
         match self {
             Self::VcfPlain(r) => r.get_mut().seek(SeekFrom::Start(pos)),
-            Self::VcfGzip(_) => Err(io::Error::new(
+            Self::VcfGzip(_) | Self::BcfGzip(_) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "ordinary gzip is not seekable",
             )),
@@ -1845,8 +2018,17 @@ pub fn query_indexed_file(
     start: Option<i64>,
     stop: Option<i64>,
 ) -> io::Result<IndexedVariantQuery> {
-    let region = make_noodles_region(contig, start, stop)?;
     let query = |idx: &dyn BinningIndex| -> io::Result<Vec<_>> {
+        let bits = u32::from(idx.min_shift()) + 3 * u32::from(idx.depth());
+        let max = 1usize
+            .checked_shl(bits)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(1)
+            .min(i64::MAX as usize) as i64;
+        if start.unwrap_or(0) >= max {
+            return Ok(Vec::new());
+        }
+        let region = make_noodles_region(contig, start, Some(stop.unwrap_or(max).min(max)))?;
         let id = idx
             .header()
             .and_then(|h| h.reference_sequence_names().get_index_of(contig.as_bytes()))
@@ -1910,6 +2092,114 @@ enum VariantWriterInner {
     BcfPlain(bcf::io::Writer<Box<dyn Write + Send>>),
 }
 
+/// Encode through noodles, repairing only the REF payload it normalizes internally.
+fn write_bcf_record<W: Write>(
+    writer: &mut bcf::io::Writer<W>,
+    header: &vcf::Header,
+    rec: &RecordBuf,
+) -> io::Result<()> {
+    let needs_ref = rec
+        .reference_bases()
+        .bytes()
+        .any(|b| !b"ACGTN".contains(&b));
+    let needs_info = rec.info().as_ref().values().any(|v| matches!(v, Some(InfoValue::Array(InfoArray::String(v))) if v.iter().any(|s| s.as_deref() == Some(""))));
+    if !needs_ref && !needs_info {
+        return writer.write_variant_record(header, rec);
+    }
+    let mut tmp = rec.clone();
+    if needs_ref {
+        *tmp.reference_bases_mut() = "A".repeat(rec.reference_bases().len());
+    }
+    if needs_info {
+        for v in tmp.info_mut().as_mut().values_mut() {
+            if let Some(InfoValue::Array(InfoArray::String(values))) = v {
+                let joined = values
+                    .iter()
+                    .map(|s| s.as_deref().unwrap_or("."))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                *v = Some(InfoValue::String(joined));
+            }
+        }
+    }
+    let mut encoder = bcf::io::Writer::from(Vec::new());
+    // noodles caches string maps in the writer only when writing its header.
+    encoder.write_header(header)?;
+    encoder.get_mut().clear();
+    encoder.write_variant_record(header, &tmp)?;
+    let mut encoded = encoder.into_inner();
+    if needs_ref {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid encoded BCF REF");
+        let mut offset = 32;
+        let id = bcf_string_range(&encoded, &mut offset)?;
+        offset = id.end;
+        let reference = bcf_string_range(&encoded, &mut offset)?;
+        if reference.len() != rec.reference_bases().len() {
+            return Err(invalid());
+        }
+        encoded[reference].copy_from_slice(rec.reference_bases().as_bytes());
+    }
+    writer.get_mut().write_all(&encoded)
+}
+
+/// Locate one BCF typed string, including an extended-length integer descriptor.
+fn bcf_string_range(bytes: &[u8], offset: &mut usize) -> io::Result<std::ops::Range<usize>> {
+    let (ty, range) = bcf_typed_range(bytes, offset)?;
+    if ty != 7 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid BCF typed string",
+        ));
+    }
+    Ok(range)
+}
+
+fn bcf_typed_range(bytes: &[u8], offset: &mut usize) -> io::Result<(u8, std::ops::Range<usize>)> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid BCF typed value");
+    let descriptor = *bytes.get(*offset).ok_or_else(invalid)?;
+    *offset += 1;
+    let ty = descriptor & 15;
+    let width = match ty {
+        0 => 0,
+        1 | 7 => 1,
+        2 => 2,
+        3 | 5 => 4,
+        _ => return Err(invalid()),
+    };
+    let mut len = usize::from(descriptor >> 4);
+    if len == 15 {
+        let d = *bytes.get(*offset).ok_or_else(invalid)?;
+        *offset += 1;
+        if d >> 4 != 1 {
+            return Err(invalid());
+        }
+        let width = match d & 15 {
+            1 => 1,
+            2 => 2,
+            3 => 4,
+            _ => return Err(invalid()),
+        };
+        let end = offset.checked_add(width).ok_or_else(invalid)?;
+        let src = bytes.get(*offset..end).ok_or_else(invalid)?;
+        if src.last().is_some_and(|b| b & 0x80 != 0) {
+            return Err(invalid());
+        }
+        len = src
+            .iter()
+            .enumerate()
+            .map(|(i, b)| usize::from(*b) << (8 * i))
+            .sum();
+        *offset = end;
+    }
+    let end = offset
+        .checked_add(len.checked_mul(width).ok_or_else(invalid)?)
+        .ok_or_else(invalid)?;
+    if end > bytes.len() {
+        return Err(invalid());
+    }
+    Ok((ty, *offset..end))
+}
+
 fn build_bgzf_writer(
     sink: Box<dyn Write + Send>,
     level: Option<u8>,
@@ -1962,6 +2252,17 @@ impl VariantWriter {
         Ok((writer, h))
     }
 
+    /// Keep a deferred header synchronized with the Python header until the first record.
+    pub fn set_deferred_header(&mut self, header: &vcf::Header) {
+        if !self.header_written {
+            self.header = header.clone();
+        }
+    }
+
+    pub fn header_written(&self) -> bool {
+        self.header_written
+    }
+
     pub fn format(&self) -> VariantFormat {
         match &self.inner {
             VariantWriterInner::VcfPlain(_) => VariantFormat::Vcf,
@@ -1974,12 +2275,12 @@ impl VariantWriter {
     fn write_header(&mut self, header: &vcf::Header) -> io::Result<()> {
         self.header_written = true;
         match &mut self.inner {
-            VariantWriterInner::VcfPlain(w) => {
-                w.get_mut().write_all(format_header(header)?.as_bytes())
-            }
-            VariantWriterInner::VcfGz(w) => {
-                w.get_mut().write_all(format_header(header)?.as_bytes())
-            }
+            VariantWriterInner::VcfPlain(w) => w
+                .get_mut()
+                .write_all(&encode_vcf_bytes_lossless(&format_header(header)?)),
+            VariantWriterInner::VcfGz(w) => w
+                .get_mut()
+                .write_all(&encode_vcf_bytes_lossless(&format_header(header)?)),
             VariantWriterInner::BcfGz(w) => {
                 let mut h = header.clone();
                 h.other_records_mut().shift_remove(HEADER_ORDER);
@@ -2026,12 +2327,12 @@ impl VariantWriter {
         match &mut self.inner {
             VariantWriterInner::VcfPlain(w) => w
                 .get_mut()
-                .write_all(format_record(header, rec)?.as_bytes()),
+                .write_all(&encode_vcf_bytes_lossless(&format_record(header, rec)?)),
             VariantWriterInner::VcfGz(w) => w
                 .get_mut()
-                .write_all(format_record(header, rec)?.as_bytes()),
-            VariantWriterInner::BcfGz(w) => w.write_variant_record(header, rec),
-            VariantWriterInner::BcfPlain(w) => w.write_variant_record(header, rec),
+                .write_all(&encode_vcf_bytes_lossless(&format_record(header, rec)?)),
+            VariantWriterInner::BcfGz(w) => write_bcf_record(w, header, rec),
+            VariantWriterInner::BcfPlain(w) => write_bcf_record(w, header, rec),
         }
     }
 
@@ -2092,6 +2393,82 @@ pub fn parse_file_format_str(s: &str) -> io::Result<vcf::header::FileFormat> {
 #[cfg(test)]
 mod vcf_regressions {
     use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn lossless_vcf_codec_preserves_utf8_and_invalid_runs() {
+        let valid = "NOTE=Mün";
+        assert!(matches!(
+            decode_vcf_bytes_lossless(valid.as_bytes()),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(encode_vcf_bytes_lossless(valid), Cow::Borrowed(_)));
+        for raw in [
+            b"NOTE=M\xfcn".as_slice(),
+            b"UTF8=\xc3\xbc;BAD=\xff\xe2\x82;END=x",
+        ] {
+            let decoded = decode_vcf_bytes_lossless(raw);
+            assert_eq!(encode_vcf_bytes_lossless(&decoded).as_ref(), raw);
+        }
+    }
+
+    #[test]
+    fn text_header_rejects_binary_before_reading_the_line() {
+        let mut reader = Cursor::new(vec![b'A'; 2 * 1024 * 1024]);
+        assert_eq!(
+            read_text_header(&mut reader).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(reader.position(), 0);
+        let mut reader = Cursor::new(b"##fileformat=VCFv4.2\n##source=bad\0\n#CHROM\tPOS\n");
+        assert_eq!(
+            read_text_header(&mut reader).unwrap_err().to_string(),
+            "invalid VCF header"
+        );
+        let mut line = vec![b'#'; 2 * 1024 * 1024];
+        line.push(b'\n');
+        let mut reader = Cursor::new(line);
+        assert!(read_text_header(&mut reader).is_err());
+        assert_eq!(reader.position(), 1024 * 1024 + 1);
+    }
+
+    #[test]
+    fn bcf_reference_and_empty_string_elements_roundtrip() -> io::Result<()> {
+        let mut header = parse_header_str(concat!(
+            "##fileformat=VCFv4.2\n##contig=<ID=chr1>\n",
+            "##INFO=<ID=CSQ,Number=.,Type=String,Description=\"Consequences\">\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        ))?;
+        sync_string_maps(&mut header)?;
+        for reference in [
+            "R",
+            "M",
+            "acgt",
+            "ACGTN",
+            "WMRDHVSYBKwmrdhvsybk",
+            "acgtacgtacgtacgtacgtacgt",
+        ] {
+            let mut rec = RecordBuf::default();
+            parse_vcf_line_lenient(
+                &header,
+                &format!("chr1\t1\tlong_variant_identifier\t{reference}\tA\t.\tPASS\tCSQ=a,b,,c\n"),
+                &mut rec,
+            )?;
+            let mut writer = bcf::io::Writer::from(Vec::new());
+            writer.write_header(&header)?;
+            writer.get_mut().clear();
+            write_bcf_record(&mut writer, &header, &rec)?;
+            let mut reader = bcf::io::Reader::from(Cursor::new(writer.into_inner()));
+            let mut decoded = RecordBuf::default();
+            assert!(read_bcf_record(&mut reader, &header, &mut decoded)?);
+            assert_eq!(decoded.reference_bases(), reference);
+            assert_eq!(
+                format_record(&header, &decoded)?,
+                format_record(&header, &rec)?
+            );
+        }
+        Ok(())
+    }
 
     fn text_header() -> vcf::Header {
         parse_header_str(concat!(
@@ -2180,7 +2557,10 @@ mod vcf_regressions {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(text.as_bytes()).unwrap();
         let compressed = encoder.finish().unwrap();
-        assert_eq!(sniff_variant_format(&compressed), VariantFormat::VcfGz);
+        assert_eq!(
+            sniff_variant_format(&compressed).unwrap(),
+            VariantFormat::VcfGz
+        );
         for bytes in [text.into_bytes(), compressed] {
             let input = SeekableInput::Custom(Box::new(ForwardOnly(Cursor::new(bytes))));
             let (mut reader, header, _, _) = VariantReader::open(input, None).unwrap();

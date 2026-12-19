@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use flate2::read::MultiGzDecoder;
 use flate2::{Decompress, FlushDecompress};
-use pyo3::exceptions::{PyOSError, PyValueError};
+use pyo3::exceptions::{PyAttributeError, PyOSError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes};
 use samx_core::bgzf_out::{BLOCK_SIZE, BgzfWriter};
@@ -501,6 +501,48 @@ impl PyBGZFile {
     #[getter]
     fn filename(&self) -> &str {
         &self.filename
+    }
+
+    #[getter]
+    fn name<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, self.filename.as_bytes())
+    }
+
+    fn readable(&self) -> PyResult<bool> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.as_ref() {
+            None => Err(PyValueError::new_err("readable() on closed BGZFile object")),
+            Some(state) => Ok(matches!(state, BgzfInner::Read { .. })),
+        }
+    }
+
+    fn writable(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        matches!(guard.as_ref(), Some(BgzfInner::Write { .. }))
+    }
+
+    fn seekable(&self) -> bool {
+        true
+    }
+
+    fn rewind(&self) -> PyResult<()> {
+        self.seek(0, 0).map(|_| ())
+    }
+
+    fn fileno(&self) -> PyResult<i32> {
+        Err(PyAttributeError::new_err("fileno"))
+    }
+
+    #[pyo3(signature = (size=-1))]
+    fn read1<'py>(&self, py: Python<'py>, size: i64) -> PyResult<Bound<'py, PyBytes>> {
+        self.read(
+            py,
+            if size < 0 {
+                MAX_BLOCK_SIZE as i64
+            } else {
+                size
+            },
+        )
     }
 
     #[getter]

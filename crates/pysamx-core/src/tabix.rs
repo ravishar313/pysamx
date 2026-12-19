@@ -767,6 +767,22 @@ impl LoadedIndex {
         tid: usize,
         interval: noodles::core::region::Interval,
     ) -> io::Result<Vec<Chunk>> {
+        // noodles 0.64 accepts inclusive positions through 2^(min_shift +
+        // 3*depth). Clamp only the index lookup, keeping the user's end in
+        // TabixRecordIter for exact record-level overlap filtering.
+        let shift = match self {
+            Self::Tbi(_) => 29,
+            Self::Csi(i) => u32::from(i.min_shift()) + 3 * u32::from(i.depth()),
+        };
+        let max = 1usize.checked_shl(shift).unwrap_or(usize::MAX);
+        let start = interval.start().unwrap_or(Position::MIN);
+        if usize::from(start) > max {
+            return Ok(Vec::new());
+        }
+        let end = interval.end().map(usize::from).unwrap_or(max).min(max);
+        let end =
+            Position::try_from(end).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let interval = noodles::core::region::Interval::from(start..=end);
         match self {
             Self::Tbi(i) => i.query(tid, interval),
             Self::Csi(i) => i.query(tid, interval),
@@ -777,6 +793,7 @@ impl LoadedIndex {
 /// Core Send+Sync handle for an indexed Tabix file (`.tbi` or `.csi`).
 pub struct TabixHandle {
     path: String,
+    index_path: String,
     meta: TabixMeta,
     contigs: Vec<String>,
     contig_ids: HashMap<String, usize>,
@@ -904,6 +921,7 @@ impl TabixHandle {
 
         Ok(Self {
             path: path_str,
+            index_path: index_display,
             meta,
             contigs,
             contig_ids,
@@ -914,6 +932,10 @@ impl TabixHandle {
 
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    pub fn index_path(&self) -> &str {
+        &self.index_path
     }
 
     pub fn meta(&self) -> &TabixMeta {
@@ -1051,6 +1073,7 @@ impl TabixHandle {
             let reader = bgzf::io::Reader::new(open_input(&self.path)?);
             return Ok(TabixRecordIter {
                 reader,
+                eof_position: None,
                 meta: self.meta.clone(),
                 mode: IterMode::FullScan { lineno: 0 },
                 buf: Vec::with_capacity(1024),
@@ -1091,6 +1114,7 @@ impl TabixHandle {
         if end == Some(s) {
             return Ok(TabixRecordIter {
                 reader,
+                eof_position: None,
                 meta: self.meta.clone(),
                 mode: IterMode::Done,
                 buf: Vec::new(),
@@ -1098,12 +1122,15 @@ impl TabixHandle {
         }
 
         // Convert 0-based half-open [s, end) to 1-based inclusive noodles Interval.
-        let s1 = usize::try_from(s + 1).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("start out of range ({s})"),
-            )
-        })?;
+        let s1 = usize::try_from(s)
+            .ok()
+            .and_then(|s| s.checked_add(1))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("start out of range ({s})"),
+                )
+            })?;
         let lo = Position::try_from(s1)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         let interval = match end {
@@ -1125,6 +1152,7 @@ impl TabixHandle {
 
         Ok(TabixRecordIter {
             reader,
+            eof_position: None,
             meta: self.meta.clone(),
             mode: IterMode::Region {
                 target_contig: contig.as_bytes().to_vec(),
@@ -1157,12 +1185,57 @@ enum IterMode {
 /// Streaming line iterator over a `TabixHandle`.
 pub struct TabixRecordIter {
     reader: bgzf::io::Reader<SeekableInput>,
+    eof_position: Option<u64>,
     meta: TabixMeta,
     mode: IterMode,
     buf: Vec<u8>,
 }
 
+// Retain the position immediately before an empty BGZF EOF block. htslib's
+// tell() reports that offset, whereas noodles advances past the EOF marker.
+fn read_tabix_line(
+    reader: &mut bgzf::io::Reader<SeekableInput>,
+    buf: &mut Vec<u8>,
+    eof_position: &mut Option<u64>,
+) -> io::Result<usize> {
+    if eof_position.is_some() {
+        return Ok(0);
+    }
+    let initial_len = buf.len();
+    loop {
+        let before = u64::from(reader.virtual_position());
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            *eof_position = Some(before);
+            break;
+        }
+        let newline = memchr::memchr(b'\n', available);
+        let n = newline.map_or(available.len(), |i| i + 1);
+        buf.extend_from_slice(&available[..n]);
+        reader.consume(n);
+        if newline.is_some() {
+            break;
+        }
+    }
+    Ok(buf.len() - initial_len)
+}
+
 impl TabixRecordIter {
+    /// Current BGZF virtual offset, including the position after exhaustion.
+    pub fn tell(&self) -> u64 {
+        self.eof_position
+            .unwrap_or_else(|| u64::from(self.reader.virtual_position()))
+    }
+
+    /// Resume an unfiltered scan at a BGZF virtual offset.
+    pub fn seek(&mut self, offset: u64) -> io::Result<()> {
+        self.reader.seek(bgzf::VirtualPosition::from(offset))?;
+        self.mode = IterMode::FullScan { lineno: 0 };
+        self.eof_position = None;
+        self.buf.clear();
+        Ok(())
+    }
+
     /// Advance to the next record line (without trailing `\r\n`).
     pub fn next_line(&mut self) -> io::Result<Option<Vec<u8>>> {
         loop {
@@ -1170,7 +1243,8 @@ impl TabixRecordIter {
                 IterMode::Done => return Ok(None),
                 IterMode::FullScan { lineno } => {
                     self.buf.clear();
-                    let n = self.reader.read_until(b'\n', &mut self.buf)?;
+                    let n =
+                        read_tabix_line(&mut self.reader, &mut self.buf, &mut self.eof_position)?;
                     if n == 0 {
                         self.mode = IterMode::Done;
                         return Ok(None);
@@ -1209,7 +1283,8 @@ impl TabixRecordIter {
                         continue;
                     }
                     self.buf.clear();
-                    let n = self.reader.read_until(b'\n', &mut self.buf)?;
+                    let n =
+                        read_tabix_line(&mut self.reader, &mut self.buf, &mut self.eof_position)?;
                     if n == 0 {
                         *chunk_idx += 1;
                         *seeked = false;

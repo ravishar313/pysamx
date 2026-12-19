@@ -6,11 +6,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::alignment_file::PyAlignmentFile;
 use noodles::csi::BinningIndex;
 use pyo3::exceptions::{PyFileNotFoundError, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
 use pyo3::types::{PyList, PyString};
+use pyo3::{PyTraverseError, PyVisit};
 use samx_core::faidx::Faidx;
 use samx_core::faidx::index::Format as FaFormat;
 use samx_core::header::Header;
@@ -1112,6 +1114,7 @@ impl PileupState {
 /// Iterator yielding `PileupColumn` objects (`pysam.IteratorColumn`).
 #[pyclass(name = "IteratorColumn", module = "pysamx")]
 pub struct PyIteratorColumn {
+    pub(crate) owner: Option<Py<PyAlignmentFile>>,
     state: Arc<Mutex<Option<PileupState>>>,
     has_reference: bool,
     /// Release the GIL per column only for slow/blocking paths (remote I/O or BAQ).
@@ -1131,11 +1134,38 @@ impl Drop for PyIteratorColumn {
 
 #[pymethods]
 impl PyIteratorColumn {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Some(owner) = &self.owner {
+            visit.call(owner)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self, py: Python<'_>) {
+        let mut guard = self
+            .state
+            .lock_py_attached(py)
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_mut() {
+            state.finalize_all();
+        }
+        *guard = None;
+        drop(guard);
+        self.owner = None;
+    }
+
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
 
     fn __next__(&self, py: Python<'_>) -> PyResult<Option<PyPileupColumn>> {
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.borrow(py).is_closed())
+        {
+            return Err(PyValueError::new_err("I/O operation on closed file"));
+        }
         let step = |mut guard: std::sync::MutexGuard<'_, Option<PileupState>>| {
             let weak = Arc::downgrade(&self.state);
             let Some(state) = guard.as_mut() else {
@@ -1498,6 +1528,7 @@ fn open_pileup_impl(
             None => None,
             Some(Err(())) => {
                 return Ok(PyIteratorColumn {
+                    owner: None,
                     state: Arc::new(Mutex::new(None)),
                     has_reference: use_ref,
                     release_gil: false,
@@ -1575,6 +1606,7 @@ fn open_pileup_impl(
             None => None,
             Some(Err(())) => {
                 return Ok(PyIteratorColumn {
+                    owner: None,
                     state: Arc::new(Mutex::new(None)),
                     has_reference: use_ref,
                     release_gil: false,
@@ -1623,6 +1655,7 @@ fn open_pileup_impl(
     let empty_ref_name = Arc::<str>::from("");
 
     Ok(PyIteratorColumn {
+        owner: None,
         state: Arc::new(Mutex::new(Some(PileupState {
             source,
             plp,

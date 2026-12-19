@@ -1,6 +1,8 @@
-"""pysamx: Fast, memory-safe Rust/PyO3 drop-in replacement for pysam built on samx-core."""
+"""Fast, memory-safe Rust/PyO3 replacement for pysam built on samx-core."""
 
 from __future__ import annotations
+
+import atexit as _atexit
 
 from pysamx import _pysamx
 from pysamx._cli import (
@@ -28,6 +30,8 @@ from pysamx._compat import (
     tabix_iterator,
 )
 from pysamx._shim import install_as_pysam, uninstall_as_pysam
+
+_atexit.register(_pysamx._flush_open_writers)
 
 __version__: str = _pysamx.version()
 __samtools_version__: str = _pysamx.samtools_version()
@@ -99,7 +103,7 @@ VariantRecordSamples = _pysamx.VariantRecordSamples
 
 # Standard pysam legacy aliases
 AlignedRead = AlignedSegment
-HTSFile = AlignmentFile
+HTSFile = _pysamx.HTSFile
 Samfile = AlignmentFile
 Fastafile = FastaFile
 FastqFile = FastxFile

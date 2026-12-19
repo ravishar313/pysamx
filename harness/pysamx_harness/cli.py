@@ -49,12 +49,22 @@ def run_in_oracle(
         "-c",
         script,
     ]
+    upstream = Path("/data/shared/pysamx-env/upstream-pysam-0.24.1/tests/cbcf_data")
+    if upstream.is_dir():
+        cmd[3:3] = [
+            "-v",
+            f"{upstream}:/upstream-cbcf:ro",
+            "-e",
+            "PYSAMX_UPSTREAM_VCF=/upstream-cbcf",
+        ]
     env = None
     if native_pysam is not None:
         env = os.environ.copy()
         env.update(
             PYSAMX_TARGET="pysam", PYSAMX_DATA=str(REPO_ROOT / "tests/data/small")
         )
+        if upstream.is_dir():
+            env["PYSAMX_UPSTREAM_VCF"] = str(upstream)
         # Docker probes use fixed mount points, including literal /work paths.
         # Resolve those paths before executing the identical probe natively.
         script = script.replace("/repo/", REPO_ROOT.as_posix() + "/")
@@ -83,6 +93,9 @@ def run_in_pysamx(script: str, workdir: Path) -> dict[str, Any]:
     env = os.environ.copy()
     env["PYSAMX_TARGET"] = "pysamx"
     env["PYSAMX_DATA"] = str(REPO_ROOT / "tests" / "data" / "small")
+    upstream = Path("/data/shared/pysamx-env/upstream-pysam-0.24.1/tests/cbcf_data")
+    if upstream.is_dir():
+        env["PYSAMX_UPSTREAM_VCF"] = str(upstream)
     proc = subprocess.run(
         [sys.executable, "-c", script],
         cwd=str(workdir),
@@ -127,12 +140,28 @@ def run_diff_file(
         actual = run_in_pysamx(runner_snippet, Path(td_local))
 
     if expected == actual:
+        for label in ("summary", "corpus_summary"):
+            if label in actual:
+                print(
+                    f"{case_path.stem} {label}: {json.dumps(actual[label], sort_keys=True)}"
+                )
         return True, f"PASS {case_path.relative_to(REPO_ROOT)}"
-    return (
-        False,
+
+    def differences(left: Any, right: Any, path: str = "") -> list[str]:
+        if left == right:
+            return []
+        if isinstance(left, dict) and isinstance(right, dict):
+            rows = []
+            for key in sorted(left.keys() | right.keys()):
+                rows.extend(differences(left.get(key), right.get(key), f"{path}/{key}"))
+                if len(rows) >= 20:
+                    break
+            return rows[:20]
+        return [f"  {path}: pysam={str(left)[:180]!r}; pysamx={str(right)[:180]!r}"]
+
+    return False, (
         f"FAIL {case_path.relative_to(REPO_ROOT)}\n"
-        f"  expected (pysam):  {json.dumps(expected, sort_keys=True)[:1000]}\n"
-        f"  actual   (pysamx): {json.dumps(actual, sort_keys=True)[:1000]}",
+        + "\n".join(differences(expected, actual))
     )
 
 
@@ -146,7 +175,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     diff_dir = REPO_ROOT / "tests" / "diff"
     cases = sorted(diff_dir.glob("**/diff_*.py"))
     if args.pattern:
-        cases = [c for c in cases if args.pattern in str(c)]
+        cases = [c for c in cases if any(pattern in str(c) for pattern in args.pattern)]
     if not cases:
         print("No differential cases found under tests/diff/", file=sys.stderr)
         return 1
@@ -164,138 +193,130 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_cross_read(args: argparse.Namespace) -> int:
-    """Bidirectional cross-read verification: pysamx-written BAM/SAM/CRAM/BGZ read by Docker pysam 0.24.1 and vice versa."""
-    import pysamx
-
-    src_bam = REPO_ROOT / "tests" / "data" / "small" / "mpileup" / "small.bam"
-    ref_fa = REPO_ROOT / "tests" / "data" / "small" / "mpileup" / "mpileup.ref.fa"
-    with tempfile.TemporaryDirectory(prefix="pysamx_xread_") as td:
-        os.chmod(td, 0o777)
-        td_path = Path(td)
-        out_bam = td_path / "from_pysamx.bam"
-        out_sam = td_path / "from_pysamx.sam"
-        out_cram = td_path / "from_pysamx.cram"
-        out_bgz = td_path / "from_pysamx.bgz"
-
-        # 1. Write BAM, SAM, CRAM, BGZ with pysamx (modifying tags on each read)
-        records_expected = []
-        with pysamx.AlignmentFile(src_bam, "rb") as src:
-            hdr = src.header
-            with (
-                pysamx.AlignmentFile(out_bam, "wb", header=hdr) as wb,
-                pysamx.AlignmentFile(out_sam, "w", header=hdr) as ws,
-                pysamx.AlignmentFile(
-                    out_cram, "wc", header=hdr, reference_filename=ref_fa
-                ) as wc,
-            ):
-                for idx, read in enumerate(src):
-                    r = read.copy()
-                    r.set_tag("XI", idx)
-                    r.set_tag("XS", f"read_{idx}")
-                    wb.write(r)
-                    ws.write(r)
-                    wc.write(r)
-                    records_expected.append(
-                        [
-                            r.query_name,
-                            r.flag,
-                            r.reference_id,
-                            r.reference_start,
-                            r.mapping_quality,
-                            r.cigarstring,
-                            r.query_sequence,
-                            list(r.query_qualities)
-                            if r.query_qualities is not None
-                            else None,
-                            r.get_tag("XI"),
-                            r.get_tag("XS"),
-                        ]
-                    )
-        with pysamx.BGZFile(out_bgz, "wb") as bgz:
-            bgz.write(b"line1\nline2\nline3\n")
-
-        # 2. Read all 4 pysamx-written files inside Docker pysam 0.24.1 AND write back from pysam 0.24.1
-        oracle_script = """
-import json, pysam
+    """Write and cross-read every format and its indexes in both directions."""
+    # Both engines execute the same writer and reader. Expected records come
+    # from the input before writing, so a shared roundtrip loss cannot pass.
+    script = r"""
+import json, os
+from contextlib import ExitStack
 from pathlib import Path
+if os.environ['PYSAMX_TARGET'] == 'pysamx':
+    import pysamx as mod
+else:
+    import pysam as mod
+root = Path('/work/')
+ref = '/repo/tests/data/small/mpileup/mpileup.ref.fa'
+src_bam = '/repo/tests/data/small/mpileup/small.bam'
+prefix = root / PREFIX
 
-ref = Path('/repo/tests/data/small/mpileup/mpileup.ref.fa')
-def dump(path, mode, **kw):
-    out = []
-    with pysam.AlignmentFile(str(path), mode, **kw) as f:
-        for r in f:
-            out.append([
-                r.query_name, r.flag, r.reference_id, r.reference_start,
-                r.mapping_quality, r.cigarstring, r.query_sequence,
-                list(r.query_qualities) if r.query_qualities is not None else None,
-                r.get_tag('XI'), r.get_tag('XS'),
-            ])
-    return out
+def alignment(r):
+    return [r.query_name, r.flag, r.reference_id, r.reference_start,
+            r.mapping_quality, r.cigarstring, r.query_sequence,
+            list(r.query_qualities) if r.query_qualities is not None else None,
+            r.get_tag('XI'), r.get_tag('XS')]
 
-bam_recs = dump('/work/from_pysamx.bam', 'rb')
-sam_recs = dump('/work/from_pysamx.sam', 'r')
-cram_recs = dump('/work/from_pysamx.cram', 'rc', reference_filename=str(ref))
-with pysam.BGZFile('/work/from_pysamx.bgz', 'rb') as bgz:
-    bgz_data = bgz.read().decode('ascii')
+def variant(r):
+    return [r.chrom, r.pos, r.ref, list(r.alts or ()), r.info['DP'],
+            [[s, list(r.samples[s]['GT']), r.samples[s].phased]
+             for s in r.samples]]
 
-# Write BAM + CRAM from real pysam 0.24.1 for pysamx to read back
-with pysam.AlignmentFile('/work/from_pysamx.bam', 'rb') as src:
-    with pysam.AlignmentFile('/work/from_pysam.bam', 'wb', template=src) as ob, \
-         pysam.AlignmentFile('/work/from_pysam.cram', 'wc', template=src, reference_filename=str(ref)) as oc:
-        for r in src:
-            ob.write(r)
-            oc.write(r)
-
-print(json.dumps({
-    'bam_match': bam_recs == sam_recs,
-    'cram_match': cram_recs == bam_recs,
-    'n_recs': len(bam_recs),
-    'bam_recs': bam_recs,
-    'bgz_data': bgz_data,
-}))
+formats = [('bam', 'wb', 'rb', {}), ('sam', 'w', 'r', {}),
+           ('cram', 'wc', 'rc', {'reference_filename': ref})]
+variants = [('vcf.gz', 'wz', False), ('bcf', 'wb', True)]
+if ACTION == 'write':
+    expected = {}
+    reads = []
+    with mod.AlignmentFile(src_bam, 'rb') as src, ExitStack() as stack:
+        writers = [stack.enter_context(mod.AlignmentFile(str(prefix)+'.'+ext,
+                   mode, header=src.header, **kw)) for ext, mode, _, kw in formats]
+        for idx, r in enumerate(src):
+            r.set_tag('XI', idx)
+            r.set_tag('XS', f'read_{idx}')
+            reads.append(alignment(r))
+            for writer in writers:
+                writer.write(r)
+    for ext, _, _, _ in formats:
+        expected[ext] = reads
+    payload = b'line1\nline2\nline3\n'
+    with mod.BGZFile(str(prefix)+'.bgz', 'wb') as bgz:
+        bgz.write(payload)
+    expected['bgzf'] = payload.decode('ascii')
+    rows = ['chr1\t0\t10\ta', 'chr1\t20\t30\tb', 'chr2\t5\t15\tc']
+    for csi in (False, True):
+        bed = str(prefix)+('.csi.bed' if csi else '.tbi.bed')
+        Path(bed).write_text('\n'.join(rows)+'\n', encoding='ascii')
+        mod.tabix_index(bed, preset='bed', force=True, csi=csi)
+        expected['tabix_csi' if csi else 'tabix_tbi'] = [rows, rows[1:2], []]
+    vcf = str(prefix)+'.vcf'
+    Path(vcf).write_text(
+        '##fileformat=VCFv4.2\n##contig=<ID=chr1,length=10000>\n'
+        '##contig=<ID=chr2,length=10000>\n'
+        '##INFO=<ID=DP,Number=1,Type=Integer,Description="Depth">\n'
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n'
+        'chr1\t10\t.\tA\tG\t50\tPASS\tDP=20\tGT\t0/1\t1|1\n'
+        'chr1\t50\t.\tC\tT,A\t60\tPASS\tDP=30\tGT\t1|2\t0/0\n'
+        'chr2\t25\t.\tG\tA\t40\tPASS\tDP=10\tGT\t1/1\t0|1\n',
+        encoding='ascii')
+    with mod.VariantFile(vcf) as src:
+        records = list(src)
+        original = [variant(r) for r in records]
+        for ext, mode, csi in variants:
+            path = str(prefix)+'.'+ext
+            with mod.VariantFile(path, mode, header=src.header) as dst:
+                for r in records:
+                    dst.write(r)
+            mod.tabix_index(path, preset='vcf', csi=csi, force=True)
+            expected[ext] = [original, original[1:2], original[2:], []]
+    result = expected
+else:
+    result = {}
+    for ext, _, mode, kw in formats:
+        with mod.AlignmentFile(str(prefix)+'.'+ext, mode, **kw) as src:
+            result[ext] = [alignment(r) for r in src]
+    with mod.BGZFile(str(prefix)+'.bgz', 'rb') as bgz:
+        result['bgzf'] = bgz.read().decode('ascii')
+    for kind in ('tbi', 'csi'):
+        path = str(prefix)+'.'+kind+'.bed.gz'
+        assert Path(path+'.'+kind).is_file(), path
+        with mod.TabixFile(path, index=path+'.'+kind) as tb:
+            result['tabix_'+kind] = [list(tb.fetch()), list(tb.fetch('chr1', 15, 35)),
+                                     list(tb.fetch('chr1', 100, 110))]
+    for ext, _, csi in variants:
+        path = str(prefix)+'.'+ext
+        assert Path(path+('.csi' if csi else '.tbi')).is_file(), path
+        with mod.VariantFile(path) as vf:
+            result[ext] = [[variant(r) for r in vf],
+                          [variant(r) for r in vf.fetch('chr1', 20, 60)],
+                          [variant(r) for r in vf.fetch('chr2')],
+                          [variant(r) for r in vf.fetch('chr1', 100, 110)]]
+print(json.dumps(result, sort_keys=True))
 """
-        oracle_res = run_in_oracle(oracle_script, td_path, args.native_pysam)
-        assert oracle_res["bam_match"], "pysam 0.24.1 BAM vs SAM mismatch"
-        assert oracle_res["cram_match"], "pysam 0.24.1 CRAM vs BAM mismatch"
-        assert oracle_res["bam_recs"] == records_expected, (
-            "pysam 0.24.1 readback != pysamx written"
-        )
-        assert oracle_res["bgz_data"] == "line1\nline2\nline3\n", (
-            f"BGZ mismatch: {oracle_res['bgz_data']!r}"
-        )
+    with tempfile.TemporaryDirectory(prefix="pysamx_xread_") as td:
+        if sys.platform != "win32":
+            os.chmod(td, 0o777)
+        workdir = Path(td)
 
-        # 3. Read real pysam-written BAM & CRAM back with pysamx
-        for fname, mode, kw in [
-            (td_path / "from_pysam.bam", "rb", {}),
-            (td_path / "from_pysam.cram", "rc", {"reference_filename": ref_fa}),
-        ]:
-            readback = []
-            with pysamx.AlignmentFile(fname, mode, **kw) as f:
-                for r in f:
-                    readback.append(
-                        [
-                            r.query_name,
-                            r.flag,
-                            r.reference_id,
-                            r.reference_start,
-                            r.mapping_quality,
-                            r.cigarstring,
-                            r.query_sequence,
-                            list(r.query_qualities)
-                            if r.query_qualities is not None
-                            else None,
-                            r.get_tag("XI"),
-                            r.get_tag("XS"),
-                        ]
+        def execute(target: str, action: str, prefix: str) -> dict[str, Any]:
+            probe = f"ACTION={action!r}\nPREFIX={prefix!r}\n" + script
+            if target == "pysam":
+                return run_in_oracle(probe, workdir, args.native_pysam)
+            probe = probe.replace("/repo/", REPO_ROOT.as_posix() + "/")
+            probe = probe.replace("/work/", workdir.as_posix() + "/")
+            return run_in_pysamx(probe, workdir)
+
+        for writer, reader in (("pysamx", "pysam"), ("pysam", "pysamx")):
+            expected = execute(writer, "write", "from_" + writer)
+            actual = execute(reader, "read", "from_" + writer)
+            for fmt in expected:
+                if expected[fmt] != actual.get(fmt):
+                    raise AssertionError(
+                        f"cross-read {writer} -> {reader}: {fmt} mismatch"
                     )
-            assert readback == records_expected, (
-                f"pysamx readback failed for {fname.name}"
+            print(
+                f"PASS cross-read {writer} -> {reader}: BAM, SAM, CRAM, BGZF, "
+                "Tabix (TBI/CSI), VCF.gz (TBI), BCF (CSI), including indexed fetch"
             )
-
-        print(
-            f"PASS cross-read: {len(records_expected)} records × (BAM, SAM, CRAM) + BGZF "
-            "100% bidirectional parity with pysam 0.24.1"
-        )
     return 0
 
 
@@ -311,7 +332,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run = sub.add_parser(
         "run", help="Run differential parity cases against Docker pysam"
     )
-    p_run.add_argument("pattern", nargs="?", default=None)
+    p_run.add_argument("pattern", nargs="*", default=[])
     p_run.add_argument(
         "--native-pysam",
         type=Path,

@@ -9,8 +9,8 @@ use pyo3::{PyTraverseError, PyVisit};
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use noodles::vcf;
 use noodles::vcf::header::record::value::map::format::Type as FormatType;
@@ -22,24 +22,28 @@ use noodles::vcf::variant::record_buf::samples::sample::{
     Value as SampleValue, value::Array as SampleArray,
 };
 use noodles::vcf::variant::record_buf::{RecordBuf, Samples};
-use pyo3::exceptions::{PyIndexError, PyKeyError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyKeyError, PyTypeError, PyUnicodeDecodeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyAnyMethods, PyBool, PyBytes, PyDict, PyInt, PyList, PyString, PyTuple};
 
 use pysamx_core::io_bridge::SeekableInput;
 use pysamx_core::vcf::{
     IndexedVariantQuery, VariantFormat, VariantIndex, VariantReader, VariantWriter, build_genotype,
-    default_header, format_header, format_number_repr, format_record, format_type_str,
-    format_value_is_single, genotype_is_phased, header_add_format, header_add_line,
-    header_add_meta, header_add_sample, header_ensure_contig, header_meta_lines, header_version,
-    info_number_is_format_only, info_number_repr, info_type_str, info_value_is_single,
-    parse_header_str, parse_mode, parse_position, parse_region_str, query_indexed_file,
-    record_alleles_variant_types, record_pos, record_start, record_stop, remember_header_line,
-    remove_info_key, sample_get, sample_set, set_record_alts, set_record_filters, set_record_id,
-    set_record_stop, subset_header, subset_record_samples, sync_string_maps,
+    default_header, encode_vcf_bytes_lossless, format_header, format_number_repr, format_record,
+    format_type_str, format_value_is_single, genotype_is_phased, header_add_format,
+    header_add_line, header_add_meta, header_add_sample, header_ensure_contig, header_meta_lines,
+    header_version, info_number_is_format_only, info_number_repr, info_type_str,
+    info_value_is_single, parse_header_str, parse_mode, parse_position, parse_region_str,
+    query_indexed_file, record_alleles_variant_types, record_pos, record_start, record_stop,
+    remember_header_line, remove_info_key, sample_get, sample_set, set_record_alts,
+    set_record_filters, set_record_id, set_record_stop, subset_header, subset_record_samples,
+    sync_string_maps,
 };
 
-use crate::shared::io_err;
+use crate::shared::{
+    PyHTSFile, PyStreamOwner, io_err, lock_no_reenter, lock_no_reenter_detached,
+    register_open_writer, unregister_open_writer,
+};
 
 const CLOSED_ERR: &str = "I/O operation on closed file";
 
@@ -55,7 +59,29 @@ fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Release Python while Rust performs blocking I/O. File-like callbacks attach as needed.
 fn io_detached<T: Send>(f: impl FnOnce() -> io::Result<T> + Send) -> PyResult<T> {
-    Python::attach(|py| py.detach(f)).map_err(io_err)
+    Python::attach(|py| py.detach(f)).map_err(variant_io_err)
+}
+
+fn variant_io_err(err: io::Error) -> PyErr {
+    if let Some(e) = err.get_ref().and_then(|e| e.downcast_ref::<PyErr>()) {
+        return Python::attach(|py| e.clone_ref(py));
+    }
+    io_err(err)
+}
+
+/// Python exposes strict UTF-8 decoding, while the Rust record retains the original bytes.
+fn validate_vcf_string(py: Python<'_>, s: &str) -> PyResult<()> {
+    if let std::borrow::Cow::Owned(raw) = encode_vcf_bytes_lossless(s)
+        && let Err(err) = std::str::from_utf8(&raw)
+    {
+        return Err(PyUnicodeDecodeError::new_utf8(py, &raw, err)?.into());
+    }
+    Ok(())
+}
+
+fn checked_vcf_string(s: String) -> PyResult<String> {
+    Python::attach(|py| validate_vcf_string(py, &s))?;
+    Ok(s)
 }
 
 // ---------------------------------------------------------------------------
@@ -63,7 +89,7 @@ fn io_detached<T: Send>(f: impl FnOnce() -> io::Result<T> + Send) -> PyResult<T>
 // ---------------------------------------------------------------------------
 
 struct PyFileReader {
-    obj: Arc<Py<PyAny>>,
+    obj: Weak<Py<PyAny>>,
     pending: Vec<u8>,
     offset: usize,
 }
@@ -80,11 +106,14 @@ impl io::Read for PyFileReader {
             return Ok(n);
         }
         Python::attach(|py| {
-            let res = self
+            let obj = self
                 .obj
+                .upgrade()
+                .ok_or_else(|| io::Error::other("file-like object was cleared"))?;
+            let res = obj
                 .bind(py)
                 .call_method1("read", (buf.len(),))
-                .map_err(|e| io::Error::other(e.to_string()))?;
+                .map_err(io::Error::other)?;
             let data: Vec<u8> = if let Ok(b) = res.extract::<Vec<u8>>() {
                 b
             } else if let Ok(s) = res.extract::<String>() {
@@ -112,8 +141,11 @@ impl Seek for PyFileReader {
             SeekFrom::End(n) => (n, 2),
         };
         Python::attach(|py| {
-            let res = self
+            let obj = self
                 .obj
+                .upgrade()
+                .ok_or_else(|| io::Error::other("file-like object was cleared"))?;
+            let res = obj
                 .bind(py)
                 .call_method1("seek", (offset, whence))
                 .map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e.to_string()))?;
@@ -134,20 +166,23 @@ impl Seek for PyFileReader {
 }
 
 struct PyFileWriter {
-    obj: Arc<Py<PyAny>>,
+    obj: Weak<Py<PyAny>>,
 }
 
 impl Write for PyFileWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         Python::attach(|py| {
-            let py_bytes = PyBytes::new(py, buf);
-            let res = self
+            let obj = self
                 .obj
+                .upgrade()
+                .ok_or_else(|| io::Error::other("file-like object was cleared"))?;
+            let py_bytes = PyBytes::new(py, buf);
+            let res = obj
                 .bind(py)
                 .call_method1("write", (py_bytes,))
-                .map_err(|e| io::Error::other(e.to_string()))?;
+                .map_err(io::Error::other)?;
             if let Ok(n) = res.extract::<usize>() {
-                Ok(n)
+                Ok(n.min(buf.len()))
             } else {
                 Ok(buf.len())
             }
@@ -156,12 +191,15 @@ impl Write for PyFileWriter {
 
     fn flush(&mut self) -> io::Result<()> {
         Python::attach(|py| {
-            if self.obj.bind(py).hasattr("flush").unwrap_or(false) {
-                let _ = self
-                    .obj
+            let obj = self
+                .obj
+                .upgrade()
+                .ok_or_else(|| io::Error::other("file-like object was cleared"))?;
+            if obj.bind(py).hasattr("flush").unwrap_or(false) {
+                let _ = obj
                     .bind(py)
                     .call_method0("flush")
-                    .map_err(|e| io::Error::other(e.to_string()))?;
+                    .map_err(io::Error::other)?;
             }
             Ok(())
         })
@@ -221,6 +259,21 @@ fn info_value_to_py(
     let Some(v) = val else {
         return Ok(py.None());
     };
+    match v {
+        InfoValue::String(s) => validate_vcf_string(py, s)?,
+        InfoValue::Character(c) => validate_vcf_string(py, &c.to_string())?,
+        InfoValue::Array(InfoArray::String(v)) => {
+            for s in v.iter().flatten() {
+                validate_vcf_string(py, s)?;
+            }
+        }
+        InfoValue::Array(InfoArray::Character(v)) => {
+            for c in v.iter().flatten() {
+                validate_vcf_string(py, &c.to_string())?;
+            }
+        }
+        _ => {}
+    }
     match v {
         InfoValue::Flag => Ok(true.into_pyobject(py)?.to_owned().into_any().unbind()),
         InfoValue::Integer(n) => {
@@ -458,6 +511,21 @@ fn sample_value_to_py(
         }
         return Ok(py.None());
     };
+    match v {
+        SampleValue::String(s) => validate_vcf_string(py, s)?,
+        SampleValue::Character(c) => validate_vcf_string(py, &c.to_string())?,
+        SampleValue::Array(SampleArray::String(v)) => {
+            for s in v.iter().flatten() {
+                validate_vcf_string(py, s)?;
+            }
+        }
+        SampleValue::Array(SampleArray::Character(v)) => {
+            for c in v.iter().flatten() {
+                validate_vcf_string(py, &c.to_string())?;
+            }
+        }
+        _ => {}
+    }
     match v {
         SampleValue::Genotype(gt) => {
             let elems: Vec<Py<PyAny>> = gt
@@ -920,6 +988,47 @@ pub struct PyVariantHeaderContigs {
 
 #[pymethods]
 impl PyVariantHeaderContigs {
+    fn itervalues(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.values())?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    fn iteritems(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.items())?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    fn iterkeys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.keys())?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    #[getter]
+    fn header(&self) -> PyVariantHeader {
+        PyVariantHeader::from_arc(Arc::clone(&self.header))
+    }
+
+    #[pyo3(signature = (key, default=None))]
+    fn get(
+        &self,
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+        default: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        match self.__getitem__(key) {
+            Ok(value) => Ok(Py::new(py, value)?.into_any()),
+            Err(e)
+                if e.is_instance_of::<PyKeyError>(py) || e.is_instance_of::<PyIndexError>(py) =>
+            {
+                Ok(default.unwrap_or_else(|| py.None()))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn keys(&self) -> Vec<String> {
         lock_unpoison(&self.header)
             .contigs()
@@ -1460,6 +1569,10 @@ pub struct PyVariantHeaderSamples {
 
 #[pymethods]
 impl PyVariantHeaderSamples {
+    fn add(&self, name: &str) -> PyResult<()> {
+        header_add_sample(&mut lock_unpoison(&self.header), name).map_err(io_err)
+    }
+
     fn __len__(&self) -> usize {
         lock_unpoison(&self.header).sample_names().len()
     }
@@ -1562,6 +1675,56 @@ impl PyVariantHeader {
 
 #[pymethods]
 impl PyVariantHeader {
+    fn merge(&self, other: &PyVariantHeader) -> PyResult<()> {
+        let incoming = other.clone_header();
+        let mut target = lock_unpoison(&self.inner);
+        let existing = header_meta_lines(&target).map_err(io_err)?;
+        for line in header_meta_lines(&incoming).map_err(io_err)? {
+            let key = line
+                .strip_prefix("##")
+                .unwrap_or(&line)
+                .split('=')
+                .next()
+                .unwrap_or("");
+            if key == "fileformat" {
+                continue;
+            }
+            let present = if let Some((_, body)) = line.split_once("=<ID=") {
+                let id = body.split([',', '>']).next().unwrap_or("");
+                match key {
+                    "contig" => target.contigs().contains_key(id),
+                    "INFO" => target.infos().contains_key(id),
+                    "FORMAT" => target.formats().contains_key(id),
+                    "FILTER" => target.filters().contains_key(id),
+                    _ => existing
+                        .iter()
+                        .any(|l| l.starts_with(&format!("##{key}=<ID={id},"))),
+                }
+            } else {
+                existing.iter().any(|l| l.starts_with(&format!("##{key}=")))
+            };
+            if !present {
+                header_add_line(&mut target, &line).map_err(io_err)?;
+            }
+        }
+        sync_string_maps(&mut target).map_err(io_err)
+    }
+
+    #[getter]
+    fn alts(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let out = PyDict::new(py);
+        for line in header_meta_lines(&lock_unpoison(&self.inner)).map_err(io_err)? {
+            if let Some(body) = line.strip_prefix("##ALT=<ID=") {
+                let name = body.split([',', '>']).next().unwrap_or("");
+                out.set_item(
+                    name,
+                    Py::new(py, PyVariantHeaderRecord { line: line.clone() })?,
+                )?;
+            }
+        }
+        Ok(out.unbind())
+    }
+
     #[new]
     #[pyo3(signature = (text=None, samples=None))]
     fn new(text: Option<&str>, samples: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
@@ -1739,7 +1902,7 @@ impl PyVariantHeader {
     }
 
     fn __str__(&self) -> PyResult<String> {
-        format_header(&lock_unpoison(&self.inner)).map_err(io_err)
+        checked_vcf_string(format_header(&lock_unpoison(&self.inner)).map_err(io_err)?)
     }
 
     fn __repr__(&self) -> String {
@@ -1757,7 +1920,7 @@ impl PyVariantHeader {
     }
 
     fn __getstate__(&self) -> PyResult<String> {
-        format_header(&lock_unpoison(&self.inner)).map_err(io_err)
+        checked_vcf_string(format_header(&lock_unpoison(&self.inner)).map_err(io_err)?)
     }
 
     fn __setstate__(&self, state: &str) -> PyResult<()> {
@@ -1793,6 +1956,51 @@ pub struct PyVariantRecordFilter {
 
 #[pymethods]
 impl PyVariantRecordFilter {
+    fn itervalues(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.values()?)?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    fn iteritems(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.items()?)?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    fn iterkeys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.keys())?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    fn items(&self) -> PyResult<Vec<(String, PyVariantHeaderFilter)>> {
+        let guard = lock_unpoison(&self.inner);
+        let header = lock_unpoison(&guard.header);
+        let view = PyVariantHeaderFilters {
+            header: Arc::clone(&guard.header),
+        };
+        let names: Vec<String> = guard.record.filters().as_ref().iter().cloned().collect();
+        drop(header);
+        names
+            .into_iter()
+            .map(|key| Ok((key.clone(), view.__getitem__(&key)?)))
+            .collect()
+    }
+
+    fn values(&self) -> PyResult<Vec<PyVariantHeaderFilter>> {
+        Ok(self.items()?.into_iter().map(|(_, v)| v).collect())
+    }
+
+    #[pyo3(signature = (key, default=None))]
+    fn get(&self, py: Python<'_>, key: &str, default: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
+        if !self.__contains__(key) {
+            return Ok(default.unwrap_or_else(|| py.None()));
+        }
+        let header = Arc::clone(&lock_unpoison(&self.inner).header);
+        Ok(Py::new(py, PyVariantHeaderFilters { header }.__getitem__(key)?)?.into_any())
+    }
+
     fn keys(&self) -> Vec<String> {
         let guard = lock_unpoison(&self.inner);
         guard.record.filters().as_ref().iter().cloned().collect()
@@ -1844,6 +2052,83 @@ pub struct PyVariantRecordInfo {
 
 #[pymethods]
 impl PyVariantRecordInfo {
+    fn itervalues(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.values(py)?)?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    fn iteritems(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.items(py)?)?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    fn iterkeys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.keys())?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    #[pyo3(signature = (items=None, /, **kwargs))]
+    fn update(
+        &self,
+        items: Option<&Bound<'_, PyAny>>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<()> {
+        if let Some(obj) = items
+            && !obj.is_none()
+        {
+            if obj.hasattr("items")? {
+                let it = obj.call_method0("items")?;
+                for pair in it.try_iter()? {
+                    let pair = pair?;
+                    let (k, v): (String, Bound<'_, PyAny>) = pair.extract()?;
+                    self.__setitem__(&k, &v)?;
+                }
+            } else {
+                for pair in obj.try_iter()? {
+                    let pair = pair?;
+                    let (k, v): (String, Bound<'_, PyAny>) = pair.extract()?;
+                    self.__setitem__(&k, &v)?;
+                }
+            }
+        }
+        if let Some(kw) = kwargs {
+            for (k, v) in kw.iter() {
+                let key: String = k.extract()?;
+                self.__setitem__(&key, &v)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[pyo3(signature = (key, *default))]
+    fn pop(&self, py: Python<'_>, key: &str, default: &Bound<'_, PyTuple>) -> PyResult<Py<PyAny>> {
+        if default.len() > 1 {
+            return Err(PyTypeError::new_err("pop expected at most 2 arguments"));
+        }
+        if !self.__contains__(key) {
+            return if default.is_empty() {
+                Err(PyKeyError::new_err(key.to_owned()))
+            } else {
+                Ok(default.get_item(0)?.unbind())
+            };
+        }
+        let value = self.__getitem__(py, key)?;
+        self.__delitem__(key)?;
+        Ok(value)
+    }
+
+    fn clear(&self) {
+        let mut guard = lock_unpoison(&self.inner);
+        guard
+            .record
+            .info_mut()
+            .as_mut()
+            .retain(|key, _| key == "END");
+    }
+
     fn keys(&self) -> Vec<String> {
         lock_unpoison(&self.inner)
             .record
@@ -1982,6 +2267,61 @@ pub struct PyVariantRecordFormat {
 
 #[pymethods]
 impl PyVariantRecordFormat {
+    fn itervalues(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.values()?)?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    fn iteritems(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.items()?)?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    fn iterkeys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.keys())?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    fn items(&self) -> PyResult<Vec<(String, PyVariantHeaderFormatEntry)>> {
+        let guard = lock_unpoison(&self.inner);
+        let header = Arc::clone(&guard.header);
+        let keys: Vec<_> = guard
+            .record
+            .samples()
+            .keys()
+            .as_ref()
+            .iter()
+            .cloned()
+            .collect();
+        drop(guard);
+        let view = PyVariantHeaderFormats { header };
+        keys.into_iter()
+            .map(|key| Ok((key.clone(), view.__getitem__(&key)?)))
+            .collect()
+    }
+
+    fn values(&self) -> PyResult<Vec<PyVariantHeaderFormatEntry>> {
+        Ok(self.items()?.into_iter().map(|(_, v)| v).collect())
+    }
+
+    #[pyo3(signature = (key, default=None))]
+    fn get(&self, py: Python<'_>, key: &str, default: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
+        if !self.__contains__(key) {
+            return Ok(default.unwrap_or_else(|| py.None()));
+        }
+        let header = Arc::clone(&lock_unpoison(&self.inner).header);
+        Ok(Py::new(py, PyVariantHeaderFormats { header }.__getitem__(key)?)?.into_any())
+    }
+
+    fn clear(&self) {
+        let mut guard = lock_unpoison(&self.inner);
+        let n = lock_unpoison(&guard.header).sample_names().len();
+        *guard.record.samples_mut() = Samples::new(Default::default(), vec![Vec::new(); n]);
+    }
+
     fn keys(&self) -> Vec<String> {
         lock_unpoison(&self.inner)
             .record
@@ -2028,6 +2368,77 @@ pub struct PyVariantRecordSample {
 
 #[pymethods]
 impl PyVariantRecordSample {
+    fn itervalues(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.values(py)?)?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    fn iteritems(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.items(py)?)?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    fn iterkeys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.keys())?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    #[getter]
+    fn index(&self) -> usize {
+        self.sample_idx
+    }
+
+    fn clear(&self, py: Python<'_>) -> PyResult<()> {
+        for key in self.keys() {
+            let missing = py.None();
+            self.__setitem__(&key, missing.bind(py))?;
+            if key == "GT" {
+                let mut guard = lock_unpoison(&self.inner);
+                let n = lock_unpoison(&guard.header).sample_names().len();
+                sample_set(
+                    &mut guard.record,
+                    n,
+                    self.sample_idx,
+                    "GT",
+                    Some(SampleValue::Genotype(build_genotype(&[None], false))),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[pyo3(signature = (key, *default))]
+    fn pop(&self, py: Python<'_>, key: &str, default: &Bound<'_, PyTuple>) -> PyResult<Py<PyAny>> {
+        if default.len() > 1 {
+            return Err(PyTypeError::new_err("pop expected at most 2 arguments"));
+        }
+        if !self.__contains__(key) {
+            return if default.is_empty() {
+                Err(PyKeyError::new_err(key.to_owned()))
+            } else {
+                Ok(default.get_item(0)?.unbind())
+            };
+        }
+        let value = self.__getitem__(py, key)?;
+        if key == "GT" {
+            let mut guard = lock_unpoison(&self.inner);
+            let n = lock_unpoison(&guard.header).sample_names().len();
+            sample_set(
+                &mut guard.record,
+                n,
+                self.sample_idx,
+                key,
+                Some(SampleValue::Genotype(build_genotype(&[None], false))),
+            );
+        } else {
+            self.__setitem__(key, py.None().bind(py))?;
+        }
+        Ok(value)
+    }
+
     #[getter]
     fn name(&self) -> &str {
         &self.name
@@ -2311,6 +2722,42 @@ pub struct PyVariantRecordSamples {
 
 #[pymethods]
 impl PyVariantRecordSamples {
+    fn itervalues(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.values())?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    fn iteritems(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.items())?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    fn iterkeys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyList::new(py, self.keys())?
+            .call_method0("__iter__")?
+            .unbind())
+    }
+
+    #[pyo3(signature = (key, default=None))]
+    fn get(
+        &self,
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+        default: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        match self.__getitem__(key) {
+            Ok(value) => Ok(Py::new(py, value)?.into_any()),
+            Err(e)
+                if e.is_instance_of::<PyKeyError>(py) || e.is_instance_of::<PyIndexError>(py) =>
+            {
+                Ok(default.unwrap_or_else(|| py.None()))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn keys(&self) -> Vec<String> {
         let guard = lock_unpoison(&self.inner);
         let h = lock_unpoison(&guard.header);
@@ -2499,11 +2946,13 @@ impl PyVariantRecord {
     }
 
     #[getter]
-    fn chrom(&self) -> String {
-        lock_unpoison(&self.inner)
-            .record
-            .reference_sequence_name()
-            .to_owned()
+    fn chrom(&self) -> PyResult<String> {
+        checked_vcf_string(
+            lock_unpoison(&self.inner)
+                .record
+                .reference_sequence_name()
+                .to_owned(),
+        )
     }
 
     #[setter]
@@ -2514,7 +2963,7 @@ impl PyVariantRecord {
     }
 
     #[getter]
-    fn contig(&self) -> String {
+    fn contig(&self) -> PyResult<String> {
         self.chrom()
     }
 
@@ -2580,14 +3029,14 @@ impl PyVariantRecord {
     }
 
     #[getter]
-    fn id(&self) -> Option<String> {
+    fn id(&self) -> PyResult<Option<String>> {
         let guard = lock_unpoison(&self.inner);
         let ids = guard.record.ids().as_ref();
         if ids.is_empty() {
-            None
+            Ok(None)
         } else {
             let parts: Vec<&str> = ids.iter().map(String::as_str).collect();
-            Some(parts.join(";"))
+            checked_vcf_string(parts.join(";")).map(Some)
         }
     }
 
@@ -2597,11 +3046,13 @@ impl PyVariantRecord {
     }
 
     #[getter]
-    fn r#ref(&self) -> String {
-        lock_unpoison(&self.inner)
-            .record
-            .reference_bases()
-            .to_owned()
+    fn r#ref(&self) -> PyResult<String> {
+        checked_vcf_string(
+            lock_unpoison(&self.inner)
+                .record
+                .reference_bases()
+                .to_owned(),
+        )
     }
 
     #[setter]
@@ -2622,6 +3073,9 @@ impl PyVariantRecord {
         if alts.is_empty() {
             Ok(None)
         } else {
+            for s in &alts {
+                validate_vcf_string(py, s)?;
+            }
             Ok(Some(PyTuple::new(py, alts)?.unbind()))
         }
     }
@@ -2652,6 +3106,9 @@ impl PyVariantRecord {
             if let Some(s) = a.as_deref() {
                 all.push(s);
             }
+        }
+        for s in &all {
+            validate_vcf_string(py, s)?;
         }
         Ok(PyTuple::new(py, all)?.unbind())
     }
@@ -2750,7 +3207,9 @@ impl PyVariantRecord {
     fn __str__(&self) -> PyResult<String> {
         let guard = lock_unpoison(&self.inner);
         let h = lock_unpoison(&guard.header);
-        format_record(&h, &guard.record).map_err(io_err)
+        let text = format_record(&h, &guard.record).map_err(io_err)?;
+        Python::attach(|py| validate_vcf_string(py, &text))?;
+        Ok(text)
     }
 
     fn __repr__(&self) -> String {
@@ -2798,7 +3257,6 @@ enum IoHandle {
         raw_header: vcf::Header,
         data_start: u64,
         index: Option<VariantIndex>,
-        index_path: Option<PathBuf>,
         fetched_any: bool,
         subset_indices: Option<Vec<usize>>,
         drop_samples: bool,
@@ -2960,11 +3418,20 @@ impl PyVariantIndex {
     }
 }
 
-#[pyclass(subclass, name = "VariantFile", module = "pysamx")]
+#[pyclass(subclass, name = "VariantFile", module = "pysamx", extends = PyHTSFile)]
 pub struct PyVariantFile {
     closed: AtomicBool,
-    io_object: Option<Arc<Py<PyAny>>>,
-    state: Mutex<Option<VariantFileState>>,
+    py_file: Option<Py<PyStreamOwner>>,
+    state: Arc<Mutex<Option<VariantFileState>>>,
+    lock_owner_tid: Arc<AtomicU64>,
+    header: Arc<Mutex<vcf::Header>>,
+    cached_index: Option<Vec<String>>,
+    cached_index_path: Option<PathBuf>,
+    writer_id: u64,
+    mode: String,
+    threads: usize,
+    ignore_truncation: bool,
+    dropped_samples: AtomicBool,
     /// Saved read metadata for properties after close? Wait: `closed`/`is_open` work without state.
     last_filename: Option<PathBuf>,
     last_format: VariantFormat,
@@ -2972,8 +3439,293 @@ pub struct PyVariantFile {
     is_write: bool,
 }
 
+fn finish_variant_state(
+    state: &Mutex<Option<VariantFileState>>,
+    owner: &AtomicU64,
+) -> PyResult<()> {
+    let mut guard = lock_no_reenter_detached(state, owner, "VariantFile")?;
+    if let Some(st) = guard.take()
+        && let IoHandle::Writer { mut writer } = st.handle
+    {
+        writer.set_deferred_header(&lock_unpoison(&st.header));
+        writer.finish().map_err(variant_io_err)?;
+    }
+    Ok(())
+}
+
+impl PyVariantFile {
+    fn lock_state(&self) -> PyResult<crate::shared::TrackedGuard<'_, Option<VariantFileState>>> {
+        Python::attach(|py| lock_no_reenter(&self.state, &self.lock_owner_tid, py, "VariantFile"))
+    }
+
+    fn register_writer(&mut self, py: Python<'_>) {
+        if !self.is_write {
+            return;
+        }
+        if let Some(owner) = &self.py_file {
+            let state = Arc::downgrade(&self.state);
+            let tid = Arc::clone(&self.lock_owner_tid);
+            owner.borrow(py).set_on_clear(Box::new(move |py| {
+                if let Some(state) = state.upgrade() {
+                    let _ = py.detach(|| finish_variant_state(&state, &tid));
+                }
+            }));
+        }
+        let state = Arc::downgrade(&self.state);
+        let tid = Arc::clone(&self.lock_owner_tid);
+        self.writer_id = register_open_writer(Box::new(move |py| {
+            if let Some(state) = state.upgrade() {
+                let _ = py.detach(|| finish_variant_state(&state, &tid));
+            }
+        }));
+    }
+}
+
+impl Drop for PyVariantFile {
+    fn drop(&mut self) {
+        unregister_open_writer(self.writer_id);
+        self.closed.store(true, Ordering::Release);
+        let finish = || {
+            let _ = finish_variant_state(&self.state, &self.lock_owner_tid);
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if Python::try_attach(|py| py.detach(finish)).is_none() {
+                finish();
+            }
+        }));
+    }
+}
+
 #[pymethods]
 impl PyVariantFile {
+    #[getter]
+    fn mode(&self, py: Python<'_>) -> Py<PyBytes> {
+        PyBytes::new(py, self.mode.as_bytes()).unbind()
+    }
+    #[getter]
+    fn threads(&self) -> usize {
+        self.threads
+    }
+    #[getter]
+    fn is_closed(&self) -> bool {
+        self.closed()
+    }
+    #[getter]
+    fn is_reading(&self) -> bool {
+        false
+    }
+    #[getter]
+    fn is_bam(&self) -> bool {
+        false
+    }
+    #[getter]
+    fn is_cram(&self) -> bool {
+        false
+    }
+    #[getter]
+    fn is_sam(&self) -> bool {
+        false
+    }
+    #[getter]
+    fn header_written(&self) -> PyResult<bool> {
+        let guard = self.lock_state()?;
+        Ok(
+            matches!(guard.as_ref().map(|s| &s.handle), Some(IoHandle::Writer { writer }) if writer.header_written()),
+        )
+    }
+    #[getter]
+    fn drop_samples(&self) -> bool {
+        self.dropped_samples.load(Ordering::Acquire)
+    }
+    #[setter]
+    fn set_drop_samples(&self, value: bool) -> PyResult<()> {
+        let mut guard = self.lock_state()?;
+        let st = guard.as_mut().ok_or_else(closed_err)?;
+        if let IoHandle::Reader { drop_samples, .. } = &mut st.handle {
+            *drop_samples = value;
+        }
+        self.dropped_samples.store(value, Ordering::Release);
+        Ok(())
+    }
+
+    #[pyo3(signature = (ignore_truncation=None))]
+    fn check_truncation(&self, ignore_truncation: Option<bool>) -> PyResult<()> {
+        if self.closed() {
+            return Err(closed_err());
+        }
+        if self.last_format.is_bgzf()
+            && !ignore_truncation.unwrap_or(self.ignore_truncation)
+            && let Some(path) = &self.last_filename
+            && !self.is_stream
+            && !self.is_remote()
+            && !self.is_write
+        {
+            let mut file = File::open(path).map_err(io_err)?;
+            let size = file.metadata().map_err(io_err)?.len();
+            const EOF: &[u8] = &[
+                31, 139, 8, 4, 0, 0, 0, 0, 0, 255, 6, 0, 66, 67, 2, 0, 27, 0, 3, 0, 0, 0, 0, 0, 0,
+                0, 0, 0,
+            ];
+            if size < EOF.len() as u64 {
+                return Err(PyValueError::new_err(
+                    "no BGZF EOF marker; file may be truncated",
+                ));
+            }
+            file.seek(SeekFrom::End(-(EOF.len() as i64)))
+                .map_err(io_err)?;
+            let mut tail = [0; 28];
+            std::io::Read::read_exact(&mut file, &mut tail).map_err(io_err)?;
+            if tail != EOF {
+                return Err(PyValueError::new_err(
+                    "no BGZF EOF marker; file may be truncated",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn get_tid(&self, name: &str) -> PyResult<i64> {
+        if self.closed() {
+            return Err(closed_err());
+        }
+        Ok(lock_unpoison(&self.header)
+            .contigs()
+            .get_index_of(name)
+            .map(|n| n as i64)
+            .unwrap_or(-1))
+    }
+    fn get_reference_name(&self, tid: i64) -> PyResult<String> {
+        if self.closed() {
+            return Err(closed_err());
+        }
+        let h = lock_unpoison(&self.header);
+        usize::try_from(tid)
+            .ok()
+            .and_then(|i| h.contigs().get_index(i))
+            .map(|(n, _)| n.clone())
+            .ok_or_else(|| PyValueError::new_err("Invalid reference id"))
+    }
+    fn is_valid_tid(&self, tid: i64) -> bool {
+        tid >= 0 && (tid as usize) < lock_unpoison(&self.header).contigs().len()
+    }
+    fn is_valid_reference_name(&self, name: &str) -> bool {
+        lock_unpoison(&self.header).contigs().contains_key(name)
+    }
+
+    fn copy(&self, py: Python<'_>) -> PyResult<Py<Self>> {
+        if self.closed() {
+            return Err(closed_err());
+        }
+        let path = self
+            .last_filename
+            .as_ref()
+            .ok_or_else(|| PyValueError::new_err("cannot reopen a file-like VariantFile"))?;
+        if self.is_write {
+            return Err(PyValueError::new_err("cannot copy a writer"));
+        }
+        let filename = path_to_pybytes(py, path);
+        let index = self
+            .cached_index_path
+            .as_ref()
+            .map(|p| path_to_pybytes(py, p));
+        let copied = Py::new(
+            py,
+            Self::new(
+                filename.bind(py).as_any(),
+                &self.mode,
+                index.as_ref().map(|p| p.bind(py).as_any()),
+                None,
+                self.drop_samples(),
+                true,
+                self.ignore_truncation,
+                self.threads,
+            )?,
+        )?;
+        if !self.drop_samples() {
+            let names: Vec<String> = lock_unpoison(&self.header)
+                .sample_names()
+                .iter()
+                .cloned()
+                .collect();
+            copied
+                .bind(py)
+                .borrow()
+                .subset_samples(PyList::new(py, names)?.as_any())?;
+        }
+        Ok(copied)
+    }
+
+    #[pyo3(signature = (contig=None, start=None, stop=None, region=None, tid=None, reference=None, end=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn parse_region(
+        &self,
+        contig: Option<&str>,
+        start: Option<i64>,
+        stop: Option<i64>,
+        region: Option<&str>,
+        tid: Option<i64>,
+        reference: Option<&str>,
+        end: Option<i64>,
+    ) -> PyResult<(i32, i64, i64, i64)> {
+        if self.closed() {
+            return Err(closed_err());
+        }
+        if contig.is_some() && reference.is_some() {
+            return Err(PyValueError::new_err(
+                "contig and reference should not both be specified",
+            ));
+        }
+        if stop.is_some() && end.is_some() {
+            return Err(PyValueError::new_err(
+                "stop and end should not both be specified",
+            ));
+        }
+        let (name, start, stop) = if let Some(region) = region.filter(|r| !r.is_empty()) {
+            if self.is_valid_reference_name(region) || matches!(region, "*" | ".") {
+                (Some(region.to_owned()), start, stop.or(end))
+            } else {
+                let (c, s, e) = parse_region_str(region).map_err(io_err)?;
+                (Some(c), s, e)
+            }
+        } else {
+            (contig.or(reference).map(str::to_owned), start, stop.or(end))
+        };
+        let id = if let Some(tid) = tid {
+            if !self.is_valid_tid(tid) {
+                return Err(PyIndexError::new_err("invalid tid"));
+            }
+            tid
+        } else if let Some(name) = name {
+            match name.as_str() {
+                "*" => -2,
+                "." => -3,
+                _ => {
+                    let id = self.get_tid(&name)?;
+                    if id < 0 {
+                        return Err(PyValueError::new_err(format!("invalid contig `{name}`")));
+                    }
+                    id
+                }
+            }
+        } else {
+            return Ok((0, 0, 0, i64::from(i32::MAX)));
+        };
+        let start = start.unwrap_or(0);
+        let stop = stop.unwrap_or(i64::from(i32::MAX));
+        if !(0..i64::from(i32::MAX)).contains(&start) {
+            return Err(PyValueError::new_err(format!(
+                "start out of range ({start})"
+            )));
+        }
+        if !(0..=i64::from(i32::MAX)).contains(&stop) {
+            return Err(PyValueError::new_err(format!("stop out of range ({stop})")));
+        }
+        if stop < start {
+            return Err(PyValueError::new_err("invalid coordinates"));
+        }
+        Ok((1, id, start, stop))
+    }
+
     #[new]
     #[pyo3(signature = (
         filename,
@@ -2995,7 +3747,7 @@ impl PyVariantFile {
         duplicate_filehandle: bool,
         ignore_truncation: bool,
         threads: usize,
-    ) -> PyResult<Self> {
+    ) -> PyResult<PyClassInitializer<Self>> {
         let _ = duplicate_filehandle;
         if threads > 1 && ignore_truncation {
             return Err(PyValueError::new_err(
@@ -3009,11 +3761,18 @@ impl PyVariantFile {
             && !filename.hasattr("__fspath__")?
             && (filename.hasattr("read")? || filename.hasattr("write")?);
 
-        let io_object = if is_file_like {
-            Some(Arc::new(filename.clone().unbind()))
+        let py = filename.py();
+        let py_file = if is_file_like {
+            Some(Py::new(
+                py,
+                PyStreamOwner::new(Arc::new(filename.clone().unbind())),
+            )?)
         } else {
             None
         };
+        let weak_stream = py_file
+            .as_ref()
+            .and_then(|owner| owner.borrow(py).downgrade());
 
         if parsed.is_write {
             let fmt = parsed.format.unwrap_or(VariantFormat::Vcf);
@@ -3022,7 +3781,7 @@ impl PyVariantFile {
                 None => default_header(),
             };
             let (sink, path_opt): (Box<dyn Write + Send>, Option<PathBuf>) = if is_file_like {
-                let obj = Arc::clone(io_object.as_ref().unwrap());
+                let obj = weak_stream.clone().unwrap();
                 (Box::new(PyFileWriter { obj }), None)
             } else {
                 let p = extract_path(filename)?;
@@ -3037,25 +3796,36 @@ impl PyVariantFile {
             let (writer, synced_hdr) =
                 io_detached(|| VariantWriter::open(sink, fmt, parsed.compression_level, &hdr_raw))?;
             let header_arc = Arc::new(Mutex::new(synced_hdr));
-            return Ok(Self {
+            let mut result = Self {
                 closed: AtomicBool::new(false),
-                io_object,
+                py_file,
                 last_filename: path_opt.clone(),
                 last_format: fmt,
                 is_stream: is_file_like || is_dash,
                 is_write: true,
-                state: Mutex::new(Some(VariantFileState {
+                lock_owner_tid: Arc::new(AtomicU64::new(0)),
+                header: Arc::clone(&header_arc),
+                cached_index: None,
+                cached_index_path: None,
+                writer_id: 0,
+                mode: mode.into(),
+                threads,
+                ignore_truncation,
+                dropped_samples: AtomicBool::new(drop_samples),
+                state: Arc::new(Mutex::new(Some(VariantFileState {
                     handle: IoHandle::Writer { writer },
                     header: header_arc,
                     format: fmt,
                     filename: path_opt,
-                })),
-            });
+                }))),
+            };
+            result.register_writer(py);
+            return Ok(PyClassInitializer::from(PyHTSFile::base()).add_subclass(result));
         }
 
         // Read mode
         let (input, path_opt): (SeekableInput, Option<PathBuf>) = if is_file_like {
-            let obj = Arc::clone(io_object.as_ref().unwrap());
+            let obj = weak_stream.clone().unwrap();
             (
                 SeekableInput::Custom(Box::new(PyFileReader {
                     obj,
@@ -3114,45 +3884,68 @@ impl PyVariantFile {
         }
 
         let header_arc = Arc::new(Mutex::new(hdr));
-        Ok(Self {
-            closed: AtomicBool::new(false),
-            io_object,
-            last_filename: path_opt.clone(),
-            last_format: fmt,
-            is_stream: is_file_like || is_dash,
-            is_write: false,
-            state: Mutex::new(Some(VariantFileState {
-                handle: IoHandle::Reader {
-                    reader,
-                    raw_header,
-                    data_start,
-                    index: loaded_index,
-                    index_path: discovered_idx,
-                    fetched_any: false,
-                    subset_indices: if drop_samples { Some(Vec::new()) } else { None },
-                    drop_samples,
-                },
-                header: header_arc,
-                format: fmt,
-                filename: path_opt,
-            })),
-        })
+        let cached_index = loaded_index.as_ref().map(|idx| {
+            let names = idx.reference_names();
+            if names.is_empty() {
+                lock_unpoison(&header_arc)
+                    .contigs()
+                    .keys()
+                    .cloned()
+                    .collect()
+            } else {
+                names
+            }
+        });
+        Ok(
+            PyClassInitializer::from(PyHTSFile::base()).add_subclass(Self {
+                closed: AtomicBool::new(false),
+                py_file,
+                last_filename: path_opt.clone(),
+                last_format: fmt,
+                is_stream: is_file_like || is_dash,
+                is_write: false,
+                lock_owner_tid: Arc::new(AtomicU64::new(0)),
+                header: Arc::clone(&header_arc),
+                cached_index,
+                cached_index_path: discovered_idx.clone(),
+                writer_id: 0,
+                mode: mode.into(),
+                threads,
+                ignore_truncation,
+                dropped_samples: AtomicBool::new(drop_samples),
+                state: Arc::new(Mutex::new(Some(VariantFileState {
+                    handle: IoHandle::Reader {
+                        reader,
+                        raw_header,
+                        data_start,
+                        index: loaded_index,
+                        fetched_any: false,
+                        subset_indices: if drop_samples { Some(Vec::new()) } else { None },
+                        drop_samples,
+                    },
+                    header: header_arc,
+                    format: fmt,
+                    filename: path_opt,
+                }))),
+            }),
+        )
     }
 
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        if let Some(obj) = &self.io_object {
-            visit.call(obj.as_ref())?;
+        if let Some(obj) = &self.py_file {
+            visit.call(obj)?;
         }
         Ok(())
     }
 
-    fn __clear__(&mut self) {
-        self.closed.store(true, Ordering::Release);
-        self.state
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        self.io_object = None;
+    // Called by the Python tp_finalize hook, before GC clears wrapper attributes.
+    fn _finalize(&self, py: Python<'_>) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.close(py)));
+    }
+
+    fn __clear__(&mut self, py: Python<'_>) {
+        let _ = self.close(py);
+        self.py_file = None;
     }
 
     #[getter]
@@ -3162,9 +3955,10 @@ impl PyVariantFile {
 
     #[getter]
     fn header(&self) -> PyResult<PyVariantHeader> {
-        let guard = lock_unpoison(&self.state);
-        let st = guard.as_ref().ok_or_else(closed_err)?;
-        Ok(PyVariantHeader::from_arc(Arc::clone(&st.header)))
+        if self.closed() {
+            return Err(closed_err());
+        }
+        Ok(PyVariantHeader::from_arc(Arc::clone(&self.header)))
     }
 
     #[getter]
@@ -3207,7 +4001,7 @@ impl PyVariantFile {
         for item in include_samples.try_iter()? {
             names.push(item?.extract::<String>()?);
         }
-        let mut guard = lock_unpoison(&self.state);
+        let mut guard = self.lock_state()?;
         let st = guard.as_mut().ok_or_else(closed_err)?;
         match &mut st.handle {
             IoHandle::Reader {
@@ -3246,7 +4040,7 @@ impl PyVariantFile {
         info: Option<&Bound<'_, PyDict>>,
         samples: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyVariantRecord> {
-        let guard = lock_unpoison(&self.state);
+        let guard = self.lock_state()?;
         let st = guard.as_ref().ok_or_else(closed_err)?;
         let header = Arc::clone(&st.header);
         drop(guard);
@@ -3268,7 +4062,7 @@ impl PyVariantFile {
         reference: Option<&str>,
     ) -> PyResult<PyVariantFileIterator> {
         let _ = reopen;
-        let mut guard = lock_unpoison(&slf.state);
+        let mut guard = slf.lock_state()?;
         let st = guard.as_mut().ok_or_else(closed_err)?;
         let header = Arc::clone(&st.header);
         let (contig, start, stop) = if let Some(region) = region {
@@ -3338,7 +4132,7 @@ impl PyVariantFile {
     }
 
     fn write(&self, record: &PyVariantRecord) -> PyResult<()> {
-        let mut guard = lock_unpoison(&self.state);
+        let mut guard = self.lock_state()?;
         let st = guard.as_mut().ok_or_else(closed_err)?;
         let IoHandle::Writer { writer } = &mut st.handle else {
             return Err(PyValueError::new_err(
@@ -3357,7 +4151,7 @@ impl PyVariantFile {
     }
 
     fn tell(&self) -> PyResult<u64> {
-        let mut guard = lock_unpoison(&self.state);
+        let mut guard = self.lock_state()?;
         let st = guard.as_mut().ok_or_else(closed_err)?;
         match &mut st.handle {
             IoHandle::Reader { reader, .. } => io_detached(|| reader.tell()),
@@ -3368,7 +4162,7 @@ impl PyVariantFile {
     }
 
     fn seek(&self, pos: u64) -> PyResult<u64> {
-        let mut guard = lock_unpoison(&self.state);
+        let mut guard = self.lock_state()?;
         let st = guard.as_mut().ok_or_else(closed_err)?;
         match &mut st.handle {
             IoHandle::Reader { reader, .. } => io_detached(|| reader.seek(pos)),
@@ -3379,7 +4173,7 @@ impl PyVariantFile {
     }
 
     fn reset(&self) -> PyResult<u64> {
-        let mut guard = lock_unpoison(&self.state);
+        let mut guard = self.lock_state()?;
         let st = guard.as_mut().ok_or_else(closed_err)?;
         match &mut st.handle {
             IoHandle::Reader {
@@ -3392,7 +4186,7 @@ impl PyVariantFile {
     }
 
     fn flush(&self) -> PyResult<()> {
-        let mut guard = lock_unpoison(&self.state);
+        let mut guard = self.lock_state()?;
         let st = guard.as_mut().ok_or_else(closed_err)?;
         if let IoHandle::Writer { writer } = &mut st.handle {
             io_detached(|| writer.flush())?;
@@ -3400,13 +4194,12 @@ impl PyVariantFile {
         Ok(())
     }
 
-    fn close(&self) -> PyResult<()> {
-        let taken = lock_unpoison(&self.state).take();
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| finish_variant_state(&self.state, &self.lock_owner_tid))?;
         self.closed.store(true, Ordering::Release);
-        if let Some(st) = taken
-            && let IoHandle::Writer { writer } = st.handle
-        {
-            io_detached(|| writer.finish())?;
+        unregister_open_writer(self.writer_id);
+        if let Some(owner) = &self.py_file {
+            owner.borrow(py).clear_on_clear();
         }
         Ok(())
     }
@@ -3425,7 +4218,7 @@ impl PyVariantFile {
         _exc_value: Option<&Bound<'_, PyAny>>,
         _traceback: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<bool> {
-        self.close()?;
+        Python::attach(|py| self.close(py))?;
         Ok(false)
     }
 
@@ -3437,7 +4230,7 @@ impl PyVariantFile {
     }
 
     fn __next__(&self) -> PyResult<Option<PyVariantRecord>> {
-        let mut guard = lock_unpoison(&self.state);
+        let mut guard = self.lock_state()?;
         let st = guard.as_mut().ok_or_else(closed_err)?;
         let header_arc = Arc::clone(&st.header);
         let IoHandle::Reader {
@@ -3470,7 +4263,7 @@ impl PyVariantFile {
 
     #[getter]
     fn version(&self) -> PyResult<(u32, u32)> {
-        let guard = lock_unpoison(&self.state);
+        let guard = self.lock_state()?;
         let st = guard.as_ref().ok_or_else(closed_err)?;
         let h = lock_unpoison(&st.header);
         Ok(st.format.version(h.file_format()))
@@ -3478,7 +4271,7 @@ impl PyVariantFile {
 
     #[getter]
     fn description(&self) -> PyResult<String> {
-        let guard = lock_unpoison(&self.state);
+        let guard = self.lock_state()?;
         let st = guard.as_ref().ok_or_else(closed_err)?;
         let h = lock_unpoison(&st.header);
         Ok(st.format.description(h.file_format()))
@@ -3509,40 +4302,32 @@ impl PyVariantFile {
 
     #[getter]
     fn index(&self) -> Option<PyVariantIndex> {
-        let guard = lock_unpoison(&self.state);
-        let st = guard.as_ref()?;
-        if let IoHandle::Reader {
-            index: Some(idx), ..
-        } = &st.handle
-        {
-            let mut refs = idx.reference_names();
-            if refs.is_empty() {
-                refs = lock_unpoison(&st.header)
-                    .contigs()
-                    .keys()
-                    .cloned()
-                    .collect();
-            }
-            Some(PyVariantIndex { refs })
-        } else {
-            None
+        if self.closed() {
+            return None;
         }
+        self.cached_index
+            .clone()
+            .map(|refs| PyVariantIndex { refs })
     }
 
     #[getter]
     fn index_filename(&self, py: Python<'_>) -> Option<Py<PyBytes>> {
-        let guard = lock_unpoison(&self.state);
-        let st = guard.as_ref()?;
-        if let IoHandle::Reader { index_path, .. } = &st.handle {
-            index_path.as_ref().map(|p| path_to_pybytes(py, p))
-        } else {
-            None
+        if self.closed() {
+            return None;
         }
+        self.cached_index_path
+            .as_ref()
+            .map(|p| path_to_pybytes(py, p))
     }
 }
 
 /// Register all VCF/BCF variant classes and unpickling helper into `_pysamx`.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // Register in the extension as well as any package wrapper: direct extension
+    // users and base checkouts must flush while Python streams are still alive.
+    m.py()
+        .import("atexit")?
+        .call_method1("register", (m.getattr("_flush_open_writers")?,))?;
     m.add_class::<PyVariantHeaderContig>()?;
     m.add_class::<PyVariantHeaderContigs>()?;
     m.add_class::<PyVariantHeaderFilter>()?;
@@ -3563,6 +4348,11 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyVariantFileIterator>()?;
     m.add_class::<PyVariantIndex>()?;
     m.add_class::<PyVariantFile>()?;
+    // PyO3 does not yet map Rust __del__ methods to tp_finalize. Installing a
+    // Python function lets CPython finalize cycles before any tp_clear runs,
+    // while file-like wrappers still have their attributes (e.g. self.raw).
+    let finalize = m.py().eval(c"lambda self: self._finalize()", None, None)?;
+    m.getattr("VariantFile")?.setattr("__del__", finalize)?;
     m.add_function(wrap_pyfunction!(_unpickle_variant_header, m)?)?;
     m.add_function(wrap_pyfunction!(_unpickle_variant_record, m)?)?;
     Ok(())

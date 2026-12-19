@@ -1058,6 +1058,8 @@ pub(crate) fn fetch_arrow_with_expr_impl(
     require_flags: u16,
     expr: Option<&str>,
 ) -> PyResult<PyArrowBatchStream> {
+    // Validate before opening the source; initial column allocations are bounded
+    // independently of this user-selected limit by RecordBatchBuilder.
     if batch_size == 0 {
         return Err(PyValueError::new_err("batch_size must be >= 1"));
     }

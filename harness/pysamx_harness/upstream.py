@@ -268,7 +268,7 @@ pysam.bcftools = bcftools
 sys.modules["pysam.bcftools"] = bcftools
 """
         audit_args = (
-            ["-k", "TestVCFFromVariantFile_"]
+            ["-k", "TestVCFFromVariantFile"]
             if audit_blocked and test_file.name != "samtools_test.py"
             else []
         )
@@ -427,7 +427,7 @@ def run_upstream(args: argparse.Namespace) -> int:
         for tf in test_files:
             if (
                 tf.name == "samtools_test.py"
-                or "TestVCFFromVariantFile_" in tf.read_text(encoding="utf-8")
+                or "TestVCFFromVariantFile" in tf.read_text(encoding="utf-8")
             ):
                 audit_results.append(
                     _run_single_test_file(

@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,15 @@ def find_samx_binary() -> str:
         if env_path.is_file() and os.access(env_path, os.X_OK):
             return str(env_path)
 
+    # Check the active Python environment's scripts/bin directory so direct
+    # `/path/to/venv/bin/python` invocations find the `samx` wheel dependency
+    # even without activating the virtualenv onto PATH.
+    for candidate_dir in (Path(sys.executable).parent, Path(sysconfig.get_path("scripts") or "")):
+        if str(candidate_dir):
+            cand = candidate_dir / exe
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+
     which_bin = shutil.which("samx")
     if which_bin:
         return which_bin
@@ -39,7 +49,8 @@ def find_samx_binary() -> str:
 
     raise FileNotFoundError(
         "Could not locate `samx` binary. Checked bundled pysamx/_bin/samx, "
-        "PYSAMX_SAMX_BIN, PATH, and /data/shared/samx-env/target/main/release/samx."
+        "PYSAMX_SAMX_BIN, active Python scripts directory, PATH, and "
+        "/data/shared/samx-env/target/main/release/samx."
     )
 
 

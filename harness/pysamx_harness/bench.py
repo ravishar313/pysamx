@@ -40,6 +40,7 @@ TRACK_A_NAMES: tuple[str, ...] = (
     "bam_scan_full",
     "tabix_fetch_100win",
     "vcf_scan",
+    "bcf_scan",
     "bam_scan_tags",
     "bam_fetch_100win",
     "bam_write_500k",
@@ -85,7 +86,7 @@ _WORKER_SCRIPT = textwrap.dedent(
     else:
         import pysam as mod
 
-    def ru_maxrss_mib() -> float:
+    def peak_rss_mib() -> float:
         if sys.platform == "win32":
             import ctypes
             class _PMC(ctypes.Structure):
@@ -113,6 +114,18 @@ _WORKER_SCRIPT = textwrap.dedent(
                 assert pmc.PeakWorkingSetSize > 0, "Zero RSS is invalid"
                 return (pmc.PeakWorkingSetSize + child_peak_bytes) / (1024.0 * 1024.0)
             raise OSError("GetProcessMemoryInfo failed; RSS is unavailable")
+        if sys.platform.startswith("linux"):
+            # ru_maxrss retains the parent's pre-exec peak on Linux; VmHWM
+            # belongs to this executable's lifetime and has no inherited floor.
+            with open("/proc/self/status", encoding="ascii") as status:
+                rss = next(int(line.split()[1]) for line in status if line.startswith("VmHWM:"))
+            if bench == "cli_flagstat_2m":
+                # Report the sum of worker and external samx peaks, as on other
+                # platforms (not a claim of simultaneous process-tree usage).
+                # Child rusage also retains a Python floor: sample the child's
+                # own post-exec high-water mark instead.
+                rss += child_peak_kib
+            return rss / 1024.0
         rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         if bench == "cli_flagstat_2m":
             rss += resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
@@ -141,6 +154,45 @@ _WORKER_SCRIPT = textwrap.dedent(
                 child_peak_bytes = max(child_peak_bytes, info.peak)
                 return result
         subprocess.Popen = _TrackedPopen
+
+    child_peak_kib = 0
+    if sys.platform.startswith("linux") and bench == "cli_flagstat_2m":
+        import threading
+        class _LinuxTrackedPopen(subprocess.Popen):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                # Popen returns after exec's close-on-exec handshake, so this
+                # never samples the forked Python image before exec.
+                self._rss_done = threading.Event()
+                self._rss_peak = 0
+                self._sample_rss()
+                self._rss_thread = threading.Thread(target=self._track_rss, daemon=True)
+                self._rss_thread.start()
+
+            def _sample_rss(self):
+                try:
+                    with open(f"/proc/{self.pid}/status", encoding="ascii") as status:
+                        for line in status:
+                            if line.startswith("VmHWM:"):
+                                self._rss_peak = max(self._rss_peak, int(line.split()[1]))
+                                break
+                except (FileNotFoundError, ProcessLookupError):
+                    pass
+
+            def _track_rss(self):
+                while not self._rss_done.wait(0.001):
+                    self._sample_rss()
+
+            def wait(self, *args, **kwargs):
+                global child_peak_kib
+                result = super().wait(*args, **kwargs)
+                self._rss_done.set()
+                self._rss_thread.join()
+                if not self._rss_peak:
+                    raise RuntimeError("Child exited before its Linux VmHWM could be measured")
+                child_peak_kib = max(child_peak_kib, self._rss_peak)
+                return result
+        subprocess.Popen = _LinuxTrackedPopen
 
     def digest_row(digest, row):
         digest.update(json.dumps(row, sort_keys=True, separators=(",", ":"), default=list).encode())
@@ -214,6 +266,16 @@ _WORKER_SCRIPT = textwrap.dedent(
                         acc = ((acc ^ len(s) ^ (ord(s[-1]) if s else 0)) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
                         n += 1
             return f"{n}:{acc:016x}"
+
+        if bench == "bcf_scan":
+            digest = hashlib.sha256()
+            n = 0
+            with mod.VariantFile(str(synth_dir / params["bcf"])) as f:
+                for r in f:
+                    digest_row(digest, [r.chrom, r.pos, r.ref, r.alts,
+                                        r.info["DP"], r.samples[0]["GT"]])
+                    n += 1
+            return f"{n}:{digest.hexdigest()}"
 
         if bench == "vcf_scan":
             vcf_root = synth_dir if params.get("vcf_synth") else data_dir
@@ -421,6 +483,12 @@ _WORKER_SCRIPT = textwrap.dedent(
                 "assert psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(p), p.cb) and p.peak > 0\n"
                 "print(p.peak/(1024*1024))\n"
             )
+        elif sys.platform.startswith("linux"):
+            rss_code = (
+                f"import {mod_name}; "
+                "print(next(int(s.split()[1]) for s in open('/proc/self/status') "
+                "if s.startswith('VmHWM:'))/1024)"
+            )
         else:
             rss_code = (
                 f"import resource, sys, {mod_name}; "
@@ -438,7 +506,10 @@ _WORKER_SCRIPT = textwrap.dedent(
             t0 = time.perf_counter()
             checksum = run_once()
             times.append(time.perf_counter() - t0)
-        print(json.dumps({"samples_s": times, "maxrss_mib": ru_maxrss_mib(), "checksum": checksum}))
+        payload = {"samples_s": times, "maxrss_mib": peak_rss_mib(), "checksum": checksum}
+        if sys.platform.startswith("linux") and bench == "cli_flagstat_2m":
+            payload["child_maxrss_mib"] = child_peak_kib / 1024.0
+        print(json.dumps(payload))
     """
 )
 
@@ -625,6 +696,7 @@ def _params_for_bench(bench: str, ds: dict[str, Any]) -> dict[str, Any]:
         "max_regions": ds.get("max_regions", 0),
         "tabix": ds.get("tabix"),
         "tabix_synth": ds.get("tabix_synth", False),
+        "bcf": ds.get("bcf"),
         "vcf": ds.get("vcf"),
         "vcf_synth": ds.get("vcf_synth", False),
         "cram": ds["cram"],
@@ -675,7 +747,9 @@ def _run_worker(
             "target": target,
             "bench": bench,
             "data_dir": "/data" if use_docker else ds["data_dir"],
-            "synth_dir": "/synth" if (use_docker and ds.get("synth_dir")) else ds.get("synth_dir"),
+            "synth_dir": "/synth"
+            if (use_docker and ds.get("synth_dir"))
+            else ds.get("synth_dir"),
             "work_dir": "/work" if use_docker else td,
             "warmup": warmup,
             "runs": runs,
@@ -742,16 +816,21 @@ def _run_worker(
         payload = json.loads(lines[-1])
         if float(payload["maxrss_mib"]) <= 0:
             raise RuntimeError(f"{target} {bench}: invalid zero RSS")
-        return {
+        result = {
             "timing": _stats(payload["samples_s"]),
             "maxrss_mib": round(float(payload["maxrss_mib"]), 2),
             "checksum": payload.get("checksum"),
         }
+        if "child_maxrss_mib" in payload:
+            result["child_maxrss_mib"] = round(float(payload["child_maxrss_mib"]), 2)
+        return result
 
 
 def _check_missing_dataset_file(bench: str, ds: dict[str, Any]) -> str | None:
     if bench == "tabix_fetch_100win" and not ds.get("tabix"):
         return "Indexed BED/VCF dataset not available"
+    if bench == "bcf_scan" and not ds.get("bcf"):
+        return "Synthetic BCF dataset not available"
     if bench == "vcf_scan" and not ds.get("vcf"):
         return "VCF.gz/BCF dataset not available"
     if bench == "cram_scan_500k" and not ds.get("cram"):
@@ -1154,6 +1233,9 @@ def _write_scoreboard(
         f"- **CPU pinning:** `{perf['cpuset'] or 'none'}` (taskset={perf['taskset_used']})",
         f"- **Oracle image:** `{perf['oracle_image'] or 'skipped'}`",
         "",
+        "- **RSS:** per-process peak (Linux `/proc/self/status` VmHWM; macOS rusage; Windows working set).",
+        "  CLI rows sum worker and external-child peaks; these need not occur simultaneously.",
+        "  Linux child VmHWM is sampled every 1 ms while the external command runs.",
         "## Track A — 1:1 pysam parity",
         "",
         "| Benchmark | Threads | pysam median (IQR) | pysamx median (IQR) | Speedup | pysam RSS (MiB) | pysamx RSS (MiB) |",
@@ -1361,51 +1443,59 @@ def run_benchmarks(args: argparse.Namespace) -> int:
     ds["tabix_synth"] = False
 
     synth_tmp: tempfile.TemporaryDirectory[str] | None = None
-    if ds["tabix"] is None or ds["vcf"] is None:
-        import pysamx
+    # Always create the paired synthetic VCF/BCF so BCF is measured on every
+    # platform and dataset tier, including --quick.
+    import pysamx
 
-        synth_tmp = tempfile.TemporaryDirectory(prefix="pysamx_bench_synth_")
-        synth_root = Path(synth_tmp.name)
-        if sys.platform != "win32":
-            os.chmod(synth_root, 0o755)
-        ds["synth_dir"] = str(synth_root)
-        if ds["tabix"] is None:
-            n_bed = 5_000 if args.quick else 50_000
-            bed_raw = synth_root / "bench_tabix.bed"
-            with bed_raw.open("w", encoding="ascii", newline="\n") as fh:
-                for i in range(n_bed):
-                    s = i * 5
-                    fh.write(f"chr1\t{s}\t{s + 50}\tfeat_{i}\t{(i % 1000)}\t+\n")
-            pysamx.tabix_index(str(bed_raw), preset="bed", force=True)
-            ds["tabix"] = "bench_tabix.bed.gz"
-            ds["tabix_synth"] = True
-        if ds["vcf"] is None:
-            n_vcf = 2_000 if args.quick else 20_000
-            vcf_raw = synth_root / "bench_variants.vcf"
-            with vcf_raw.open("w", encoding="ascii", newline="\n") as fh:
-                fh.write(
-                    "##fileformat=VCFv4.2\n"
-                    "##contig=<ID=chr1,length=5000000>\n"
-                    '##INFO=<ID=DP,Number=1,Type=Integer,Description="Depth">\n'
-                    '##INFO=<ID=AF,Number=A,Type=Float,Description="AF">\n'
-                    '##FORMAT=<ID=GT,Number=1,Type=String,Description="GT">\n'
-                    '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="DP">\n'
-                    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\tS3\tS4\n"
-                )
-                bases = ("A", "C", "G", "T")
-                gts = ("0/0", "0/1", "1/1", "0|1")
-                for i in range(n_vcf):
-                    pos = i * 10 + 1
-                    ref = bases[i & 3]
-                    alt = bases[(i + 1) & 3]
-                    dp = 20 + (i % 60)
-                    fh.write(
-                        f"chr1\t{pos}\trs{i}\t{ref}\t{alt}\t50\tPASS\tDP={dp};AF=0.25\tGT:DP\t"
-                        f"{gts[i & 3]}:{dp}\t{gts[(i + 1) & 3]}:{dp}\t{gts[(i + 2) & 3]}:{dp}\t{gts[(i + 3) & 3]}:{dp}\n"
-                    )
-            pysamx.tabix_index(str(vcf_raw), preset="vcf", force=True)
-            ds["vcf"] = "bench_variants.vcf.gz"
-            ds["vcf_synth"] = True
+    synth_tmp = tempfile.TemporaryDirectory(prefix="pysamx_bench_synth_")
+    synth_root = Path(synth_tmp.name)
+    if sys.platform != "win32":
+        os.chmod(synth_root, 0o755)
+    ds["synth_dir"] = str(synth_root)
+    if ds["tabix"] is None:
+        n_bed = 5_000 if args.quick else 50_000
+        bed_raw = synth_root / "bench_tabix.bed"
+        with bed_raw.open("w", encoding="ascii", newline="\n") as fh:
+            for i in range(n_bed):
+                s = i * 5
+                fh.write(f"chr1\t{s}\t{s + 50}\tfeat_{i}\t{(i % 1000)}\t+\n")
+        pysamx.tabix_index(str(bed_raw), preset="bed", force=True)
+        ds["tabix"] = "bench_tabix.bed.gz"
+        ds["tabix_synth"] = True
+    n_vcf = 20_000
+    vcf_raw = synth_root / "synth.vcf"
+    with vcf_raw.open("w", encoding="ascii", newline="\n") as fh:
+        fh.write(
+            "##fileformat=VCFv4.2\n"
+            "##contig=<ID=chr1,length=5000000>\n"
+            '##INFO=<ID=DP,Number=1,Type=Integer,Description="Depth">\n'
+            '##INFO=<ID=AF,Number=A,Type=Float,Description="AF">\n'
+            '##FORMAT=<ID=GT,Number=1,Type=String,Description="GT">\n'
+            '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="DP">\n'
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\tS3\tS4\n"
+        )
+        bases = ("A", "C", "G", "T")
+        gts = ("0/0", "0/1", "1/1", "0|1")
+        for i in range(n_vcf):
+            pos = i * 10 + 1
+            ref = bases[i & 3]
+            alt = bases[(i + 1) & 3]
+            dp = 20 + (i % 60)
+            fh.write(
+                f"chr1\t{pos}\trs{i}\t{ref}\t{alt}\t50\tPASS\tDP={dp};AF=0.25\tGT:DP\t"
+                f"{gts[i & 3]}:{dp}\t{gts[(i + 1) & 3]}:{dp}\t{gts[(i + 2) & 3]}:{dp}\t{gts[(i + 3) & 3]}:{dp}\n"
+            )
+    pysamx.tabix_index(str(vcf_raw), preset="vcf", force=True)
+    with pysamx.VariantFile(str(vcf_raw) + ".gz") as src:
+        with pysamx.VariantFile(
+            str(synth_root / "synth.bcf"), "wb", header=src.header
+        ) as dst:
+            for record in src:
+                dst.write(record)
+    ds["bcf"] = "synth.bcf"
+    if ds["vcf"] is None:
+        ds["vcf"] = "synth.vcf.gz"
+        ds["vcf_synth"] = True
     try:
         git_sha = subprocess.check_output(
             ["git", "rev-parse", "--short", "HEAD"],

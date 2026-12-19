@@ -109,7 +109,106 @@ def run_probe(mod, data_dir, work_dir):
         bcf_rec = next(br)
         bcf_span = [bcf_rec.start, bcf_rec.stop, bcf_rec.ref, list(bcf_rec.alts)]
 
+    # Include every real fixture, independently of the synthetic edge cases.
+    # Hash complete decoded fields (not filenames or compressed bytes).
+    import hashlib
+    import json
+    import math
+    import os
+    from pathlib import Path
+
+    def normalize(value):
+        if isinstance(value, float):
+            return round(value, 5) if math.isfinite(value) else str(value)
+        if isinstance(value, (tuple, list)):
+            return [normalize(v) for v in value]
+        if isinstance(value, dict):
+            return {k: normalize(v) for k, v in value.items()}
+        return value
+
+    roots = {"repo": data_dir.parent}
+    upstream = Path(
+        os.environ.get(
+            "PYSAMX_UPSTREAM_VCF",
+            "/data/shared/pysamx-env/upstream-pysam-0.24.1/tests/cbcf_data",
+        )
+    )
+    if upstream.is_dir():
+        roots["upstream"] = upstream
+    corpus = {}
+    counts = {}
+    for label, root in roots.items():
+        paths = sorted(
+            p
+            for p in root.rglob("*")
+            if p.is_file() and p.name.endswith((".vcf", ".vcf.gz", ".bcf"))
+        )
+        readable = records = 0
+        for path in paths:
+            fixture_key = label + "/" + path.relative_to(root).as_posix()
+            stage = "open"
+            n = 0
+            digest = hashlib.sha256()
+            try:
+                with VariantFile(str(path)) as vf:
+                    stage = "iter"
+                    for r in vf:
+                        info = {}
+                        for key, value in dict(r.info).items():
+                            entry = vf.header.info[key]
+                            # BCF readers expose an all-missing Number=A value
+                            # as None or (None,), and missing String elements as
+                            # None or '.'. Keep allele-vector shape and compare
+                            # the same VCF missing value in these representations.
+                            if entry.number == "A":
+                                if value is None:
+                                    value = (None,)
+                                if entry.type == "String":
+                                    value = tuple(
+                                        None if x == "." else x for x in value
+                                    )
+                            info[key] = value
+                        row = [
+                            r.chrom,
+                            r.pos,
+                            r.start,
+                            r.stop,
+                            r.id,
+                            r.ref,
+                            r.alts,
+                            r.qual,
+                            list(r.filter),
+                            info,
+                            {
+                                name: {"values": dict(sample), "phased": sample.phased}
+                                for name, sample in r.samples.items()
+                            },
+                        ]
+                        digest.update(
+                            json.dumps(
+                                normalize(row), sort_keys=True, ensure_ascii=True
+                            ).encode()
+                        )
+                        digest.update(b"\n")
+                        n += 1
+                corpus[fixture_key] = {"ok": True, "n": n, "sha256": digest.hexdigest()}
+                readable += 1
+            except Exception:
+                corpus[fixture_key] = {"ok": False, "stage": stage, "n": n}
+            records += n
+        counts[label] = {
+            "fixtures": len(paths),
+            "readable_fixtures": readable,
+            "error_fixtures": len(paths) - readable,
+            "records": records,
+        }
+
     return {
+        "corpus": corpus,
+        "corpus_summary": counts,
+        "corpus_normalizations": [
+            "Number=A missing INFO: None/(None,) and String '.'/None"
+        ],
         "hdr_filters": hdr_filters,
         "hdr_has_pass": "PASS" in hdr_filters,
         "hdr_order_filedate_before_contig": hdr_str.find("##fileDate")

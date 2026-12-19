@@ -235,16 +235,72 @@ impl PyAlignedSegment {
         }
     }
 
-    fn modified_bases_impl(&self, py: Python<'_>, forward: bool) -> PyResult<Py<PyDict>> {
+    fn modified_bases_impl(&self, py: Python<'_>, forward: bool) -> PyResult<Option<Py<PyDict>>> {
         let dict = PyDict::new(py);
         if self.bam.aux_get(b"MM").is_none() && self.bam.aux_get(b"Mm").is_none() {
-            return Ok(dict.unbind());
+            return Ok(Some(dict.unbind()));
         }
         let mut state = ModState::default();
         if state.parse(&self.bam).is_err() {
-            return Ok(dict.unbind());
+            return Ok(None);
         }
         let l_qseq = self.bam.l_qseq();
+        // ModState validates syntax but does not reject forward MM deltas that
+        // run beyond the last canonical base. Validate every group before
+        // exposing any partial result.
+        let mm = self
+            .bam
+            .aux_get(b"MM")
+            .or_else(|| self.bam.aux_get(b"Mm"))
+            .expect("MM checked");
+        for group in mm[1..]
+            .split(|&b| b == b';' || b == 0)
+            .filter(|g| !g.is_empty())
+        {
+            let Some(comma) = group.iter().position(|&b| b == b',') else {
+                continue;
+            };
+            let code = match group[0] {
+                b'A' => 1,
+                b'C' => 2,
+                b'G' => 4,
+                b'T' | b'U' => 8,
+                b'N' => 15,
+                _ => return Ok(None),
+            };
+            let code = if self.bam.flag() & BAM_FREVERSE != 0 {
+                match code {
+                    1 => 8,
+                    2 => 4,
+                    4 => 2,
+                    8 => 1,
+                    c => c,
+                }
+            } else {
+                code
+            };
+            let available = if code == 15 {
+                l_qseq
+            } else {
+                (0..l_qseq).filter(|&i| self.bam.seqi(i) == code).count()
+            };
+            let mut used = 0usize;
+            for delta in group[comma + 1..].split(|&b| b == b',') {
+                let delta = std::str::from_utf8(delta)
+                    .ok()
+                    .and_then(|d| d.parse::<usize>().ok());
+                let Some(next) = delta
+                    .and_then(|d| d.checked_add(1))
+                    .and_then(|d| used.checked_add(d))
+                else {
+                    return Ok(None);
+                };
+                if next > available {
+                    return Ok(None);
+                }
+                used = next;
+            }
+        }
         let is_rev = self.bam.flag() & BAM_FREVERSE != 0;
         let mut buf: Vec<BaseMod> = Vec::new();
         // BTreeMap keeps deterministic key order.
@@ -256,7 +312,7 @@ impl PyAlignedSegment {
         let mut grouped: BTreeMap<ModKey, Vec<(usize, i32)>> = BTreeMap::new();
         for qpos in 0..l_qseq {
             if state.next_pos(&self.bam, &mut buf).is_err() {
-                break;
+                return Ok(None);
             }
             let reported_pos = if forward && is_rev {
                 l_qseq - 1 - qpos
@@ -295,7 +351,7 @@ impl PyAlignedSegment {
             let py_val = PyList::new(py, entries)?;
             dict.set_item(py_key, py_val)?;
         }
-        Ok(dict.unbind())
+        Ok(Some(dict.unbind()))
     }
 }
 
@@ -782,7 +838,7 @@ impl PyAlignedSegment {
 
     #[getter]
     fn cigar(&self) -> Option<Vec<(u32, u32)>> {
-        self.cigartuples()
+        Some(self.cigartuples().unwrap_or_default())
     }
 
     #[setter]
@@ -1557,15 +1613,85 @@ impl PyAlignedSegment {
         set_tags(py, &mut self.bam, tags)
     }
 
+    #[getter]
+    fn positions(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        self.get_reference_positions(py, false)
+    }
+
+    #[getter(aligned_pairs)]
+    fn aligned_pairs_prop(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        self.get_aligned_pairs(py, false, false, false)
+    }
+
+    #[getter(blocks)]
+    fn blocks_prop(&self) -> Vec<(i64, i64)> {
+        self.get_blocks()
+    }
+
+    #[getter]
+    fn rlen(&self) -> usize {
+        self.query_length()
+    }
+
+    #[getter]
+    fn inferred_length(&self) -> Option<usize> {
+        self.infer_query_length()
+    }
+
+    #[getter]
+    fn rnext(&self) -> i32 {
+        self.next_reference_id()
+    }
+
+    #[setter]
+    fn set_rnext(&mut self, tid: i32) -> PyResult<()> {
+        self.set_next_reference_id(tid)
+    }
+
+    #[getter]
+    fn pnext(&self) -> i64 {
+        self.next_reference_start()
+    }
+
+    #[setter]
+    fn set_pnext(&mut self, pos: i64) {
+        self.set_next_reference_start(pos);
+    }
+
+    #[getter]
+    fn isize(&self) -> i64 {
+        self.template_length()
+    }
+
+    #[setter]
+    fn set_isize(&mut self, len: i64) {
+        self.set_template_length(len);
+    }
+
+    fn overlap(&self, start: i64, stop: i64) -> Option<i64> {
+        self.get_overlap(start, stop)
+    }
+
+    #[pyo3(signature = (htsfile = None))]
+    fn tostring(&self, htsfile: Option<&Bound<'_, PyAny>>) -> PyResult<String> {
+        let _ = htsfile;
+        self.to_string()
+    }
+
+    #[getter]
+    fn query_alignment_qualities_str(&self) -> Option<String> {
+        self.qqual()
+    }
+
     // ---- base modifications ----
 
     #[getter]
-    fn modified_bases(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+    fn modified_bases(&self, py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
         self.modified_bases_impl(py, false)
     }
 
     #[getter]
-    fn modified_bases_forward(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+    fn modified_bases_forward(&self, py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
         self.modified_bases_impl(py, true)
     }
 

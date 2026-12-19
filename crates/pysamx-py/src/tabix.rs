@@ -12,7 +12,6 @@ use pyo3::exceptions::{
     PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::sync::MutexExt;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PySlice, PyString, PyTuple};
 use pysamx_core::tabix::{self, TabixHandle, TabixIndexOptions, TabixRecordIter};
 
@@ -1141,9 +1140,9 @@ impl GffInner {
 }
 
 fn gff_snapshot(inner: &Mutex<GffInner>, py: Python<'_>) -> GffInner {
-    let guard = inner
-        .lock_py_attached(py)
-        .unwrap_or_else(|p| p.into_inner());
+    // The GC traversal takes this mutex while the world is stopped. Keep every
+    // critical section attached and free of Python allocation/callbacks.
+    let guard = inner.lock().unwrap_or_else(|p| p.into_inner());
     GffInner {
         fields: guard.fields.clone(),
         attr_dict: guard.attr_dict.as_ref().map(|d| d.clone_ref(py)),
@@ -1167,12 +1166,18 @@ fn gff_dict(
     is_gff3: bool,
     encoding: &str,
 ) -> PyResult<Py<PyDict>> {
+    // Cached dictionaries need only a refcount increment, not a field snapshot.
+    let cached = {
+        let guard = inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.attr_dict.as_ref().map(|d| d.clone_ref(py))
+    };
+    if let Some(dict) = cached {
+        return Ok(dict);
+    }
     loop {
         let mut snapshot = gff_snapshot(inner, py);
         let dict = snapshot.ensure_attr_dict(py, is_gff3, encoding)?;
-        let mut guard = inner
-            .lock_py_attached(py)
-            .unwrap_or_else(|p| p.into_inner());
+        let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(d) = &guard.attr_dict {
             return Ok(d.clone_ref(py));
         }
@@ -1209,14 +1214,10 @@ fn gff_setattr(
         let mut snapshot = gff_snapshot(inner, py);
         snapshot.setattr(py, key, value, is_gff3, encoding)?;
         let old_dict = {
-            let mut guard = inner
-                .lock_py_attached(py)
-                .unwrap_or_else(|p| p.into_inner());
-            let target = guard
-                .fields
-                .get_mut(idx)
-                .ok_or_else(|| PyIndexError::new_err("list index out of range"))?;
-            *target = snapshot.fields[idx].take();
+            let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
+            // snapshot.setattr already validated the index. Field count is
+            // immutable, so indexing cannot fail inside the critical section.
+            guard.fields[idx] = snapshot.fields[idx].take();
             if idx == 8 {
                 guard.attr_dict_dirty = false;
                 guard.attr_dict.take()
@@ -1229,7 +1230,7 @@ fn gff_setattr(
         let dict = gff_dict(inner, py, is_gff3, encoding)?;
         dict.bind(py).set_item(key, value)?;
         inner
-            .lock_py_attached(py)
+            .lock()
             .unwrap_or_else(|p| p.into_inner())
             .attr_dict_dirty = true;
     }
@@ -1308,12 +1309,12 @@ impl PyGTFProxy {
         gff_snapshot(&self.inner, py).get_dot_or_str(py, 2, &self.encoding)
     }
     #[getter]
-    fn start(&self) -> PyResult<i64> {
-        self.lock_inner().get_start()
+    fn start(&self, py: Python<'_>) -> PyResult<i64> {
+        gff_snapshot(&self.inner, py).get_start()
     }
     #[getter]
-    fn end(&self) -> PyResult<i64> {
-        self.lock_inner().get_end()
+    fn end(&self, py: Python<'_>) -> PyResult<i64> {
+        gff_snapshot(&self.inner, py).get_end()
     }
     #[getter]
     fn score<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -1370,12 +1371,12 @@ impl PyGTFProxy {
         let owned = d.copy()?.unbind();
         let s = format_attr_dict(py, &owned, false)?;
         let value = encode_value(s.into_pyobject(py)?.as_any(), &self.encoding)?;
+        if self.lock_inner().fields.len() <= 8 {
+            return Err(PyIndexError::new_err("list index out of range"));
+        }
         let old = {
             let mut inner = self.lock_inner();
-            *inner
-                .fields
-                .get_mut(8)
-                .ok_or_else(|| PyIndexError::new_err("list index out of range"))? = value;
+            inner.fields[8] = value;
             inner.attr_dict_dirty = false;
             inner.attr_dict.take()
         };
@@ -1409,9 +1410,10 @@ impl PyGTFProxy {
 
     fn __setitem__(&self, index: isize, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let value = encode_value(value, &self.encoding)?;
+        let len = self.lock_inner().fields.len();
+        let i = norm_index(index, len)?;
         let old = {
             let mut inner = self.lock_inner();
-            let i = norm_index(index, inner.fields.len())?;
             inner.fields[i] = value;
             if i == 8 {
                 inner.attr_dict_dirty = false;
@@ -1563,12 +1565,12 @@ impl PyGFF3Proxy {
         gff_snapshot(&self.inner, py).get_dot_or_str(py, 2, &self.encoding)
     }
     #[getter]
-    fn start(&self) -> PyResult<i64> {
-        self.lock_inner().get_start()
+    fn start(&self, py: Python<'_>) -> PyResult<i64> {
+        gff_snapshot(&self.inner, py).get_start()
     }
     #[getter]
-    fn end(&self) -> PyResult<i64> {
-        self.lock_inner().get_end()
+    fn end(&self, py: Python<'_>) -> PyResult<i64> {
+        gff_snapshot(&self.inner, py).get_end()
     }
     #[getter]
     fn score<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -1620,12 +1622,12 @@ impl PyGFF3Proxy {
         let owned = d.copy()?.unbind();
         let s = format_attr_dict(py, &owned, true)?;
         let value = encode_value(s.into_pyobject(py)?.as_any(), &self.encoding)?;
+        if self.lock_inner().fields.len() <= 8 {
+            return Err(PyIndexError::new_err("list index out of range"));
+        }
         let old = {
             let mut inner = self.lock_inner();
-            *inner
-                .fields
-                .get_mut(8)
-                .ok_or_else(|| PyIndexError::new_err("list index out of range"))? = value;
+            inner.fields[8] = value;
             inner.attr_dict_dirty = false;
             inner.attr_dict.take()
         };
@@ -1659,9 +1661,10 @@ impl PyGFF3Proxy {
 
     fn __setitem__(&self, index: isize, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let value = encode_value(value, &self.encoding)?;
+        let len = self.lock_inner().fields.len();
+        let i = norm_index(index, len)?;
         let old = {
             let mut inner = self.lock_inner();
-            let i = norm_index(index, inner.fields.len())?;
             inner.fields[i] = value;
             if i == 8 {
                 inner.attr_dict_dirty = false;
@@ -2030,22 +2033,25 @@ impl PyTabixIterator {
             return Ok(None);
         };
         let next = it.next_line().map_err(io_err)?;
+        drop(guard);
         let Some(raw) = next else {
-            *guard = None;
             return Ok(None);
         };
         wrap_raw_row(py, &raw, &self.encoding, self.parser).map(Some)
     }
 }
 
-#[pyclass(name = "TabixFile", module = "pysamx", subclass)]
+#[pyclass(name = "TabixFile", module = "pysamx", extends = crate::shared::PyHTSFile, subclass)]
 pub struct PyTabixFile {
     filename: String,
+    selected_index: String,
+    threads: i32,
     encoding: String,
     default_parser: ParserKind,
     closed_flag: Arc<AtomicBool>,
     inner: Mutex<Option<Arc<TabixHandle>>>,
     shared_full_scan: Mutex<Option<Arc<Mutex<Option<TabixRecordIter>>>>>,
+    last_cursor: Mutex<Option<Arc<Mutex<Option<TabixRecordIter>>>>>,
 }
 
 impl PyTabixFile {
@@ -2069,8 +2075,7 @@ impl PyTabixFile {
         index: Option<&Bound<'_, PyAny>>,
         encoding: &str,
         threads: i32,
-    ) -> PyResult<Self> {
-        let _ = threads;
+    ) -> PyResult<PyClassInitializer<Self>> {
         if mode != "r" && mode != "rb" {
             return Err(PyValueError::new_err(format!(
                 "invalid TabixFile mode: {mode:?}"
@@ -2085,19 +2090,177 @@ impl PyTabixFile {
         let handle = TabixHandle::open(Path::new(&path_str), index_str.as_deref().map(Path::new))
             .map_err(io_err)?;
 
-        Ok(Self {
-            filename: path_str,
-            encoding: encoding.to_string(),
-            default_parser,
-            closed_flag: Arc::new(AtomicBool::new(false)),
-            inner: Mutex::new(Some(Arc::new(handle))),
-            shared_full_scan: Mutex::new(None),
-        })
+        let selected_index = handle.index_path().to_owned();
+        Ok(
+            PyClassInitializer::from(crate::shared::PyHTSFile::base()).add_subclass(Self {
+                filename: path_str,
+                selected_index,
+                threads: threads.max(1),
+                encoding: encoding.to_string(),
+                default_parser,
+                closed_flag: Arc::new(AtomicBool::new(false)),
+                inner: Mutex::new(Some(Arc::new(handle))),
+                shared_full_scan: Mutex::new(None),
+                last_cursor: Mutex::new(None),
+            }),
+        )
     }
 
     #[getter]
     fn filename<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         PyBytes::new(py, self.filename.as_bytes())
+    }
+
+    #[getter]
+    fn is_closed(&self) -> bool {
+        self.closed()
+    }
+
+    #[getter]
+    fn is_read(&self) -> bool {
+        !self.closed()
+    }
+
+    #[getter]
+    fn is_write(&self) -> bool {
+        false
+    }
+
+    #[getter]
+    fn is_stream(&self) -> bool {
+        self.filename == "-"
+    }
+
+    #[getter]
+    fn is_remote(&self) -> bool {
+        samx_core::remote::is_url(&self.filename)
+    }
+
+    #[getter]
+    fn is_bam(&self) -> bool {
+        false
+    }
+    #[getter]
+    fn is_cram(&self) -> bool {
+        false
+    }
+    #[getter]
+    fn is_sam(&self) -> bool {
+        false
+    }
+    #[getter]
+    fn is_vcf(&self) -> bool {
+        false
+    }
+    #[getter]
+    fn is_bcf(&self) -> bool {
+        false
+    }
+
+    #[getter]
+    fn mode(&self) -> &str {
+        "r"
+    }
+
+    #[getter]
+    fn threads(&self) -> i32 {
+        self.threads
+    }
+
+    #[getter]
+    fn filename_index<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, self.selected_index.as_bytes())
+    }
+
+    #[getter]
+    fn index_filename(&self) -> Option<String> {
+        None
+    }
+
+    // pysam's TabixFile inherits these HTSFile methods without implementing
+    // reference-ID translation. Preserve its NotImplementedError contract.
+    fn get_tid(&self, reference: &str) -> PyResult<i32> {
+        let _ = reference;
+        Err(PyNotImplementedError::new_err(()))
+    }
+    fn get_reference_name(&self, tid: i32) -> PyResult<String> {
+        let _ = tid;
+        Err(PyNotImplementedError::new_err(()))
+    }
+    fn is_valid_tid(&self, tid: i32) -> PyResult<bool> {
+        let _ = tid;
+        Err(PyNotImplementedError::new_err(()))
+    }
+    fn is_valid_reference_name(&self, reference: &str) -> PyResult<bool> {
+        let _ = reference;
+        Err(PyNotImplementedError::new_err(()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (contig=None, start=None, stop=None, region=None, tid=None, reference=None, end=None))]
+    fn parse_region(
+        &self,
+        contig: Option<&str>,
+        start: Option<i64>,
+        stop: Option<i64>,
+        region: Option<&str>,
+        tid: Option<i32>,
+        reference: Option<&str>,
+        end: Option<i64>,
+    ) -> PyResult<(i32, i32, i64, i64)> {
+        if contig.is_some() || reference.is_some() || region.is_some() || tid.is_some() {
+            return Err(PyNotImplementedError::new_err(()));
+        }
+        // With no reference supplied pysam ignores coordinate arguments.
+        let _ = (start, stop, end);
+        Ok((0, 0, 0, i64::from(i32::MAX)))
+    }
+
+    fn flush(&self) {}
+
+    fn reset(&self) -> PyResult<i32> {
+        self.seek(0, 0)
+    }
+
+    fn tell(&self) -> PyResult<u64> {
+        self.handle()?;
+        let cursor = self.last_cursor.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(cursor
+            .as_ref()
+            .and_then(|it| {
+                it.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .map(TabixRecordIter::tell)
+            })
+            .unwrap_or(0))
+    }
+
+    #[pyo3(signature = (offset, whence=0))]
+    fn seek(&self, offset: u64, whence: i32) -> PyResult<i32> {
+        let handle = self.handle()?;
+        if whence != 0 {
+            return Ok(-1);
+        }
+        let mut shared = self
+            .shared_full_scan
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut cursor = self.last_cursor.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(it) = cursor.as_ref() {
+            let mut guard = it.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(record_iter) = guard.as_mut() {
+                record_iter.seek(offset).map_err(io_err)?;
+                *shared = Some(Arc::clone(it));
+                return Ok(0);
+            }
+        }
+        let mut it = handle.iter_records(None, None, None).map_err(io_err)?;
+        it.seek(offset).map_err(io_err)?;
+        let it = Arc::new(Mutex::new(Some(it)));
+        *shared = Some(Arc::clone(&it));
+        *cursor = Some(it);
+        Ok(0)
     }
 
     #[getter]
@@ -2138,6 +2301,7 @@ impl PyTabixFile {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *shared = None;
+        *self.last_cursor.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -2209,6 +2373,8 @@ impl PyTabixFile {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .is_some();
                 if alive {
+                    *self.last_cursor.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(Arc::clone(existing));
                     return Ok(PyTabixIterator {
                         iter: Arc::clone(existing),
                         parent_closed,
@@ -2225,6 +2391,7 @@ impl PyTabixFile {
                 })?;
             let arc = Arc::new(Mutex::new(Some(it)));
             *shared = Some(Arc::clone(&arc));
+            *self.last_cursor.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&arc));
             return Ok(PyTabixIterator {
                 iter: arc,
                 parent_closed,
@@ -2240,8 +2407,12 @@ impl PyTabixFile {
                 _ => io_err(err),
             })?;
 
+        let iter = Arc::new(Mutex::new(Some(it)));
+        if !multiple_iterators {
+            *self.last_cursor.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&iter));
+        }
         Ok(PyTabixIterator {
-            iter: Arc::new(Mutex::new(Some(it))),
+            iter,
             parent_closed,
             encoding: self.encoding.clone(),
             parser: parser_kind,

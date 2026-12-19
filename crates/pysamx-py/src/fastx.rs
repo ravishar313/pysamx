@@ -637,11 +637,13 @@ impl PyFastxFile {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = None;
-        let mut pguard = self
+        drop(guard);
+        let old = self
             .current_proxy
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *pguard = None;
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        drop(old);
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -682,23 +684,34 @@ impl PyFastxFile {
                 },
             )?));
         }
-        let mut pguard = self
-            .current_proxy
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(ref existing) = *pguard {
-            existing.get().overwrite_from(rec);
-            Ok(Some(existing.clone_ref(py)))
-        } else {
-            let proxy = Py::new(
-                py,
-                PyFastqProxy {
-                    inner: Mutex::new(rec),
-                },
-            )?;
-            *pguard = Some(proxy.clone_ref(py));
-            Ok(Some(proxy))
+        // GC traverses current_proxy, so never allocate, detach, or decref
+        // Python objects while holding it.
+        {
+            let guard = self.current_proxy.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = &*guard {
+                existing.get().overwrite_from(rec);
+                return Ok(Some(existing.clone_ref(py)));
+            }
         }
+        let proxy = Py::new(
+            py,
+            PyFastqProxy {
+                inner: Mutex::new(rec),
+            },
+        )?;
+        let raced_record = proxy.get().snapshot();
+        let result = {
+            let mut guard = self.current_proxy.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = &*guard {
+                existing.get().overwrite_from(raced_record);
+                existing.clone_ref(py)
+            } else {
+                *guard = Some(proxy.clone_ref(py));
+                proxy.clone_ref(py)
+            }
+        };
+        drop(proxy);
+        Ok(Some(result))
     }
 }
 

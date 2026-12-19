@@ -88,7 +88,9 @@ def test_cli_command_usage() -> None:
 
 def test_pysam_utility_aliases() -> None:
     assert pysamx.AlignedRead is pysamx.AlignedSegment
-    assert pysamx.HTSFile is pysamx.AlignmentFile
+    assert issubclass(pysamx.AlignmentFile, pysamx.HTSFile)
+    assert issubclass(pysamx.VariantFile, pysamx.HTSFile)
+    assert issubclass(pysamx.TabixFile, pysamx.HTSFile)
     assert pysamx.parse_region(region="chr1:11-20") == ("chr1", 10, 20)
     assert pysamx.parse_region(reference="chr1", start=10, end=20) == ("chr1", 10, 20)
     saved = pysamx.get_encoding_error_handler()

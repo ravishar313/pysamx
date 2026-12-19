@@ -7,7 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use noodles::csi::BinningIndex;
@@ -20,7 +20,7 @@ use pyo3::exceptions::{
 };
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
-use pyo3::types::{PyAnyMethods, PyBytes, PyDict, PyList, PyTuple};
+use pyo3::types::{PyAnyMethods, PyBytes, PyCFunction, PyDict, PyList, PyTuple};
 
 use pysamx_core::io_bridge::{SeekableInput, SharedBuffer, SharedBytes, StreamFormat};
 use samx_core::cram_write::CramOptions;
@@ -34,7 +34,9 @@ use samx_core::region::{IndexedReader, Region, find_index, parse as parse_region
 use crate::header::PyAlignmentHeader;
 use crate::segment::PyAlignedSegment;
 use crate::shared::{
-    bam_to_disk_bytes, bam_to_record_buf, io_err, record_buf_to_bam, sam_record_buf_to_bam,
+    PyHTSFile, PyStreamOwner, bam_to_disk_bytes, bam_to_record_buf, io_err, lock_no_reenter,
+    lock_no_reenter_detached, record_buf_to_bam, register_open_writer, sam_record_buf_to_bam,
+    unregister_open_writer,
 };
 
 const CLOSED_ERR: &str = "I/O operation on closed file";
@@ -113,27 +115,6 @@ fn extra_threads(user_threads: usize) -> usize {
 // ---------------------------------------------------------------------------
 // Python file-like stream adapters (`Send`)
 // ---------------------------------------------------------------------------
-
-// Python owns the GC-visible edge. Stream adapters keep only weak Rust references,
-// so opaque Rust I/O state never hides a strong Python reference from the collector.
-#[pyclass]
-struct PyStreamOwner {
-    obj: Option<Arc<Py<PyAny>>>,
-}
-
-#[pymethods]
-impl PyStreamOwner {
-    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        if let Some(obj) = &self.obj {
-            visit.call(obj.as_ref())?;
-        }
-        Ok(())
-    }
-
-    fn __clear__(&mut self) {
-        self.obj = None;
-    }
-}
 
 fn stream_object(obj: &Weak<Py<PyAny>>) -> io::Result<Arc<Py<PyAny>>> {
     obj.upgrade()
@@ -222,7 +203,7 @@ impl Write for PyFileWriter {
                 .call_method1("write", (py_bytes,))
                 .map_err(|e| io::Error::other(e.to_string()))?;
             match res.extract::<usize>() {
-                Ok(n) => Ok(n),
+                Ok(n) => Ok(n.min(buf.len())),
                 Err(_) => Ok(buf.len()),
             }
         })
@@ -653,44 +634,48 @@ impl CramSeqState {
             if self.eof {
                 return Ok(None);
             }
-            if self.reader.read_container(&mut self.container)? == 0 {
-                self.eof = true;
-                return Ok(None);
-            }
-            let repo = self.reader.reference_sequence_repository().clone();
-            let mut conv = CramRaw::new(header.parsed(), false, &self.prefix);
-            let mut batch: VecDeque<Bam> = VecDeque::new();
-            let mut first_err: Option<io::Error> = None;
-            cram::io::reader::visit_container_with(
-                header.parsed(),
-                &self.container,
-                &repo,
-                false,
-                &mut |rec| match conv.encode(rec) {
-                    Ok(raw) => {
-                        let mut bam = Bam::default();
-                        match bam.load(raw.to_vec()) {
-                            Ok(()) => {
-                                batch.push_back(bam);
-                                Ok(true)
-                            }
-                            Err(e) => {
-                                first_err = Some(e);
-                                Ok(false)
-                            }
+            self.buffer = self.read_batch(header)?.unwrap_or_default();
+        }
+    }
+
+    fn read_batch(&mut self, header: &Header) -> io::Result<Option<VecDeque<Bam>>> {
+        if self.reader.read_container(&mut self.container)? == 0 {
+            self.eof = true;
+            return Ok(None);
+        }
+        let repo = self.reader.reference_sequence_repository().clone();
+        let mut conv = CramRaw::new(header.parsed(), false, &self.prefix);
+        let mut batch: VecDeque<Bam> = VecDeque::new();
+        let mut first_err: Option<io::Error> = None;
+        cram::io::reader::visit_container_with(
+            header.parsed(),
+            &self.container,
+            &repo,
+            false,
+            &mut |rec| match conv.encode(rec) {
+                Ok(raw) => {
+                    let mut bam = Bam::default();
+                    match bam.load(raw.to_vec()) {
+                        Ok(()) => {
+                            batch.push_back(bam);
+                            Ok(true)
+                        }
+                        Err(e) => {
+                            first_err = Some(e);
+                            Ok(false)
                         }
                     }
-                    Err(e) => {
-                        first_err = Some(e);
-                        Ok(false)
-                    }
-                },
-            )?;
-            if let Some(e) = first_err {
-                return Err(e);
-            }
-            self.buffer = batch;
+                }
+                Err(e) => {
+                    first_err = Some(e);
+                    Ok(false)
+                }
+            },
+        )?;
+        if let Some(e) = first_err {
+            return Err(e);
         }
+        Ok(Some(batch))
     }
 
     fn reset(&mut self) -> io::Result<()> {
@@ -993,9 +978,8 @@ fn open_input_from_source(
         Python::attach(|py| {
             let obj = owner
                 .borrow(py)
-                .obj
-                .as_ref()
-                .cloned()
+                .downgrade()
+                .and_then(|obj| obj.upgrade())
                 .ok_or_else(|| io::Error::other("Python stream has been cleared"))?;
             let obj = obj.bind(py);
             let saved = obj
@@ -1116,6 +1100,22 @@ enum IterSource {
         offsets: VecDeque<u64>,
         header: Arc<Header>,
     },
+    /// Seekable descriptors and Python streams share the parent's reader.
+    ParentOffsets {
+        state: Arc<Mutex<Option<HandleState>>>,
+        offsets: VecDeque<(u64, Option<u32>)>,
+        cached_offset: Option<u64>,
+        cached_records: Vec<Bam>,
+        header: Arc<Header>,
+    },
+    /// CRAM name lookup keeps at most one decoded container in memory.
+    CramOffsets {
+        reader: Box<CramSeqState>,
+        offsets: VecDeque<(u64, u32)>,
+        cached_offset: Option<u64>,
+        cached_records: Vec<Bam>,
+        header: Arc<Header>,
+    },
     /// Immediately exhausted iterator.
     Empty,
 }
@@ -1166,6 +1166,8 @@ pub struct PyAlignmentIterator {
     parent_state: Option<Arc<Mutex<Option<HandleState>>>>,
     filter: Option<IterFilter>,
     py_file: Option<Py<PyStreamOwner>>,
+    owner: Option<Py<PyAlignmentFile>>,
+    lock_owner_tid: Arc<AtomicU64>,
 }
 
 impl PyAlignmentIterator {
@@ -1178,7 +1180,15 @@ impl PyAlignmentIterator {
             parent_state,
             filter: None,
             py_file: None,
+            owner: None,
+            lock_owner_tid: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    fn with_parent(mut self, slf: &Bound<'_, PyAlignmentFile>) -> Self {
+        self.lock_owner_tid = Arc::clone(&slf.borrow().lock_owner_tid);
+        self.owner = Some(slf.clone().unbind());
+        self
     }
 
     fn with_owner(mut self, owner: Option<&Py<PyStreamOwner>>) -> Self {
@@ -1194,7 +1204,7 @@ impl PyAlignmentIterator {
     fn next_bam_internal(&self) -> PyResult<Option<Bam>> {
         // If tied to a parent handle (non-multiple_iterators), verify parent is still open.
         if let Some(parent) = &self.parent_state {
-            let guard = parent.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = lock_no_reenter_detached(parent, &self.lock_owner_tid, "AlignmentFile")?;
             if guard.is_none() {
                 return Err(closed_err());
             }
@@ -1215,6 +1225,86 @@ impl PyAlignmentIterator {
                 }
                 return Ok(Some(bam));
             },
+            IterSource::ParentOffsets {
+                state,
+                offsets,
+                cached_offset,
+                cached_records,
+                header,
+            } => {
+                let Some((offset, ordinal)) = offsets.pop_front() else {
+                    return Ok(None);
+                };
+                let mut parent =
+                    lock_no_reenter_detached(state, &self.lock_owner_tid, "AlignmentFile")?;
+                let Some(HandleState::Reader(reader)) = parent.as_mut() else {
+                    return Err(closed_err());
+                };
+                if let Some(ordinal) = ordinal {
+                    if *cached_offset != Some(offset) {
+                        let SeqReader::Cram(reader) = reader else {
+                            unreachable!("CRAM name offsets");
+                        };
+                        let saved = reader
+                            .reader
+                            .seek(SeekFrom::Current(0))
+                            .map_err(stream_io_err)?;
+                        reader
+                            .reader
+                            .seek(SeekFrom::Start(offset))
+                            .map_err(stream_io_err)?;
+                        let batch = reader.read_batch(header).map_err(stream_io_err);
+                        let restored = reader
+                            .reader
+                            .seek(SeekFrom::Start(saved))
+                            .map_err(stream_io_err);
+                        *cached_records = batch?.unwrap_or_default().into();
+                        restored?;
+                        *cached_offset = Some(offset);
+                    }
+                    cached_records
+                        .get(ordinal as usize)
+                        .cloned()
+                        .map(Some)
+                        .ok_or_else(|| PyOSError::new_err("CRAM name index record out of range"))
+                } else {
+                    let saved = reader.tell().map_err(stream_io_err)?;
+                    reader.seek(offset as i64).map_err(stream_io_err)?;
+                    let bam = reader.next_bam(header).map_err(stream_io_err);
+                    let restored = reader.seek(saved).map_err(stream_io_err);
+                    let bam = bam?;
+                    restored?;
+                    Ok(bam)
+                }
+            }
+            IterSource::CramOffsets {
+                reader,
+                offsets,
+                cached_offset,
+                cached_records,
+                header,
+            } => {
+                let Some((offset, ordinal)) = offsets.pop_front() else {
+                    return Ok(None);
+                };
+                if *cached_offset != Some(offset) {
+                    reader
+                        .reader
+                        .seek(SeekFrom::Start(offset))
+                        .map_err(stream_io_err)?;
+                    *cached_records = reader
+                        .read_batch(header)
+                        .map_err(stream_io_err)?
+                        .unwrap_or_default()
+                        .into();
+                    *cached_offset = Some(offset);
+                }
+                cached_records
+                    .get(ordinal as usize)
+                    .cloned()
+                    .map(Some)
+                    .ok_or_else(|| PyOSError::new_err("CRAM name index record out of range"))
+            }
             IterSource::Offsets {
                 reader,
                 offsets,
@@ -1316,7 +1406,8 @@ impl PyAlignmentIterator {
                 if remaining == &Some(0) {
                     return Ok(None);
                 }
-                let mut pguard = state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut pguard =
+                    lock_no_reenter_detached(state, &self.lock_owner_tid, "AlignmentFile")?;
                 let Some(HandleState::Reader(reader)) = pguard.as_mut() else {
                     return Err(closed_err());
                 };
@@ -1347,7 +1438,9 @@ impl PyAlignmentIterator {
             | IterSource::BamQuery { header, .. }
             | IterSource::Buffered { header, .. }
             | IterSource::Streaming { header, .. }
-            | IterSource::Offsets { header, .. } => Some(Arc::clone(header)),
+            | IterSource::Offsets { header, .. }
+            | IterSource::CramOffsets { header, .. }
+            | IterSource::ParentOffsets { header, .. } => Some(Arc::clone(header)),
             IterSource::Empty => None,
         }
     }
@@ -1356,6 +1449,9 @@ impl PyAlignmentIterator {
 #[pymethods]
 impl PyAlignmentIterator {
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Some(owner) = &self.owner {
+            visit.call(owner)?;
+        }
         if let Some(owner) = &self.py_file {
             visit.call(owner)?;
         }
@@ -1365,6 +1461,7 @@ impl PyAlignmentIterator {
     fn __clear__(&mut self) {
         *self.source.get_mut().unwrap_or_else(|e| e.into_inner()) = IterSource::Empty;
         self.parent_state = None;
+        self.owner = None;
         self.py_file = None;
     }
 
@@ -1373,6 +1470,13 @@ impl PyAlignmentIterator {
     }
 
     fn __next__(&self, py: Python<'_>) -> PyResult<Option<PyAlignedSegment>> {
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.borrow(py).is_closed())
+        {
+            return Err(closed_err());
+        }
         let (next, header) =
             py.detach(|| -> PyResult<_> { Ok((self.next_bam_internal()?, self.header_arc())) })?;
         Ok(next.map(|bam| PyAlignedSegment::from_bam(bam, header)))
@@ -1544,7 +1648,28 @@ fn callback_accepts(
 // `AlignmentFile`
 // ---------------------------------------------------------------------------
 
-#[pyclass(subclass, name = "AlignmentFile", module = "pysamx")]
+// Weakref callbacks run before cyclic GC clears any Python instance dict.
+// This token makes writer finalization independent of wrapper/owner clear order.
+#[pyclass(weakref)]
+struct AlignmentWriterFinalizer {
+    owner: Option<Py<PyStreamOwner>>,
+}
+
+#[pymethods]
+impl AlignmentWriterFinalizer {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Some(owner) = &self.owner {
+            visit.call(owner)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        self.owner = None;
+    }
+}
+
+#[pyclass(subclass, name = "AlignmentFile", module = "pysamx", extends = PyHTSFile)]
 pub struct PyAlignmentFile {
     filename: Option<String>,
     mode: String,
@@ -1555,13 +1680,71 @@ pub struct PyAlignmentFile {
     reference_filename: Option<String>,
     threads: usize,
     bytes_buf: Option<SharedBuffer>,
+    seekable: bool,
     remote_cache: Mutex<Option<SharedBuffer>>,
     py_file: Option<Py<PyStreamOwner>>,
     state: Arc<Mutex<Option<HandleState>>>,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
+    lock_owner_tid: Arc<AtomicU64>,
+    writer_reg_id: AtomicU64,
+    writer_finalizer: Option<Py<AlignmentWriterFinalizer>>,
 }
 
 impl PyAlignmentFile {
+    fn check_reentrant(&self) -> PyResult<()> {
+        if self.lock_owner_tid.load(Ordering::Acquire) == crate::shared::current_thread_id() {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "reentrant call inside AlignmentFile",
+            ));
+        }
+        Ok(())
+    }
+
+    fn register_writer(&mut self, py: Python<'_>) -> PyResult<()> {
+        let flusher = || {
+            let state = Arc::downgrade(&self.state);
+            let closed = Arc::clone(&self.closed);
+            let tid = Arc::clone(&self.lock_owner_tid);
+            Box::new(move |py: Python<'_>| {
+                if let Some(state) = state.upgrade() {
+                    let _ = finish_handle(py, &state, &closed, &tid);
+                }
+            }) as Box<dyn FnOnce(Python<'_>) + Send>
+        };
+        if let Some(owner) = &self.py_file {
+            owner.bind(py).borrow().set_on_clear(flusher());
+        }
+        self.writer_reg_id
+            .store(register_open_writer(flusher()), Ordering::Release);
+        if let Some(owner) = &self.py_file {
+            let token = Py::new(
+                py,
+                AlignmentWriterFinalizer {
+                    owner: Some(owner.clone_ref(py)),
+                },
+            )?;
+            let callback = flusher();
+            let callback = Mutex::new(Some(callback));
+            let callback = PyCFunction::new_closure(
+                py,
+                None,
+                None,
+                move |args: &Bound<'_, PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>| {
+                    if let Some(callback) =
+                        callback.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    {
+                        callback(args.py());
+                    }
+                    Ok::<_, PyErr>(())
+                },
+            )?;
+            py.import("weakref")?
+                .call_method1("finalize", (token.bind(py), callback))?;
+            self.writer_finalizer = Some(token);
+        }
+        Ok(())
+    }
+
     /// Internal helper used by `pileup.rs` to wire `AlignmentFile.pileup()` cleanly.
     #[allow(clippy::type_complexity)]
     pub(crate) fn pileup_source(
@@ -1589,7 +1772,7 @@ impl PyAlignmentFile {
         Arc::clone(&self.header)
     }
 
-    fn is_closed(&self) -> bool {
+    pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
 
@@ -1722,6 +1905,18 @@ impl PyAlignmentFile {
         until_eof: bool,
         multiple_iterators: bool,
     ) -> PyResult<PyAlignmentIterator> {
+        self.check_reentrant()?;
+        let mut iter = self.build_fetch_iterator_impl(resolved, until_eof, multiple_iterators)?;
+        iter.lock_owner_tid = Arc::clone(&self.lock_owner_tid);
+        Ok(iter)
+    }
+
+    fn build_fetch_iterator_impl(
+        &self,
+        resolved: ResolvedFetch,
+        until_eof: bool,
+        multiple_iterators: bool,
+    ) -> PyResult<PyAlignmentIterator> {
         if self.is_closed() {
             return Err(closed_err());
         }
@@ -1740,7 +1935,10 @@ impl PyAlignmentFile {
                 let _snapshot_guard = self
                     .py_file
                     .as_ref()
-                    .map(|_| self.state.lock().unwrap_or_else(|e| e.into_inner()));
+                    .map(|_| {
+                        lock_no_reenter_detached(&self.state, &self.lock_owner_tid, "AlignmentFile")
+                    })
+                    .transpose()?;
                 let input = open_input_from_source(
                     self.filename.as_deref(),
                     self.bytes_buf.as_ref(),
@@ -1796,7 +1994,10 @@ impl PyAlignmentFile {
                 let _snapshot_guard = self
                     .py_file
                     .as_ref()
-                    .map(|_| self.state.lock().unwrap_or_else(|e| e.into_inner()));
+                    .map(|_| {
+                        lock_no_reenter_detached(&self.state, &self.lock_owner_tid, "AlignmentFile")
+                    })
+                    .transpose()?;
                 let input = open_input_from_source(
                     self.filename.as_deref(),
                     self.bytes_buf.as_ref(),
@@ -1835,7 +2036,8 @@ impl PyAlignmentFile {
             // Do not call `reset()` on remote streams: non-Range HTTP streams cannot rewind.
             let skip_unplaced = has_idx && self.format != StreamFormat::Sam;
             if skip_unplaced && !self.is_remote() {
-                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard =
+                    lock_no_reenter_detached(&self.state, &self.lock_owner_tid, "AlignmentFile")?;
                 if let Some(HandleState::Reader(reader)) = guard.as_mut() {
                     let _ = reader.reset();
                 }
@@ -2061,24 +2263,40 @@ impl PyAlignmentFile {
     }
 }
 
+fn finish_handle(
+    py: Python<'_>,
+    state: &Mutex<Option<HandleState>>,
+    closed: &AtomicBool,
+    tid: &AtomicU64,
+) -> PyResult<()> {
+    py.detach(|| {
+        let mut guard = lock_no_reenter_detached(state, tid, "AlignmentFile")?;
+        closed.store(true, Ordering::Release);
+        if let Some(HandleState::Writer(ws)) = guard.take() {
+            let result = ws.writer.finish().map_err(io_err);
+            let flush_result = if let Some(writer) = ws.py_writer {
+                writer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .flush()
+                    .map_err(io_err)
+            } else {
+                Ok(())
+            };
+            result?;
+            flush_result?;
+        }
+        Ok(())
+    })
+}
+
 impl Drop for PyAlignmentFile {
     fn drop(&mut self) {
-        self.closed.store(true, Ordering::Release);
-        let state = Arc::clone(&self.state);
-        let finish = || {
-            let taken = state.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(HandleState::Writer(ws)) = taken {
-                let _ = ws.writer.finish();
-                if let Some(writer) = ws.py_writer {
-                    let _ = writer.lock().unwrap_or_else(|e| e.into_inner()).flush();
-                }
-            }
-        };
+        unregister_open_writer(self.writer_reg_id.swap(0, Ordering::AcqRel));
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // Never attach unconditionally: finalization and cyclic GC can forbid attachment.
-            if Python::try_attach(|py| py.detach(finish)).is_none() {
-                finish();
-            }
+            let _ = Python::try_attach(|py| {
+                finish_handle(py, &self.state, &self.closed, &self.lock_owner_tid)
+            });
         }));
     }
 }
@@ -2112,6 +2330,9 @@ fn extract_opt_path(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<String>> 
 #[pymethods]
 impl PyAlignmentFile {
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Some(token) = &self.writer_finalizer {
+            visit.call(token)?;
+        }
         if let Some(owner) = &self.py_file {
             visit.call(owner)?;
         }
@@ -2121,6 +2342,7 @@ impl PyAlignmentFile {
     fn __clear__(&mut self, py: Python<'_>) {
         let _ = self.close(py);
         self.py_file = None;
+        self.writer_finalizer = None;
     }
 
     #[new]
@@ -2173,7 +2395,7 @@ impl PyAlignmentFile {
         ignore_truncation: bool,
         compression_level: Option<i32>,
         filename: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
+    ) -> PyResult<PyClassInitializer<Self>> {
         let _ = duplicate_filehandle;
         let reference_names = reference_names
             .filter(|o| !o.is_none())
@@ -2225,7 +2447,7 @@ impl PyAlignmentFile {
                 Target::FileLike(obj) => {
                     let obj = Arc::new(obj);
                     let (sw, pyw) = SharedPyWriter::new(Arc::downgrade(&obj));
-                    py_file = Some(Py::new(py, PyStreamOwner { obj: Some(obj) })?);
+                    py_file = Some(Py::new(py, PyStreamOwner::new(obj))?);
                     // Avoid spawning BGZF compression worker threads over a Python stream so
                     // there is zero risk of deadlock under GIL Python.
                     (None, Box::new(sw), Some(pyw), 0)
@@ -2269,7 +2491,7 @@ impl PyAlignmentFile {
                 writer.write_header(&hdr).map_err(io_err)?;
             }
 
-            return Ok(Self {
+            let mut af = Self {
                 filename,
                 mode: mode.to_string(),
                 is_write: true,
@@ -2279,19 +2501,25 @@ impl PyAlignmentFile {
                 reference_filename,
                 threads: user_threads,
                 bytes_buf: None,
+                seekable: false,
                 remote_cache: Mutex::new(None),
                 py_file,
-                closed: AtomicBool::new(false),
+                closed: Arc::new(AtomicBool::new(false)),
+                lock_owner_tid: Arc::new(AtomicU64::new(0)),
+                writer_reg_id: AtomicU64::new(0),
+                writer_finalizer: None,
                 state: Arc::new(Mutex::new(Some(HandleState::Writer(WriterState {
                     writer,
                     py_writer,
                 })))),
-            });
+            };
+            af.register_writer(py)?;
+            return Ok(PyClassInitializer::from(PyHTSFile::base()).add_subclass(af));
         }
 
         // Read mode
         #[allow(clippy::type_complexity)]
-        let (filename, idx_path, input, bytes_buf, py_file): (
+        let (filename, idx_path, mut input, bytes_buf, py_file): (
             Option<String>,
             Option<String>,
             SeekableInput,
@@ -2324,7 +2552,7 @@ impl PyAlignmentFile {
                     obj: Arc::downgrade(&obj),
                     pending: VecDeque::new(),
                 };
-                let owner = Py::new(py, PyStreamOwner { obj: Some(obj) })?;
+                let owner = Py::new(py, PyStreamOwner::new(obj))?;
                 (
                     None,
                     explicit_idx,
@@ -2335,6 +2563,7 @@ impl PyAlignmentFile {
             }
         };
 
+        let seekable = input.stream_position().is_ok();
         let name_hint = filename.as_deref().unwrap_or("-");
         let ref_clone = reference_filename.clone();
         let (seq_reader, mut hdr, fmt) = py
@@ -2400,9 +2629,13 @@ impl PyAlignmentFile {
             reference_filename,
             threads: user_threads,
             bytes_buf,
+            seekable,
             remote_cache: Mutex::new(None),
             py_file,
-            closed: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
+            lock_owner_tid: Arc::new(AtomicU64::new(0)),
+            writer_reg_id: AtomicU64::new(0),
+            writer_finalizer: None,
             state: Arc::new(Mutex::new(Some(HandleState::Reader(seq_reader)))),
         };
 
@@ -2411,7 +2644,7 @@ impl PyAlignmentFile {
                 "index file not found and require_index=True",
             ));
         }
-        Ok(af)
+        Ok(PyClassInitializer::from(PyHTSFile::base()).add_subclass(af))
     }
 
     // --- Properties ---
@@ -2497,17 +2730,17 @@ impl PyAlignmentFile {
 
     #[getter]
     fn is_bam(&self) -> bool {
-        self.format == StreamFormat::Bam
+        !self.is_closed() && self.format == StreamFormat::Bam
     }
 
     #[getter]
     fn is_cram(&self) -> bool {
-        self.format == StreamFormat::Cram
+        !self.is_closed() && self.format == StreamFormat::Cram
     }
 
     #[getter]
     fn is_sam(&self) -> bool {
-        matches!(self.format, StreamFormat::Sam | StreamFormat::SamGz)
+        !self.is_closed() && matches!(self.format, StreamFormat::Sam | StreamFormat::SamGz)
     }
 
     #[getter]
@@ -2584,25 +2817,185 @@ impl PyAlignmentFile {
         }
     }
 
+    #[getter(is_closed)]
+    fn is_closed_prop(&self) -> bool {
+        self.is_closed()
+    }
+
+    #[getter]
+    fn threads(&self) -> usize {
+        self.threads
+    }
+
+    #[getter]
+    fn is_stream(&self) -> bool {
+        self.filename.as_deref() == Some("-")
+    }
+
+    #[getter]
+    fn is_vcf(&self) -> bool {
+        false
+    }
+
+    #[getter]
+    fn is_bcf(&self) -> bool {
+        false
+    }
+
+    #[getter(index_filename)]
+    fn index_filename_prop(&self) -> Option<String> {
+        self.index_path.clone()
+    }
+
+    #[getter(reference_filename)]
+    fn reference_filename_prop(&self) -> Option<String> {
+        self.reference_filename.clone()
+    }
+
+    fn check_truncation(&self) -> PyResult<()> {
+        if self.is_closed() {
+            return Err(closed_err());
+        }
+        if self.format == StreamFormat::Bam
+            && let Some(path) = self.filename.as_deref()
+            && path != "-"
+            && !self.is_remote()
+            && !has_bgzf_eof_block(path).map_err(io_err)?
+        {
+            return Err(PyOSError::new_err(
+                "no BGZF EOF marker; file may be truncated",
+            ));
+        }
+        Ok(())
+    }
+
+    #[getter]
+    fn version(&self) -> (i32, i32) {
+        if self.is_closed() {
+            return (-1, -1);
+        }
+        match self.format {
+            StreamFormat::Bam => (1, -1),
+            StreamFormat::Cram => (3, 1),
+            _ => {
+                let version = sam_version_from_header(&self.header);
+                let mut parts = version.split('.');
+                (
+                    parts.next().and_then(|s| s.parse().ok()).unwrap_or(1),
+                    parts.next().and_then(|s| s.parse().ok()).unwrap_or(-1),
+                )
+            }
+        }
+    }
+
+    fn is_valid_tid(&self, tid: i32) -> PyResult<bool> {
+        let nreferences = self.nreferences()?;
+        Ok(tid >= 0 && (tid as usize) < nreferences)
+    }
+
+    #[pyo3(signature = (contig=None, start=None, stop=None, region=None, tid=None, reference=None, end=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn parse_region(
+        &self,
+        contig: Option<&str>,
+        start: Option<i64>,
+        stop: Option<i64>,
+        region: Option<&str>,
+        tid: Option<i32>,
+        reference: Option<&str>,
+        end: Option<i64>,
+    ) -> PyResult<(i32, i32, i64, i64)> {
+        if self.is_closed() {
+            return Err(closed_err());
+        }
+        let mut contig = contig.or(reference).map(str::to_owned);
+        let mut start = start.unwrap_or(0);
+        let mut stop = stop.or(end).unwrap_or(i64::from(i32::MAX));
+        if let Some(region) = region {
+            let parsed = parse_region(region, &self.header)
+                .or_else(|error| {
+                    // HTS coordinates permit an empty half-open interval, including
+                    // region strings such as chr1:11-10 (start == stop == 10).
+                    let empty = region.rsplit_once(':').and_then(|(name, span)| {
+                        let (beg, end) = span.split_once('-')?;
+                        let beg = beg.replace(',', "").parse::<u64>().ok()?;
+                        let end = end.replace(',', "").parse::<u64>().ok()?;
+                        (end.checked_add(1) == Some(beg)).then(|| Region::Ref {
+                            name: name.as_bytes().to_vec(),
+                            start: beg,
+                            end: Some(end),
+                        })
+                    });
+                    empty.ok_or(error)
+                })
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            match parsed {
+                Region::All => contig = Some(".".to_owned()),
+                Region::Unmapped => contig = Some("*".to_owned()),
+                Region::Ref {
+                    name,
+                    start: beg,
+                    end,
+                } => {
+                    contig = Some(String::from_utf8_lossy(&name).into_owned());
+                    start = beg.saturating_sub(1) as i64;
+                    stop = end.unwrap_or(i32::MAX as u64) as i64;
+                }
+            }
+        }
+        if contig.is_none() && tid.is_none() {
+            return Ok((0, 0, 0, i64::from(i32::MAX)));
+        }
+        let tid = match contig.as_deref() {
+            Some("*") => -2,
+            Some(".") => -3,
+            Some(name) => {
+                let tid = self.get_tid(name)?;
+                if tid < 0 {
+                    return Err(PyValueError::new_err(format!("invalid contig `{name}`")));
+                }
+                tid
+            }
+            None => {
+                let tid = tid.expect("tid or contig supplied");
+                if !self.is_valid_tid(tid)? {
+                    return Err(PyIndexError::new_err("invalid tid"));
+                }
+                tid
+            }
+        };
+        if start < 0 || stop < start || start > i64::from(i32::MAX) || stop > i64::from(i32::MAX) {
+            return Err(PyValueError::new_err("invalid coordinates"));
+        }
+        Ok((1, tid, start, stop))
+    }
+
     // --- Reference & index helpers ---
 
-    fn get_tid(&self, reference: &str) -> i32 {
-        self.header
+    fn get_tid(&self, reference: &str) -> PyResult<i32> {
+        if self.is_closed() {
+            return Err(closed_err());
+        }
+        Ok(self
+            .header
             .parsed()
             .reference_sequences()
             .get_index_of(reference.as_bytes())
-            .map_or(-1, |i| i as i32)
+            .map_or(-1, |i| i as i32))
     }
 
-    fn gettid(&self, reference: &str) -> i32 {
+    fn gettid(&self, reference: &str) -> PyResult<i32> {
         self.get_tid(reference)
     }
 
-    fn get_reference_name(&self, tid: i32) -> PyResult<String> {
+    fn get_reference_name(&self, tid: i32) -> PyResult<Option<String>> {
         if self.is_closed() {
             return Err(closed_err());
         }
         let refs = self.header.parsed().reference_sequences();
+        if tid == -1 {
+            return Ok(None);
+        }
         if tid < 0 || tid as usize >= refs.len() {
             return Err(PyValueError::new_err(format!(
                 "reference_id {tid} out of range 0<=tid<{}",
@@ -2610,14 +3003,17 @@ impl PyAlignmentFile {
             )));
         }
         let (name, _) = refs.get_index(tid as usize).expect("bounds checked");
-        Ok(String::from_utf8_lossy(name).into_owned())
+        Ok(Some(String::from_utf8_lossy(name).into_owned()))
     }
 
-    fn getrname(&self, tid: i32) -> PyResult<String> {
+    fn getrname(&self, tid: i32) -> PyResult<Option<String>> {
         self.get_reference_name(tid)
     }
 
     fn get_reference_length(&self, reference: &str) -> PyResult<usize> {
+        if self.is_closed() {
+            return Err(closed_err());
+        }
         self.header
             .parsed()
             .reference_sequences()
@@ -2668,7 +3064,8 @@ impl PyAlignmentFile {
 
     fn __next__(&self, py: Python<'_>) -> PyResult<Option<PyAlignedSegment>> {
         let next = py.detach(|| {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard =
+                lock_no_reenter_detached(&self.state, &self.lock_owner_tid, "AlignmentFile")?;
             let Some(HandleState::Reader(reader)) = guard.as_mut() else {
                 return Err(closed_err());
             };
@@ -2694,7 +3091,7 @@ impl PyAlignmentFile {
     ))]
     #[allow(clippy::too_many_arguments)]
     fn fetch(
-        &self,
+        slf: &Bound<'_, Self>,
         py: Python<'_>,
         contig: Option<&str>,
         start: Option<&Bound<'_, PyAny>>,
@@ -2710,6 +3107,8 @@ impl PyAlignmentFile {
         require_flags: Option<u16>,
         expr: Option<&str>,
     ) -> PyResult<PyAlignmentIterator> {
+        let this = slf.borrow();
+        let self_ = &*this;
         let start = extract_coord(start, "start")?;
         let stop = extract_coord(stop, "stop")?;
         let end = extract_coord(end, "end")?;
@@ -2722,13 +3121,13 @@ impl PyAlignmentFile {
                 min_mapq: min_mapq.unwrap_or(0),
                 exclude_flags: exclude_flags.unwrap_or(0),
                 require_flags: require_flags.unwrap_or(0),
-                expr: expr.map(|e| samx_core::filter::RecordFilter::new(e, &self.header)),
+                expr: expr.map(|e| samx_core::filter::RecordFilter::new(e, &self_.header)),
             })
         } else {
             None
         };
         let resolved = resolve_fetch(
-            &self.header,
+            &self_.header,
             contig,
             start,
             stop,
@@ -2738,8 +3137,8 @@ impl PyAlignmentFile {
             end,
         )?;
         let iter =
-            py.detach(|| self.build_fetch_iterator(resolved, until_eof, multiple_iterators))?;
-        Ok(iter.with_filter(iter_filter))
+            py.detach(|| self_.build_fetch_iterator(resolved, until_eof, multiple_iterators))?;
+        Ok(iter.with_filter(iter_filter).with_parent(slf))
     }
 
     /// Zero-copy Apache Arrow C Data Interface batch stream (`__arrow_c_stream__`).
@@ -2895,44 +3294,47 @@ impl PyAlignmentFile {
 
     #[pyo3(signature = (n, multiple_iterators = true))]
     fn head(
-        &self,
+        slf: &Bound<'_, Self>,
         py: Python<'_>,
         n: usize,
         multiple_iterators: bool,
     ) -> PyResult<PyAlignmentIterator> {
-        if self.is_closed() {
+        let this = slf.borrow();
+        let self_ = &*this;
+        self_.check_reentrant()?;
+        if self_.is_closed() {
             return Err(closed_err());
         }
-        if self.is_write {
+        if self_.is_write {
             return Err(PyValueError::new_err("file is not open for reading"));
         }
         if n == 0 {
-            return Ok(PyAlignmentIterator::from_source(IterSource::Empty, None));
+            return Ok::<_, PyErr>(
+                PyAlignmentIterator::from_source(IterSource::Empty, None).with_parent(slf),
+            );
         }
-        if multiple_iterators {
-            let _parent = self
-                .state
-                .lock_py_attached(py)
-                .unwrap_or_else(|e| e.into_inner());
+        let iter = if multiple_iterators {
+            let _parent =
+                lock_no_reenter(&self_.state, &self_.lock_owner_tid, py, "AlignmentFile")?;
             let input = open_input_from_source(
-                self.filename.as_deref(),
-                self.bytes_buf.as_ref(),
-                self.py_file.as_ref(),
+                self_.filename.as_deref(),
+                self_.bytes_buf.as_ref(),
+                self_.py_file.as_ref(),
             )
             .map_err(io_err)?;
-            let name_hint = self.filename.as_deref().unwrap_or("-");
+            let name_hint = self_.filename.as_deref().unwrap_or("-");
             let (reader, _, _) = open_seq_reader(
                 input,
-                Some(self.format),
-                self.reference_filename.as_deref(),
+                Some(self_.format),
+                self_.reference_filename.as_deref(),
                 name_hint,
-                extra_threads(self.threads),
+                extra_threads(self_.threads),
             )
             .map_err(io_err)?;
-            Ok(PyAlignmentIterator::from_source(
+            Ok::<_, PyErr>(PyAlignmentIterator::from_source(
                 IterSource::OwnedSeq {
                     reader,
-                    header: Arc::clone(&self.header),
+                    header: Arc::clone(&self_.header),
                     remaining: Some(n),
                     filter_unmapped: false,
                     filter_span: None,
@@ -2940,17 +3342,20 @@ impl PyAlignmentFile {
                 None,
             ))
         } else {
-            Ok(PyAlignmentIterator::from_source(
-                IterSource::SharedParent {
-                    state: Arc::clone(&self.state),
-                    header: Arc::clone(&self.header),
-                    remaining: Some(n),
-                    skip_unplaced: false,
-                },
-                Some(Arc::clone(&self.state)),
+            Ok::<_, PyErr>(
+                PyAlignmentIterator::from_source(
+                    IterSource::SharedParent {
+                        state: Arc::clone(&self_.state),
+                        header: Arc::clone(&self_.header),
+                        remaining: Some(n),
+                        skip_unplaced: false,
+                    },
+                    Some(Arc::clone(&self_.state)),
+                )
+                .with_owner(self_.py_file.as_ref()),
             )
-            .with_owner(self.py_file.as_ref()))
-        }
+        }?;
+        Ok(iter.with_parent(slf))
     }
 
     #[pyo3(signature = (
@@ -3299,6 +3704,14 @@ impl PyAlignmentFile {
             .unbind())
     }
 
+    fn find_introns_slow<'py>(
+        &self,
+        py: Python<'py>,
+        read_iterator: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.find_introns(py, read_iterator)
+    }
+
     fn find_introns<'py>(
         &self,
         py: Python<'py>,
@@ -3341,10 +3754,7 @@ impl PyAlignmentFile {
     }
 
     fn tell(&self, py: Python<'_>) -> PyResult<i64> {
-        let mut guard = self
-            .state
-            .lock_py_attached(py)
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_no_reenter(&self.state, &self.lock_owner_tid, py, "AlignmentFile")?;
         let Some(state) = guard.as_mut() else {
             return Err(closed_err());
         };
@@ -3361,10 +3771,7 @@ impl PyAlignmentFile {
         if whence != 0 {
             return Err(PyValueError::new_err("only whence=0 is supported"));
         }
-        let mut guard = self
-            .state
-            .lock_py_attached(py)
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_no_reenter(&self.state, &self.lock_owner_tid, py, "AlignmentFile")?;
         let Some(state) = guard.as_mut() else {
             return Err(closed_err());
         };
@@ -3377,10 +3784,7 @@ impl PyAlignmentFile {
     }
 
     fn reset(&self, py: Python<'_>) -> PyResult<()> {
-        let mut guard = self
-            .state
-            .lock_py_attached(py)
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_no_reenter(&self.state, &self.lock_owner_tid, py, "AlignmentFile")?;
         let Some(state) = guard.as_mut() else {
             return Err(closed_err());
         };
@@ -3396,6 +3800,7 @@ impl PyAlignmentFile {
 
     #[pyo3(signature = (read = None))]
     fn write(&self, py: Python<'_>, read: Option<&PyAlignedSegment>) -> PyResult<usize> {
+        self.check_reentrant()?;
         if self.is_closed() {
             return Ok(0);
         }
@@ -3416,7 +3821,8 @@ impl PyAlignmentFile {
         let header = Arc::clone(&self.header);
         let format = self.format;
         py.detach(|| {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard =
+                lock_no_reenter_detached(&self.state, &self.lock_owner_tid, "AlignmentFile")?;
             let Some(HandleState::Writer(ws)) = guard.as_mut() else {
                 return Err(closed_err());
             };
@@ -3446,51 +3852,34 @@ impl PyAlignmentFile {
     }
 
     fn flush(&self, py: Python<'_>) -> PyResult<()> {
-        let mut guard = self
-            .state
-            .lock_py_attached(py)
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(state) = guard.as_mut() else {
-            return Err(closed_err());
-        };
-        if let HandleState::Writer(ws) = state {
-            if let Some(w) = ws.writer.plain_sam_mut() {
-                w.flush().map_err(io_err)?;
+        py.detach(|| {
+            let mut guard =
+                lock_no_reenter_detached(&self.state, &self.lock_owner_tid, "AlignmentFile")?;
+            let Some(state) = guard.as_mut() else {
+                return Err(closed_err());
+            };
+            if let HandleState::Writer(ws) = state {
+                if let Some(w) = ws.writer.plain_sam_mut() {
+                    w.flush().map_err(io_err)?;
+                }
+                if let Some(pyw) = &ws.py_writer {
+                    pyw.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .flush()
+                        .map_err(io_err)?;
+                }
             }
-            if let Some(pyw) = &ws.py_writer {
-                let pyw_clone = Arc::clone(pyw);
-                drop(guard);
-                py.detach(|| {
-                    let mut w = pyw_clone.lock().unwrap_or_else(|e| e.into_inner());
-                    w.flush()
-                })
-                .map_err(io_err)?;
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {
-        self.closed.store(true, Ordering::Release);
-        let taken = {
-            let mut guard = self
-                .state
-                .lock_py_attached(py)
-                .unwrap_or_else(|e| e.into_inner());
-            guard.take()
-        };
-        if let Some(HandleState::Writer(ws)) = taken {
-            py.detach(|| {
-                let py_writer = ws.py_writer;
-                ws.writer.finish().map_err(io_err)?;
-                if let Some(pyw) = py_writer {
-                    let mut w = pyw.lock().unwrap_or_else(|e| e.into_inner());
-                    w.flush().map_err(io_err)?;
-                }
-                Ok::<(), PyErr>(())
-            })?;
+        self.check_reentrant()?;
+        unregister_open_writer(self.writer_reg_id.swap(0, Ordering::AcqRel));
+        if let Some(owner) = &self.py_file {
+            owner.bind(py).borrow().clear_on_clear();
         }
-        Ok(())
+        finish_handle(py, &self.state, &self.closed, &self.lock_owner_tid)
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
@@ -3535,7 +3924,7 @@ impl PyAlignmentFile {
     ))]
     #[allow(clippy::too_many_arguments)]
     fn pileup(
-        &self,
+        slf: &Bound<'_, Self>,
         py: Python<'_>,
         contig: Option<&str>,
         start: Option<i64>,
@@ -3557,23 +3946,25 @@ impl PyAlignmentFile {
         compute_baq: bool,
         redo_baq: bool,
     ) -> PyResult<crate::pileup::PyIteratorColumn> {
-        if self.is_write {
+        let this = slf.borrow();
+        let self_ = &*this;
+        if self_.is_write {
             return Err(PyValueError::new_err(
                 "cannot pileup on a write-mode AlignmentFile",
             ));
         }
-        let (path, idx_path, ref_path, hdr, threads) = self.pileup_source()?;
+        let (path, idx_path, ref_path, hdr, threads) = self_.pileup_source()?;
         let Some(filename) = path else {
             return Err(PyValueError::new_err(
                 "pileup requires a filesystem-backed AlignmentFile",
             ));
         };
-        crate::pileup::open_pileup_with_header(
+        let mut iter = crate::pileup::open_pileup_with_header(
             py,
             &filename,
             hdr,
             None,
-            matches!(self.format, StreamFormat::Bam),
+            matches!(self_.format, StreamFormat::Bam),
             contig,
             start,
             stop,
@@ -3596,7 +3987,9 @@ impl PyAlignmentFile {
             idx_path.as_deref(),
             ref_path.as_deref(),
             threads,
-        )
+        )?;
+        iter.owner = Some(slf.clone().unbind());
+        Ok(iter)
     }
 
     fn __repr__(&self) -> String {
@@ -3616,6 +4009,7 @@ impl PyAlignmentFile {
 enum NameIndex {
     Records(HashMap<Vec<u8>, Vec<Bam>>),
     Offsets(HashMap<Vec<u8>, Vec<u64>>),
+    CramOffsets(HashMap<Vec<u8>, Vec<(u64, u32)>>),
 }
 
 #[pyclass(name = "IndexedReads", module = "pysamx")]
@@ -3626,6 +4020,9 @@ pub struct PyIndexedReads {
     header: Arc<Header>,
     threads: usize,
     bytes_cursor: Option<std::io::Cursor<SharedBytes>>,
+    seekable: bool,
+    owner: Option<Py<PyAlignmentFile>>,
+    lock_owner_tid: Arc<AtomicU64>,
     py_file: Option<Py<PyStreamOwner>>,
     parent_state: Arc<Mutex<Option<HandleState>>>,
     multiple_iterators: bool,
@@ -3635,6 +4032,9 @@ pub struct PyIndexedReads {
 #[pymethods]
 impl PyIndexedReads {
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Some(owner) = &self.owner {
+            visit.call(owner)?;
+        }
         if let Some(owner) = &self.py_file {
             visit.call(owner)?;
         }
@@ -3643,21 +4043,31 @@ impl PyIndexedReads {
 
     fn __clear__(&mut self) {
         self.py_file = None;
+        self.owner = None;
     }
 
     #[new]
     #[pyo3(signature = (samfile, multiple_iterators = true))]
-    fn new(py: Python<'_>, samfile: &PyAlignmentFile, multiple_iterators: bool) -> PyResult<Self> {
+    fn new(
+        py: Python<'_>,
+        samfile: &Bound<'_, PyAlignmentFile>,
+        multiple_iterators: bool,
+    ) -> PyResult<Self> {
+        let owner = samfile.clone().unbind();
+        let samfile = samfile.borrow();
         if samfile.is_closed() {
             return Err(closed_err());
         }
         Ok(Self {
+            owner: Some(owner),
+            lock_owner_tid: Arc::clone(&samfile.lock_owner_tid),
             filename: samfile.filename.clone(),
             reference_filename: samfile.reference_filename.clone(),
             format: samfile.format,
             header: Arc::clone(&samfile.header),
             threads: samfile.threads,
             bytes_cursor: samfile.bytes_buf.as_ref().map(|b| b.shared_cursor(0)),
+            seekable: samfile.seekable,
             py_file: samfile.py_file.as_ref().map(|o| o.clone_ref(py)),
             parent_state: Arc::clone(&samfile.state),
             multiple_iterators,
@@ -3666,107 +4076,134 @@ impl PyIndexedReads {
     }
 
     fn build(&self, py: Python<'_>) -> PyResult<()> {
-        if self.format == StreamFormat::Bam
-            && self.filename.as_deref().is_some_and(|p| {
-                p != "-" && !samx_core::remote::is_url(p) && Path::new(p).is_file()
-            })
-        {
-            let map = py.detach(|| -> PyResult<_> {
-                let path = self.filename.as_deref().expect("local path");
-                let input = open_input_from_source(Some(path), None, None).map_err(io_err)?;
+        let index = py.detach(|| -> PyResult<NameIndex> {
+            let mut parent = lock_no_reenter_detached(
+                &self.parent_state,
+                &self.lock_owner_tid,
+                "AlignmentFile",
+            )?;
+            let Some(HandleState::Reader(parent_reader)) = parent.as_mut() else {
+                return Err(closed_err());
+            };
+            let reopenable = self.bytes_cursor.is_some()
+                || self.filename.as_deref().is_some_and(|p| {
+                    p != "-" && !samx_core::remote::is_url(p) && Path::new(p).is_file()
+                });
+            if reopenable {
+                let input = if let Some(cursor) = &self.bytes_cursor {
+                    SeekableInput::Custom(Box::new(cursor.clone()))
+                } else {
+                    open_input_from_source(self.filename.as_deref(), None, None).map_err(io_err)?
+                };
                 let (mut reader, _, _) = open_seq_reader(
                     input,
                     Some(self.format),
-                    None,
-                    path,
+                    self.reference_filename.as_deref(),
+                    self.filename.as_deref().unwrap_or("-"),
                     extra_threads(self.threads),
                 )
                 .map_err(io_err)?;
-                let mut map: HashMap<Vec<u8>, Vec<u64>> = HashMap::new();
-                loop {
-                    let offset = reader.tell().map_err(io_err)? as u64;
-                    let Some(bam) = reader.next_bam(&self.header).map_err(stream_io_err)? else {
-                        break;
-                    };
-                    map.entry(bam.qname().to_vec()).or_default().push(offset);
-                }
+                let index = build_name_offsets(&mut reader, &self.header)?;
                 if !self.multiple_iterators {
-                    let mut guard = self.parent_state.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(HandleState::Reader(parent)) = guard.as_mut() {
-                        parent.reset().map_err(io_err)?;
-                    }
+                    parent_reader.reset().map_err(io_err)?;
                 }
-                Ok(map)
-            })?;
-            *self
-                .index
-                .lock_py_attached(py)
-                .unwrap_or_else(|e| e.into_inner()) = Some(NameIndex::Offsets(map));
-            return Ok(());
-        }
-        let mut map: HashMap<Vec<u8>, Vec<Bam>> = HashMap::new();
-        let header = Arc::clone(&self.header);
-        let extra_t = extra_threads(self.threads);
-
-        if self.multiple_iterators
-            && (self.filename.is_some() || self.bytes_cursor.is_some() || self.py_file.is_some())
-        {
-            let filename = self.filename.clone();
-            let bytes_cursor = self.bytes_cursor.clone();
-            let py_file = self.py_file.as_ref().map(|o| o.clone_ref(py));
-            let ref_fn = self.reference_filename.clone();
-            let fmt = self.format;
-            py.detach(|| -> PyResult<()> {
-                let _snapshot_guard = py_file
-                    .as_ref()
-                    .map(|_| self.parent_state.lock().unwrap_or_else(|e| e.into_inner()));
-                let input = if let Some(cur) = bytes_cursor {
-                    SeekableInput::Custom(Box::new(cur))
-                } else {
-                    open_input_from_source(filename.as_deref(), None, py_file.as_ref())
-                        .map_err(io_err)?
-                };
-                let name_hint = filename.as_deref().unwrap_or("-");
-                let (mut reader, _, _) =
-                    open_seq_reader(input, Some(fmt), ref_fn.as_deref(), name_hint, extra_t)
-                        .map_err(io_err)?;
-                while let Some(bam) = reader.next_bam(&header).map_err(stream_io_err)? {
-                    map.entry(bam.qname().to_vec()).or_default().push(bam);
-                }
-                Ok(())
-            })?;
-        } else {
-            py.detach(|| -> PyResult<()> {
-                let mut guard = self.parent_state.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(HandleState::Reader(reader)) = guard.as_mut() else {
-                    return Err(closed_err());
-                };
-                reader.reset().map_err(io_err)?;
-                while let Some(bam) = reader.next_bam(&header).map_err(stream_io_err)? {
-                    map.entry(bam.qname().to_vec()).or_default().push(bam);
-                }
-                reader.reset().map_err(io_err)?;
-                Ok(())
-            })?;
-        }
-
-        let mut idx_guard = self
+                return Ok(index);
+            }
+            // A seekable Python stream can use offsets too; its live reader
+            // is serialized with the parent rather than snapshotting all reads.
+            // Probe the underlying input before any decoder is opened: probing
+            // RawBamReader::seek here would discard its buffered records even
+            // when a nonseekable Python stream rejects that seek.
+            if self.seekable {
+                parent_reader.reset().map_err(io_err)?;
+                let result = build_name_offsets(parent_reader, &self.header);
+                let reset = parent_reader.reset().map_err(io_err);
+                let index = result?;
+                reset?;
+                return Ok(index);
+            }
+            let mut map: HashMap<Vec<u8>, Vec<Bam>> = HashMap::new();
+            while let Some(bam) = parent_reader
+                .next_bam(&self.header)
+                .map_err(stream_io_err)?
+            {
+                map.entry(bam.qname().to_vec()).or_default().push(bam);
+            }
+            Ok(NameIndex::Records(map))
+        })?;
+        *self
             .index
             .lock_py_attached(py)
-            .unwrap_or_else(|e| e.into_inner());
-        *idx_guard = Some(NameIndex::Records(map));
+            .unwrap_or_else(|e| e.into_inner()) = Some(index);
         Ok(())
     }
 
     fn find(&self, py: Python<'_>, query_name: &str) -> PyResult<PyAlignmentIterator> {
-        py.detach(|| {
+        let source = py.detach(|| {
+            let _parent = lock_no_reenter_detached(
+                &self.parent_state,
+                &self.lock_owner_tid,
+                "AlignmentFile",
+            )?;
+            if _parent.is_none() {
+                return Err(closed_err());
+            }
             let guard = self.index.lock().unwrap_or_else(|e| e.into_inner());
             let map = guard
                 .as_ref()
                 .ok_or_else(|| PyValueError::new_err("index has not been built yet"))?;
             let missing =
                 || PyKeyError::new_err(format!("query_name '{query_name}' not found in index"));
-            let source = match map {
+            let open = || -> PyResult<SeqReader> {
+                let input = if let Some(cursor) = &self.bytes_cursor {
+                    SeekableInput::Custom(Box::new(cursor.clone()))
+                } else {
+                    open_input_from_source(self.filename.as_deref(), None, self.py_file.as_ref())
+                        .map_err(io_err)?
+                };
+                Ok(open_seq_reader(
+                    input,
+                    Some(self.format),
+                    self.reference_filename.as_deref(),
+                    self.filename.as_deref().unwrap_or("-"),
+                    extra_threads(self.threads),
+                )
+                .map_err(io_err)?
+                .0)
+            };
+            let reopenable = self.bytes_cursor.is_some()
+                || self.filename.as_deref().is_some_and(|p| {
+                    p != "-" && !samx_core::remote::is_url(p) && Path::new(p).is_file()
+                });
+            if !reopenable {
+                let offsets = match map {
+                    NameIndex::Offsets(map) => Some(
+                        map.get(query_name.as_bytes())
+                            .ok_or_else(missing)?
+                            .iter()
+                            .map(|&offset| (offset, None))
+                            .collect(),
+                    ),
+                    NameIndex::CramOffsets(map) => Some(
+                        map.get(query_name.as_bytes())
+                            .ok_or_else(missing)?
+                            .iter()
+                            .map(|&(offset, ordinal)| (offset, Some(ordinal)))
+                            .collect(),
+                    ),
+                    NameIndex::Records(_) => None,
+                };
+                if let Some(offsets) = offsets {
+                    return Ok(IterSource::ParentOffsets {
+                        state: Arc::clone(&self.parent_state),
+                        offsets,
+                        cached_offset: None,
+                        cached_records: Vec::new(),
+                        header: Arc::clone(&self.header),
+                    });
+                }
+            }
+            Ok(match map {
                 NameIndex::Records(map) => IterSource::Buffered {
                     items: map
                         .get(query_name.as_bytes())
@@ -3776,36 +4213,78 @@ impl PyIndexedReads {
                         .collect(),
                     header: Arc::clone(&self.header),
                 },
-                NameIndex::Offsets(map) => {
+                NameIndex::Offsets(map) => IterSource::Offsets {
+                    offsets: map
+                        .get(query_name.as_bytes())
+                        .ok_or_else(missing)?
+                        .iter()
+                        .copied()
+                        .collect(),
+                    reader: open()?,
+                    header: Arc::clone(&self.header),
+                },
+                NameIndex::CramOffsets(map) => {
                     let offsets = map
                         .get(query_name.as_bytes())
                         .ok_or_else(missing)?
                         .iter()
                         .copied()
                         .collect();
-                    let path = self.filename.as_deref().expect("offset index has a path");
-                    let input = open_input_from_source(Some(path), None, None).map_err(io_err)?;
-                    let (reader, _, _) = open_seq_reader(
-                        input,
-                        Some(self.format),
-                        None,
-                        path,
-                        extra_threads(self.threads),
-                    )
-                    .map_err(io_err)?;
-                    IterSource::Offsets {
+                    let SeqReader::Cram(reader) = open()? else {
+                        unreachable!("CRAM offsets require CRAM reader");
+                    };
+                    IterSource::CramOffsets {
                         reader,
                         offsets,
+                        cached_offset: None,
+                        cached_records: Vec::new(),
                         header: Arc::clone(&self.header),
                     }
                 }
+            })
+        })?;
+        let mut iter =
+            PyAlignmentIterator::from_source(source, Some(Arc::clone(&self.parent_state)));
+        iter.lock_owner_tid = Arc::clone(&self.lock_owner_tid);
+        iter.owner = self.owner.as_ref().map(|o| o.clone_ref(py));
+        Ok(iter)
+    }
+}
+
+fn build_name_offsets(reader: &mut SeqReader, header: &Header) -> PyResult<NameIndex> {
+    if let SeqReader::Cram(state) = reader {
+        let mut map: HashMap<Vec<u8>, Vec<(u64, u32)>> = HashMap::new();
+        loop {
+            let offset = state.reader.seek(SeekFrom::Current(0)).map_err(io_err)?;
+            let Some(batch) = state.read_batch(header).map_err(stream_io_err)? else {
+                break;
             };
-            Ok(PyAlignmentIterator::from_source(source, None))
-        })
+            for (ordinal, bam) in batch.into_iter().enumerate() {
+                let ordinal = u32::try_from(ordinal)
+                    .map_err(|_| PyOSError::new_err("CRAM container has too many records"))?;
+                map.entry(bam.qname().to_vec())
+                    .or_default()
+                    .push((offset, ordinal));
+            }
+        }
+        Ok(NameIndex::CramOffsets(map))
+    } else {
+        let mut map: HashMap<Vec<u8>, Vec<u64>> = HashMap::new();
+        loop {
+            let offset = reader.tell().map_err(io_err)? as u64;
+            let Some(bam) = reader.next_bam(header).map_err(stream_io_err)? else {
+                break;
+            };
+            map.entry(bam.qname().to_vec()).or_default().push(offset);
+        }
+        Ok(NameIndex::Offsets(map))
     }
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.py()
+        .import("atexit")?
+        .call_method1("register", (m.getattr("_flush_open_writers")?,))?;
     m.add_class::<PyAlignmentFile>()?;
     m.add_class::<PyAlignmentIterator>()?;
     m.add_class::<PyIndexedReads>()?;

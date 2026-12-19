@@ -199,7 +199,7 @@ struct ValidityBuilder {
 impl ValidityBuilder {
     fn with_capacity(rows: usize) -> Self {
         Self {
-            bytes: Vec::with_capacity(rows.div_ceil(8)),
+            bytes: Vec::with_capacity(rows.min(65_536).div_ceil(8)),
             null_count: 0,
             len: 0,
         }
@@ -238,7 +238,7 @@ struct Utf8Column {
 
 impl Utf8Column {
     fn new(nullable: bool, cap: usize) -> Self {
-        let mut offsets = Vec::with_capacity(cap + 1);
+        let mut offsets = Vec::with_capacity(cap.min(65_536).saturating_add(1));
         offsets.push(0);
         Self {
             validity: nullable.then(|| ValidityBuilder::with_capacity(cap)),
@@ -321,6 +321,7 @@ enum ColumnBuilder {
 
 impl ColumnBuilder {
     fn new(col: ArrowColumn, cap: usize) -> Self {
+        let cap = cap.min(65_536);
         match col {
             ArrowColumn::Qname => Self::Qname(Utf8Column::new(false, cap)),
             ArrowColumn::Flag => Self::Flag(Vec::with_capacity(cap)),
@@ -1467,6 +1468,32 @@ mod tests {
             assert!(stream.private_data.is_null());
         }
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn huge_batch_capacity_does_not_preallocate_the_requested_limit() {
+        let mut builder = RecordBatchBuilder::new(
+            vec![ArrowColumn::Qname, ArrowColumn::Flag, ArrowColumn::End],
+            vec![],
+            usize::MAX,
+        );
+        assert_eq!(builder.capacity, usize::MAX);
+        let ColumnBuilder::Qname(utf8) = &builder.builders[0] else {
+            unreachable!()
+        };
+        assert!(utf8.offsets.capacity() <= 65_537);
+        let ColumnBuilder::Flag(flags) = &builder.builders[1] else {
+            unreachable!()
+        };
+        assert!(flags.capacity() <= 65_536);
+        let ColumnBuilder::End { validity, values } = &builder.builders[2] else {
+            unreachable!()
+        };
+        assert!(validity.bytes.capacity() <= 8_192);
+        assert!(values.capacity() <= 65_536);
+        assert!(ValidityBuilder::with_capacity(usize::MAX).bytes.capacity() <= 8_192);
+        assert!(Utf8Column::new(true, usize::MAX).offsets.capacity() <= 65_537);
+        builder.prepare_row(&[2, 0, 0]).unwrap();
     }
 
     #[test]

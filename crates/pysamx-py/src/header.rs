@@ -186,6 +186,9 @@ fn sam_text_to_dict(py: Python<'_>, text: &[u8]) -> PyResult<Py<PyDict>> {
             list.append(entry)?;
         }
     }
+    if !out.contains("SQ")? {
+        out.set_item("SQ", PyList::empty(py))?;
+    }
     Ok(out.unbind())
 }
 
@@ -359,6 +362,19 @@ impl PyAlignmentHeader {
     #[getter]
     fn nreferences(&self) -> usize {
         self.inner.parsed().reference_sequences().len()
+    }
+
+    fn is_valid_tid(&self, tid: i32) -> bool {
+        tid >= 0 && (tid as usize) < self.inner.parsed().reference_sequences().len()
+    }
+
+    fn iteritems(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(self
+            .to_dict(py)?
+            .bind(py)
+            .call_method0("items")?
+            .call_method0("__iter__")?
+            .unbind())
     }
 
     fn get_tid(&self, reference: &str) -> i64 {

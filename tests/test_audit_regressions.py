@@ -390,3 +390,305 @@ def test_m1_m2_m6_m12_segment_gtf_gc_and_subclassing(tmp_path: Path) -> None:
     assert issubclass(SubTbx, pysamx.TabixFile)
     sub_seg = SubSeg()
     assert isinstance(sub_seg, pysamx.AlignedSegment)
+
+
+def test_b1_temporary_alignment_file_iterators_and_explicit_close(tmp_path: Path) -> None:
+    """Temporary AlignmentFile iterators must keep parent alive; explicit close must still raise."""
+    hdr = _base_header()
+    bam_path = tmp_path / "temp_parent.bam"
+    with pysamx.AlignmentFile(bam_path, "wb", header=hdr) as w:
+        for i in range(40):
+            s = pysamx.AlignedSegment(hdr)
+            s.query_name = f"r{i}"
+            s.reference_id = 0
+            s.reference_start = i * 10
+            s.mapping_quality = 60
+            s.cigartuples = [(0, 10)]
+            s.query_sequence = "ACGTACGTAC"
+            s.query_qualities = array.array("B", [30] * 10)
+            w.write(s)
+    pysamx.index(str(bam_path))
+
+    # Temporary handles must succeed across fetch(), until_eof, head(), pileup(), and function return
+    assert len(list(pysamx.AlignmentFile(bam_path, "rb").fetch("chr1", 0, 500))) == 40
+    assert len(list(pysamx.AlignmentFile(bam_path, "rb").fetch())) == 40
+    assert len(list(pysamx.AlignmentFile(bam_path, "rb").fetch(until_eof=True))) == 40
+    assert len(list(pysamx.AlignmentFile(bam_path, "rb").head(5))) == 5
+    assert len(list(pysamx.AlignmentFile(bam_path, "rb").pileup("chr1", 0, 50))) > 0
+
+    def _return_iter() -> pysamx.AlignmentIterator:
+        af = pysamx.AlignmentFile(bam_path, "rb")
+        return af.fetch("chr1", 0, 500)
+
+    assert len(list(_return_iter())) == 40
+
+    # Explicit close (or leaving a `with` block) must raise ValueError cleanly (never segfault)
+    with pysamx.AlignmentFile(bam_path, "rb") as af:
+        escaped_it = af.fetch("chr1", 0, 500)
+    with pytest.raises(ValueError):
+        next(escaped_it)
+
+
+def test_b2_gtf_gff3_fastx_concurrent_gc_no_deadlock(tmp_path: Path) -> None:
+    """Concurrent proxy access + gc.collect() must never deadlock on CPython 3.12 or 3.14t."""
+    for parser, line in (
+        (pysamx.asGTF(), 'chr1\tsrc\texon\t10\t20\t.\t+\t.\tgene_id "G1"; tx "T1";\n'),
+        (pysamx.asGFF3(), "chr1\tsrc\texon\t10\t20\t.\t+\t.\tID=E1;Parent=T1\n"),
+    ):
+        proxy = next(pysamx.tabix_iterator([line], parser))
+        stop = threading.Event()
+        errors: list[BaseException] = []
+
+        def _worker(p: object = proxy) -> None:
+            try:
+                for _ in range(1500):
+                    p.keys()  # type: ignore[attr-defined]
+            except BaseException as exc:  # pragma: no cover - error path
+                errors.append(exc)
+
+        def _gc_loop() -> None:
+            while not stop.is_set():
+                gc.collect()
+
+        gc_t = threading.Thread(target=_gc_loop, daemon=True)
+        workers = [threading.Thread(target=_worker) for _ in range(3)]
+        gc_t.start()
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(timeout=10.0)
+            assert not w.is_alive(), "Deadlock detected in GTF/GFF3 concurrent GC stress"
+        stop.set()
+        gc_t.join(timeout=5.0)
+        assert not errors
+
+    # FastxFile(persist=False) concurrent GC stress
+    fq = tmp_path / "gc.fq"
+    fq.write_text("".join(f"@r{i}\nACGTACGT\n+\nIIIIIIII\n" for i in range(2000)), encoding="utf-8")
+    stop_fx = threading.Event()
+    gc_fx = threading.Thread(
+        target=lambda: [gc.collect() for _ in iter(lambda: stop_fx.is_set(), True)],
+        daemon=True,
+    )
+    gc_fx.start()
+    try:
+        with pysamx.FastxFile(fq, persist=False) as fx:
+            assert sum(1 for _ in fx) == 2000
+    finally:
+        stop_fx.set()
+        gc_fx.join(timeout=5.0)
+        assert not gc_fx.is_alive()
+
+
+def test_b3_b4_vcf_bcf_fidelity_and_bounded_non_vcf_rejection(tmp_path: Path) -> None:
+    """VariantFile must reject BAM quickly, preserve BCF IUPAC REF/CSQ, VCF lowercase REF & Latin-1."""
+    # Non-VCF BGZF (BAM) must be rejected immediately without unbounded header reads
+    bam_path = Path(__file__).parent / "data/small/view/sorted.bam"
+    with pytest.raises((ValueError, OSError)):
+        pysamx.VariantFile(bam_path)
+
+    # BCF IUPAC REF + empty string array element + lowercase nan + duplicate INFO
+    src = tmp_path / "iupac.vcf"
+    src.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1,length=10000>\n"
+        '##INFO=<ID=CSQ,Number=.,Type=String,Description="CSQ">\n'
+        '##INFO=<ID=F,Number=1,Type=Float,Description="F">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr1\t10\t.\tR\tA\t.\tPASS\tCSQ=a,b,,c;F=nan\n"
+        "chr1\t20\t.\tM\tC\t.\tPASS\t.\n"
+        "chr1\t30\t.\tacgt\ta\t.\tPASS\t.\n",
+        encoding="utf-8",
+    )
+    out_bcf = tmp_path / "out.bcf"
+    out_vcf = tmp_path / "out.vcf"
+    with (
+        pysamx.VariantFile(src) as inp,
+        pysamx.VariantFile(out_bcf, "wb", header=inp.header) as obcf,
+        pysamx.VariantFile(out_vcf, "w", header=inp.header) as ovcf,
+    ):
+        for r in inp:
+            obcf.write(r)
+            ovcf.write(r)
+
+    with pysamx.VariantFile(out_bcf) as chk_bcf:
+        bcf_recs = list(chk_bcf)
+    assert [r.ref for r in bcf_recs] == ["R", "M", "acgt"]
+
+    vcf_lines = [
+        line for line in out_vcf.read_text(encoding="utf-8").splitlines() if not line.startswith("#")
+    ]
+    assert vcf_lines[0].split("\t")[3] == "R"
+    assert "F=nan" in vcf_lines[0]
+    assert vcf_lines[2].split("\t")[3] == "acgt"
+
+    # Latin-1 raw bytes roundtrip preserved on write, UnicodeDecodeError on Python str decode
+    lat_in = tmp_path / "latin.vcf"
+    lat_out = tmp_path / "latin_out.vcf"
+    lat_in.write_bytes(
+        b"##fileformat=VCFv4.2\n"
+        b'##INFO=<ID=N,Number=1,Type=String,Description="d">\n'
+        b"##contig=<ID=chr1,length=1000>\n"
+        b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        b"chr1\t6\t.\tA\tC\t.\t.\tN=M\xfcn\n"
+    )
+    with (
+        pysamx.VariantFile(lat_in) as inp,
+        pysamx.VariantFile(lat_out, "w", header=inp.header) as out,
+    ):
+        rec = next(inp)
+        with pytest.raises(UnicodeDecodeError):
+            _ = rec.info["N"]
+        out.write(rec)
+    assert lat_out.read_bytes().splitlines()[-1] == b"chr1\t6\t.\tA\tC\t.\t.\tN=M\xfcn"
+
+
+def test_s1_s2_s3_s4_s5_s6_s7_s8_safety_and_api_parity(tmp_path: Path) -> None:
+    """Cover S1-S8 safety fixes plus HTSFile inheritance, BGZFile TextIOWrapper, and parity nits."""
+    # S1: stop > 2^29 on TBI & CSI works for both VariantFile and TabixFile
+    vcf_path = tmp_path / "bounds.vcf"
+    vcf_path.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1,length=1000000000>\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr1\t100\t.\tA\tG\t.\tPASS\t.\n",
+        encoding="utf-8",
+    )
+    gz_tbi = pysamx.tabix_index(str(vcf_path), preset="vcf", force=True)
+    with pysamx.VariantFile(gz_tbi) as vf, pysamx.TabixFile(gz_tbi) as tb:
+        assert isinstance(vf, pysamx.HTSFile)
+        assert isinstance(tb, pysamx.HTSFile)
+        for hi in (2**29, 2**29 + 1, 10**9, 2**31 - 1, 2**40):
+            assert len(list(vf.fetch("chr1", 0, hi))) == 1
+            assert len(list(tb.fetch("chr1", 0, hi))) == 1
+
+    # S2 & S7: VariantFile unclosed header-only Drop + cyclic file-like wrapper flush
+    vh = pysamx.VariantHeader()
+    vh.contigs.add("chr1", 1000)
+    vh.samples.add("S1")
+    for mode, ext in (("w", "vcf"), ("wz", "vcf.gz"), ("wb", "bcf")):
+        empty_p = tmp_path / f"empty.{ext}"
+        o = pysamx.VariantFile(empty_p, mode, header=vh)
+        del o
+        gc.collect()
+        assert empty_p.stat().st_size > 0
+        with pysamx.VariantFile(empty_p) as chk:
+            assert list(chk) == []
+
+        class _WrapVF:
+            def __init__(self, m: str) -> None:
+                self.raw = io.BytesIO()
+                self.vf = pysamx.VariantFile(self, m, header=vh)
+
+            def write(self, b: bytes) -> int:
+                return self.raw.write(b)
+
+        w = _WrapVF(mode)
+        raw_ref = w.raw
+        for i in range(25):
+            w.vf.write(w.vf.new_record(contig="chr1", start=i, alleles=("A", "C")))
+        del w
+        gc.collect()
+        cyc_p = tmp_path / f"cyc.{ext}"
+        cyc_p.write_bytes(raw_ref.getvalue())
+        with pysamx.VariantFile(cyc_p) as chk:
+            assert sum(1 for _ in chk) == 25
+
+    # S3 & S4: re-entrant file-like callback raises instead of hanging; oversized write() count safe
+    hdr = _base_header()
+
+    class _OversizedWriter:
+        def __init__(self) -> None:
+            self.total = 0
+
+        def write(self, b: bytes) -> int:
+            self.total += len(b)
+            return self.total
+
+    with pysamx.AlignmentFile(_OversizedWriter(), "wb", header=hdr) as af:
+        seg = pysamx.AlignedSegment(hdr)
+        seg.query_name = "r"
+        seg.flag = 4
+        seg.query_sequence = "ACGT" * 20
+        for _ in range(100):
+            af.write(seg)
+
+    class _ReentrantSink:
+        af: pysamx.AlignmentFile | None = None
+
+        def write(self, b: bytes) -> int:
+            if self.af is not None:
+                _ = self.af.tell()
+            return len(b)
+
+    sink = _ReentrantSink()
+    af_re = pysamx.AlignmentFile(sink, "wb", header=hdr)
+    sink.af = af_re
+    with pytest.raises((RuntimeError, OSError)):
+        seg = pysamx.AlignedSegment(hdr)
+        seg.query_name = "r"
+        seg.flag = 4
+        seg.query_sequence = "ACGT" * 200
+        for _ in range(500):
+            af_re.write(seg)
+        af_re.close()
+
+    # S5: fetch_arrow batch_size=0 -> ValueError; batch_size=2**44 succeeds cleanly without abort
+    bam_small = Path(__file__).parent / "data/small/view/sorted.bam"
+    with pysamx.AlignmentFile(bam_small, "rb") as af:
+        assert isinstance(af, pysamx.HTSFile)
+        assert af.get_reference_name(-1) is None
+        assert af.is_valid_tid(0) is True
+        assert af.is_valid_tid(-1) is False
+        with pytest.raises(ValueError):
+            af.fetch_arrow(batch_size=0)
+        st = af.fetch_arrow(batch_size=2**44)
+        assert st.__arrow_c_stream__() is not None
+
+    # S6: corrupt BCF raises catchable OSError/ValueError (never PanicException)
+    bad_bcf = tmp_path / "corrupt.bcf"
+    bad_bcf.write_bytes(b"BCF\x02\x02\x00\x00\x00\x00\xff\xff\xff\xff")
+    with pytest.raises((OSError, ValueError)):
+        with pysamx.VariantFile(bad_bcf) as vf:
+            list(vf)
+
+    # S8: IndexedReads works on SAM & BytesIO BAM
+    sam_p = tmp_path / "idx.sam"
+    sam_p.write_text(
+        "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n"
+        "q1\t0\tchr1\t10\t60\t4M\t*\t0\t0\tACGT\tIIII\n"
+        "q2\t0\tchr1\t20\t60\t4M\t*\t0\t0\tTGCA\tIIII\n",
+        encoding="utf-8",
+    )
+    with pysamx.AlignmentFile(sam_p, "r") as sf:
+        ir = pysamx.IndexedReads(sf)
+        ir.build()
+        found = list(ir.find("q2"))
+        assert len(found) == 1 and found[0].query_name == "q2"
+
+    # BGZFile io.TextIOWrapper + 5 small parity fixes
+    bgz_p = tmp_path / "wrap.gz"
+    with pysamx.BGZFile(bgz_p, "wb") as bw:
+        assert bw.writable() is True
+        bw.write(b"alpha\nbeta\n")
+    with pysamx.BGZFile(bgz_p, "rb") as br:
+        assert br.readable() is True
+        assert br.seekable() is True
+        txt = io.TextIOWrapper(br, encoding="utf-8").read()
+        assert txt == "alpha\nbeta\n"
+
+    empty_sq = pysamx.AlignmentHeader.from_text("@HD\tVN:1.6\n")
+    assert empty_sq.to_dict()["SQ"] == []
+
+    seg0 = pysamx.AlignedSegment(empty_sq)
+    seg0.query_name = "q"
+    assert seg0.cigar == []
+    assert seg0.cigartuples is None
+    seg0.set_tag("XD", 1.5, value_type="d")
+    assert "XD:d:1.5" in seg0.to_string()
+
+    mod1 = Path(__file__).parent / "data/small/mpileup/mod1.bam"
+    with pysamx.AlignmentFile(mod1, "rb") as mf:
+        by_name = {r.query_name: r.modified_bases for r in mf}
+    assert by_name["r2"] is None
+    assert by_name["r1"] is not None
