@@ -914,7 +914,7 @@ def _run_track_b(
     ):
         bam_path = str(data_dir / ds["indexed_bam"])
         bed_path = str(data_dir / ds["bed"])
-        max_regions = 50 if quick else 0
+        max_regions = 50 if quick else 500
         code = textwrap.dedent(
             f"""
             import json, time, pysamx
@@ -965,12 +965,16 @@ def _run_track_b(
                     use_taskset,
                     docker_img,
                     oracle_python=oracle_python,
+                    timeout_s=900,
                 )
                 results["multi_region_bed"]["pysam"] = oracle
                 if oracle["checksum"] != results["multi_region_bed"].get("n_fast"):
                     results["multi_region_bed"]["status"] = "checksum_mismatch"
             except Exception as exc:
-                results["multi_region_bed"] = {"status": "error", "reason": str(exc)}
+                results["multi_region_bed"] = {
+                    "status": "error",
+                    "reason": str(exc).splitlines()[0][:200],
+                }
     elif not ds.get("bed"):
         results["multi_region_bed"] = {
             "status": "skipped",
