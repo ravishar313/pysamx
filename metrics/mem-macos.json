@@ -1,159 +1,196 @@
 {
-  "timestamp_utc": "2026-12-18T23:10:09.336066+00:00",
+  "git_sha": "00daba8",
+  "git_dirty": false,
+  "pysam_libdeflate": false,
+  "timestamp_utc": "2026-12-19T12:54:18.003424+00:00",
   "dataset_tier": "custom",
   "cpuset": null,
   "track_a": {
     "bam_scan_bare": {
       "1": {
-        "pysam_mib": 28.33,
-        "pysamx_mib": 29.17,
-        "ratio_pysam_over_pysamx": 0.971
+        "pysam_mib": 28.92,
+        "pysamx_mib": 28.72,
+        "ratio_pysam_over_pysamx": 1.007
       },
       "default": {
-        "pysam_mib": 27.69,
-        "pysamx_mib": 36.98,
-        "ratio_pysam_over_pysamx": 0.749
+        "pysam_mib": 28.86,
+        "pysamx_mib": 35.5,
+        "ratio_pysam_over_pysamx": 0.813
       }
     },
     "bam_scan_fields": {
       "1": {
-        "pysam_mib": 26.73,
-        "pysamx_mib": 26.14,
-        "ratio_pysam_over_pysamx": 1.023
+        "pysam_mib": 28.98,
+        "pysamx_mib": 28.94,
+        "ratio_pysam_over_pysamx": 1.001
       },
       "default": {
-        "pysam_mib": 26.77,
-        "pysamx_mib": 32.88,
-        "ratio_pysam_over_pysamx": 0.814
+        "pysam_mib": 28.91,
+        "pysamx_mib": 35.91,
+        "ratio_pysam_over_pysamx": 0.805
+      }
+    },
+    "bam_scan_full": {
+      "1": {
+        "pysam_mib": 28.97,
+        "pysamx_mib": 28.91,
+        "ratio_pysam_over_pysamx": 1.002
+      },
+      "default": {
+        "pysam_mib": 28.86,
+        "pysamx_mib": 35.83,
+        "ratio_pysam_over_pysamx": 0.805
+      }
+    },
+    "tabix_fetch_100win": {
+      "1": {
+        "pysam_mib": 28.31,
+        "pysamx_mib": 26.25,
+        "ratio_pysam_over_pysamx": 1.078
+      },
+      "default": {
+        "pysam_mib": 28.16,
+        "pysamx_mib": 26.19,
+        "ratio_pysam_over_pysamx": 1.075
+      }
+    },
+    "vcf_scan": {
+      "1": {
+        "pysam_mib": 28.98,
+        "pysamx_mib": 26.81,
+        "ratio_pysam_over_pysamx": 1.081
+      },
+      "default": {
+        "pysam_mib": 28.91,
+        "pysamx_mib": 26.62,
+        "ratio_pysam_over_pysamx": 1.086
       }
     },
     "bam_scan_tags": {
       "1": {
-        "pysam_mib": 26.7,
-        "pysamx_mib": 25.78,
-        "ratio_pysam_over_pysamx": 1.036
+        "pysam_mib": 28.89,
+        "pysamx_mib": 28.75,
+        "ratio_pysam_over_pysamx": 1.005
       },
       "default": {
-        "pysam_mib": 26.8,
-        "pysamx_mib": 32.78,
-        "ratio_pysam_over_pysamx": 0.818
+        "pysam_mib": 29.0,
+        "pysamx_mib": 36.45,
+        "ratio_pysam_over_pysamx": 0.796
       }
     },
     "bam_fetch_100win": {
       "1": {
-        "pysam_mib": 27.59,
-        "pysamx_mib": 27.44,
-        "ratio_pysam_over_pysamx": 1.005
+        "pysam_mib": 29.8,
+        "pysamx_mib": 29.56,
+        "ratio_pysam_over_pysamx": 1.008
       },
       "default": {
-        "pysam_mib": 27.45,
-        "pysamx_mib": 48.73,
-        "ratio_pysam_over_pysamx": 0.563
+        "pysam_mib": 29.8,
+        "pysamx_mib": 51.12,
+        "ratio_pysam_over_pysamx": 0.583
       }
     },
     "bam_write_500k": {
       "1": {
-        "pysam_mib": 28.25,
-        "pysamx_mib": 26.78,
-        "ratio_pysam_over_pysamx": 1.055
+        "pysam_mib": 30.47,
+        "pysamx_mib": 29.69,
+        "ratio_pysam_over_pysamx": 1.026
       },
       "default": {
-        "pysam_mib": 29.42,
-        "pysamx_mib": 42.27,
-        "ratio_pysam_over_pysamx": 0.696
+        "pysam_mib": 30.53,
+        "pysamx_mib": 40.73,
+        "ratio_pysam_over_pysamx": 0.75
       }
     },
     "cram_scan_500k": {
       "1": {
-        "pysam_mib": 44.89,
-        "pysamx_mib": 58.39,
-        "ratio_pysam_over_pysamx": 0.769
+        "pysam_mib": 54.31,
+        "pysamx_mib": 68.73,
+        "ratio_pysam_over_pysamx": 0.79
       },
       "default": {
-        "pysam_mib": 59.09,
-        "pysamx_mib": 61.39,
-        "ratio_pysam_over_pysamx": 0.963
+        "pysam_mib": 56.7,
+        "pysamx_mib": 67.59,
+        "ratio_pysam_over_pysamx": 0.839
       }
     },
     "pileup_10kb_nobaq": {
-      "status": "ok",
-      "modes": {
-        "1": {
-          "pysam_mib": 28.64,
-          "pysamx_mib": 27.33
-        },
-        "default": {
-          "pysam_mib": 28.8,
-          "pysamx_mib": 34.03
-        }
+      "1": {
+        "pysam_mib": 30.94,
+        "pysamx_mib": 29.98,
+        "ratio_pysam_over_pysamx": 1.032
+      },
+      "default": {
+        "pysam_mib": 30.55,
+        "pysamx_mib": 36.3,
+        "ratio_pysam_over_pysamx": 0.842
       }
     },
     "pileup_10kb_baq": {
-      "status": "ok",
-      "modes": {
-        "1": {
-          "pysam_mib": 90.45,
-          "pysamx_mib": 89.95
-        },
-        "default": {
-          "pysam_mib": 90.36,
-          "pysamx_mib": 96.5
-        }
+      "1": {
+        "pysam_mib": 92.8,
+        "pysamx_mib": 92.58,
+        "ratio_pysam_over_pysamx": 1.002
+      },
+      "default": {
+        "pysam_mib": 92.59,
+        "pysamx_mib": 109.91,
+        "ratio_pysam_over_pysamx": 0.842
       }
     },
     "count_coverage_100kb": {
       "1": {
-        "pysam_mib": 30.44,
-        "pysamx_mib": 31.05,
-        "ratio_pysam_over_pysamx": 0.98
+        "pysam_mib": 32.7,
+        "pysamx_mib": 33.91,
+        "ratio_pysam_over_pysamx": 0.964
       },
       "default": {
-        "pysam_mib": 30.52,
-        "pysamx_mib": 41.95,
-        "ratio_pysam_over_pysamx": 0.728
+        "pysam_mib": 32.88,
+        "pysamx_mib": 44.66,
+        "ratio_pysam_over_pysamx": 0.736
       }
     },
     "faidx_10k_windows": {
       "1": {
-        "pysam_mib": 26.95,
-        "pysamx_mib": 24.22,
-        "ratio_pysam_over_pysamx": 1.113
+        "pysam_mib": 29.45,
+        "pysamx_mib": 27.42,
+        "ratio_pysam_over_pysamx": 1.074
       },
       "default": {
-        "pysam_mib": 26.97,
-        "pysamx_mib": 24.09,
-        "ratio_pysam_over_pysamx": 1.12
+        "pysam_mib": 29.16,
+        "pysamx_mib": 27.23,
+        "ratio_pysam_over_pysamx": 1.071
       }
     },
     "fastx_500k_gz": {
       "1": {
-        "pysam_mib": 25.78,
-        "pysamx_mib": 22.94,
-        "ratio_pysam_over_pysamx": 1.124
+        "pysam_mib": 27.86,
+        "pysamx_mib": 25.72,
+        "ratio_pysam_over_pysamx": 1.083
       },
       "default": {
-        "pysam_mib": 25.7,
-        "pysamx_mib": 22.83,
-        "ratio_pysam_over_pysamx": 1.126
+        "pysam_mib": 27.72,
+        "pysamx_mib": 25.75,
+        "ratio_pysam_over_pysamx": 1.077
       }
     },
     "cli_flagstat_2m": {
       "1": {
-        "pysam_mib": 27.16,
-        "pysamx_mib": 22.44,
-        "ratio_pysam_over_pysamx": 1.21
+        "pysam_mib": 29.38,
+        "pysamx_mib": 32.69,
+        "ratio_pysam_over_pysamx": 0.899
       },
       "default": {
-        "pysam_mib": 26.47,
-        "pysamx_mib": 22.41,
-        "ratio_pysam_over_pysamx": 1.181
+        "pysam_mib": 28.62,
+        "pysamx_mib": 37.88,
+        "ratio_pysam_over_pysamx": 0.756
       }
     },
     "import_time": {
       "default": {
-        "pysam_mib": 23.36,
-        "pysamx_mib": 20.7,
-        "ratio_pysam_over_pysamx": 1.129
+        "pysam_mib": 23.17,
+        "pysamx_mib": 20.89,
+        "ratio_pysam_over_pysamx": 1.109
       }
     }
   }

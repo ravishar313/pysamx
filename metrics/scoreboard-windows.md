@@ -1,6 +1,8 @@
 # pysamx vs pysam 0.24.1 Scoreboard
 
-- **Generated (UTC):** 2026-12-18T23:07:21.145898+00:00
+- **Git:** `00daba8` (dirty=False)
+- **pysam HAVE_LIBDEFLATE:** `None`
+- **Generated (UTC):** 2026-12-19T13:08:15.683958+00:00
 - **Dataset tier:** `large` (`C:\large`)
 - **Mode:** full (warmup=1, runs=3)
 - **CPU pinning:** `none` (taskset=False)
@@ -10,46 +12,52 @@
 
 | Benchmark | Threads | pysam median (IQR) | pysamx median (IQR) | Speedup | pysam RSS (MiB) | pysamx RSS (MiB) |
 |---|---:|---:|---:|---:|---:|---:|
-| `bam_scan_bare` | 1 | — | 1.597 s (19.5 ms) | — | — | 19.1 |
-| `bam_scan_bare` | default | — | 789.7 ms (51.8 ms) | — | — | 25.4 |
-| `bam_scan_fields` | 1 | — | 2.316 s (104.7 ms) | — | — | 0.0 |
-| `bam_scan_fields` | default | — | 1.360 s (4.4 ms) | — | — | 0.0 |
-| `bam_scan_tags` | 1 | — | 2.115 s (14.9 ms) | — | — | 0.0 |
-| `bam_scan_tags` | default | — | 1.256 s (85.7 ms) | — | — | 0.0 |
-| `bam_fetch_100win` | 1 | — | 3.374 s (42.2 ms) | — | — | 0.0 |
-| `bam_fetch_100win` | default | — | 2.247 s (525.2 ms) | — | — | 32.2 |
-| `bam_write_500k` | 1 | — | 6.054 s (563.6 ms) | — | — | 0.0 |
-| `bam_write_500k` | default | — | 2.272 s (196.7 ms) | — | — | 0.0 |
-| `cram_scan_500k` | 1 | — | 1.223 s (191.7 ms) | — | — | 0.0 |
-| `cram_scan_500k` | default | — | 1.218 s (41.7 ms) | — | — | 0.0 |
-| `pileup_10kb_nobaq` | 1 | — | 18.0 ms (0.4 ms) | — | — | 19.8 |
-| `pileup_10kb_nobaq` | default | — | 23.6 ms (1.9 ms) | — | — | 26.3 |
-| `pileup_10kb_baq` | 1 | — | 115.0 ms (0.9 ms) | — | — | 82.4 |
-| `pileup_10kb_baq` | default | — | 121.9 ms (2.9 ms) | — | — | 89.2 |
-| `count_coverage_100kb` | 1 | — | 46.3 ms (5.3 ms) | — | — | 0.0 |
-| `count_coverage_100kb` | default | — | 49.2 ms (4.2 ms) | — | — | 33.8 |
-| `faidx_10k_windows` | 1 | — | 146.2 ms (22.6 ms) | — | — | 0.0 |
-| `faidx_10k_windows` | default | — | 138.6 ms (8.3 ms) | — | — | 0.0 |
-| `fastx_500k_gz` | 1 | — | 752.1 ms (13.8 ms) | — | — | 0.0 |
-| `fastx_500k_gz` | default | — | 807.4 ms (41.3 ms) | — | — | 0.0 |
-| `cli_flagstat_2m` | 1 | — | 1.204 s (47.4 ms) | — | — | 0.0 |
-| `cli_flagstat_2m` | default | — | 425.4 ms (10.9 ms) | — | — | 0.0 |
-| `import_time` | default | — | 50.8 ms (1.9 ms) | — | — | 16.9 |
+| `bam_scan_bare` | threads=1 | — | 1.558 s (9.6 ms) | — | — | 23.7 |
+| `bam_scan_bare` | default (pysamx 4t vs pysam 1t) | — | 711.4 ms (1.6 ms) | — | — | 29.9 |
+| `bam_scan_fields` | threads=1 | — | 3.143 s (24.5 ms) | — | — | 23.5 |
+| `bam_scan_fields` | default (pysamx 4t vs pysam 1t) | — | 2.373 s (24.5 ms) | — | — | 30.1 |
+| `bam_scan_full` | threads=1 | — | 2.228 s (96.4 ms) | — | — | 23.5 |
+| `bam_scan_full` | default (pysamx 4t vs pysam 1t) | — | 1.982 s (19.4 ms) | — | — | 30.0 |
+| `tabix_fetch_100win` | threads=1 | — | 154.8 ms (0.2 ms) | — | — | 20.8 |
+| `tabix_fetch_100win` | default (pysamx 4t vs pysam 1t) | — | 154.4 ms (0.1 ms) | — | — | 20.7 |
+| `vcf_scan` | threads=1 | — | 148.0 ms (0.6 ms) | — | — | 21.4 |
+| `vcf_scan` | default (pysamx 4t vs pysam 1t) | — | 150.2 ms (0.2 ms) | — | — | 21.0 |
+| `bam_scan_tags` | threads=1 | — | 2.059 s (5.1 ms) | — | — | 23.4 |
+| `bam_scan_tags` | default (pysamx 4t vs pysam 1t) | — | 1.255 s (16.3 ms) | — | — | 29.8 |
+| `bam_fetch_100win` | threads=1 | — | 3.344 s (13.8 ms) | — | — | 24.2 |
+| `bam_fetch_100win` | default (pysamx 4t vs pysam 1t) | — | 2.086 s (58.2 ms) | — | — | 36.7 |
+| `bam_write_500k` | threads=1 | — | 4.911 s (26.5 ms) | — | — | 23.6 |
+| `bam_write_500k` | default (pysamx 4t vs pysam 1t) | — | 2.014 s (11.8 ms) | — | — | 31.8 |
+| `cram_scan_500k` | threads=1 | — | 1.035 s (52.5 ms) | — | — | 43.9 |
+| `cram_scan_500k` | default (pysamx 4t vs pysam 1t) | — | 1.035 s (51.7 ms) | — | — | 44.2 |
+| `pileup_10kb_nobaq` | threads=1 | — | 17.1 ms (0.2 ms) | — | — | 24.1 |
+| `pileup_10kb_nobaq` | default (pysamx 4t vs pysam 1t) | — | 22.3 ms (0.3 ms) | — | — | 30.7 |
+| `pileup_10kb_baq` | threads=1 | — | 117.5 ms (1.0 ms) | — | — | 87.0 |
+| `pileup_10kb_baq` | default (pysamx 4t vs pysam 1t) | — | 121.9 ms (1.2 ms) | — | — | 93.4 |
+| `count_coverage_100kb` | threads=1 | — | 43.1 ms (0.4 ms) | — | — | 27.0 |
+| `count_coverage_100kb` | default (pysamx 4t vs pysam 1t) | — | 46.3 ms (1.0 ms) | — | — | 38.5 |
+| `faidx_10k_windows` | threads=1 | — | 129.8 ms (0.9 ms) | — | — | 23.4 |
+| `faidx_10k_windows` | default (pysamx 4t vs pysam 1t) | — | 131.4 ms (1.6 ms) | — | — | 23.5 |
+| `fastx_500k_gz` | threads=1 | — | 804.3 ms (2.1 ms) | — | — | 20.4 |
+| `fastx_500k_gz` | default (pysamx 4t vs pysam 1t) | — | 817.0 ms (1.1 ms) | — | — | 20.6 |
+| `cli_flagstat_2m` | threads=1 | — | 946.3 ms (1.9 ms) | — | — | 29.5 |
+| `cli_flagstat_2m` | default (pysamx 4t vs pysam 1t) | — | 333.0 ms (11.1 ms) | — | — | 34.9 |
+| `import_time` | default (pysamx 4t vs pysam 1t) | — | 55.6 ms (1.2 ms) | — | — | 16.9 |
 
 ## Track B — Fast Paths & Free-threaded 3.14t Scaling
 
 | Benchmark | Status | Baseline median | Fast-path median | Speedup / Detail |
 |---|---|---:|---:|---|
-| `filtered_scan` | ok | 945.9 ms | 830.4 ms | **1.14×** |
-| `bam_to_polars` | ok | 34.2 ms | 22.4 ms | **1.53×** |
-| `coverage_numpy` | ok | 43.9 ms | 31.3 ms | **1.40×** |
-| `multi_region_bed` | ok | 62.580 s | 1.428 s | **43.82×** |
-| `ft314_scaling` | ok (gil=False) | — | — | 1t=0.296s (1.0×), 2t=0.168s (1.77×), 4t=0.135s (2.19×), 8t=0.089s (3.33×) |
+| `filtered_scan` | ok | 1.759 s | 1.661 s | **1.06×** |
+| `bam_to_polars` | ok | 32.5 ms | 23.9 ms | **1.36×** |
+| `coverage_numpy` | ok | 43.1 ms | 27.2 ms | **1.58×** |
+| `multi_region_bed (500 regions, threads=1)` | ok | 1.111 s | 24.7 ms | **44.97×** |
+| `ft314_scaling` | ok (gil=False) | — | — | 1t=0.234s (1.0×), 2t=0.130s (1.8×), 4t=0.079s (2.94×), 8t=0.075s (3.1×) |
 
 ## Cross-Platform Verification
 
 | Platform | Arch / Python | Rust tests | Pytest | 3.14t | Parity Hash | Native Bench |
 |---|---|---:|---:|---|---|---|
-| `linux` | x86_64 / Py 3.12.16 | pass | 102 passed | — | match | — |
-| `macos` | arm64 / Py 3.12.9 | pass | 100 passed | — | match | — |
-| `windows` | AMD64 / Py 3.12.16 | pass | 100 passed | — | match | — |
+| `linux` | x86_64 / Py 3.12.16 | pass | 112 passed | 67 passed (gil=False) | match | scan=503ms (5.40×), cov=33.2ms (9.80×) |
+| `macos` | arm64 / Py 3.12.9 | pass | 110 passed | 65 passed (gil=False) | match | scan=245ms (3.23×), cov=12.5ms (9.80×) |
+| `windows` | AMD64 / Py 3.12.16 | pass | 110 passed | 65 passed (gil=False) | match | scan=711ms, cov=46.3ms |
