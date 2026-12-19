@@ -18,16 +18,20 @@ This document lists all deliberate behavioral differences, edge-case divergences
 9. **Post-exhaustion `PileupColumn` lifetime:** `PileupColumn` owns cloned/shared alignment data (`Arc<Bam>`), so inspecting a saved `PileupColumn` after the iterator advances remains valid rather than raising `ValueError` or referencing stale C memory (accounts for the 2 failures in upstream `AlignmentFilePileup_test.py`).
 10. **BGZF block boundary compression differences:** `pysamx` uses `libdeflate` (via `samx-core`) rather than `zlib`, so freshly compressed BGZF blocks can differ slightly in compressed byte length while remaining 100% RFC 1952 / SAMv1 BGZF-compliant and cross-readable by `htslib`/`pysam` (accounts for `TestDeNovoConstruction::testBAMWholeFile`).
 11. **VCF / BCF representation & strictness edge cases:**
-    - **Header safety guard:** `VariantFile` validates VCF header prefixes immediately (rejecting binary/non-VCF files, NUL bytes, and `#`/blank-line bombs in `< 1 ms`) and caps single VCF text header lines at `256 MiB` and total VCF/BCF headers at `512 MiB` (large cohorts such as 200,000+ samples, multi-MB `##` meta lines, and 700,000-contig headers open cleanly).
+    - **Header safety guard:** `VariantFile` validates VCF header prefixes immediately (rejecting binary/non-VCF files, NUL bytes, and `#`/blank-line bombs in `< 1 ms`) and caps single VCF text header lines at `256 MiB` and total VCF/BCF header budget (raw bytes + `512 B/line` structural overhead) at `512 MiB` (large cohorts such as 200,000+ samples, multi-MB `##` meta lines, and 700,000-contig headers open cleanly, while compressed `##k=v` header bombs fail in `< 50 ms` at `~31 MiB` RSS).
     - **Header strictness:** `noodles-vcf` rejects malformed VCF headers that `htslib` accepts leniently: empty meta value `##empty=`, structured meta lines without `ID`, `##INFO` without `Description`, lowercase `Type=string`, `Number=-1`, duplicate `##fileformat`, and unterminated quotes.
     - **Text-path deduplication & coercion:** Duplicate INFO keys (`DP=5;DP=6`, `FLG;FLG`) keep the last value on read/write (`pysam` exposes the first on read and preserves duplicates on text write); duplicate FILTER (`q10;q10`) and ID (`rs1;rs2;rs1`) tokens deduplicate. Non-conforming typed text values normalize on write (`FLG=1` -> `FLG`, multi-char `Character` `CH=xy` -> `CH=x`, valueless non-Flag `NOTE` -> `NOTE=.`, float in Integer `DP=1.5` -> `DP=.` whereas `pysam` truncates to `DP=1`).
-    - **BCF details:** Scalar `DP=.` writes an empty INFO entry; reserved BCF int32 sentinel values and `END < POS` are preserved in text VCF but raise on BCF write; `noodles-bcf` emits `##contig` lines after `##FORMAT` in BCF headers; non-standard `pysam`-written BCFs with `FLG=1` raise on read; some BCF missing INFO arrays (e.g., `gnomad.bcf`) return `None` where `htslib` returns `(None,)`. Two upstream VCF header metadata edge cases (`20.vcf`, `21.vcf`) differ slightly on Flag `Number` representation.
+    - **BCF details:** Reserved BCF int32 sentinel values and `END < POS` are preserved in text VCF but raise on BCF write; non-standard `pysam`-written BCFs with `FLG=1` raise on read; some BCF missing INFO arrays (e.g., `gnomad.bcf`) return `None` where `htslib` returns `(None,)`. Two upstream VCF header metadata edge cases (`20.vcf`, `21.vcf`) differ slightly on Flag `Number` representation.
     - **Record / header accessor nuances:**
+      - `VariantHeaderRecord` omits the internal BCF `IDX` attribute (`keys()`, `values()`, `items()`, `len()`, `in`, and `[]` do not expose `IDX`).
+      - `.id` on `VariantHeaderFilter`, `VariantHeaderInfoEntry`, and `VariantHeaderFormatEntry` reports per-section ordinals (`0, 1, 2, ...`) rather than `htslib`'s shared cross-section dictionary index, and `list(header.formats)` preserves declaration order rather than reordering FORMAT IDs that share a name with an earlier INFO ID (e.g., `DP`).
+      - `header.records` is a plain Python `list[VariantHeaderRecord]` (no `.header` attribute).
       - Missing `FORMAT` string values return `None` (`pysam` returns `'.'`); empty elements inside INFO string arrays (`CSQ=a,b,,c`) return `''` (`pysam` returns `None`).
       - Missing-GT `sample.allele_indices` returns `None` (`pysam` returns `()`).
       - `<NON_REF>` reports variant type `'OTHER'` (`pysam` reports `'REF'`).
       - Symbolic alleles without an explicit `INFO/END` do not synthesize `END=` automatically.
       - `"PASS" in rec.filter` on an empty `.` filter returns `False` (`pysam` returns `True`); `bool(VariantHeader().filters)` reflects header length (`True` due to default `PASS`); write-mode `VariantFile.is_vcf`/`is_bcf`/`format` reflect the opened write format directly.
+      - Lenient indexing supersets: `rec.filter[-1]` indexes from the end (`pysam` raises `IndexError`), and `rec.format[0]` / `del rec.format[0]` accept integer positions (`pysam` raises `TypeError`).
       - `VariantFile.fetch` accepts `stop >= 2^31` leniently (clamped to index bounds, whereas `pysam` raises).
 12. **`__version__` / `__htslib_version__`:** `__version__` reports the `pysamx` version (`"0.1.0"`); pass `install_as_pysam(compat_version=True)` if downstream code checks `pysam.__version__ >= "0.20"`. `__samtools_version__` and `__htslib_version__` report `"1.25"` (matching `samx-core`).
 13. **64-bit unsigned integer safety vs 32-bit `pysam` overflow:** `AlignedSegment` preserves exact values for `I`-type aux tags `>= 2^31` and 32-bit-overflowing synthetic CIGAR sums (e.g., `capwrap.sam`), whereas `pysam 0.24.1` wraps signed 32-bit integers to negative values.
@@ -36,7 +40,7 @@ This document lists all deliberate behavioral differences, edge-case divergences
     - `AlignedSegment().bin` initializes to `4680` (the unmapped bin for `pos = -1`, `bam_reg2bin(-1, 0)`); `pysam` initializes it to `0` until written.
     - `AlignmentHeader` preserves embedded tabs and trailing spaces in `@PG CL:` values (matching raw SAM; `pysam.AlignmentHeader.to_dict()` trims trailing spaces); `str(AlignmentHeader)` with no `@SQ` lines omits the extra trailing blank line `pysam` emits.
     - Malformed SAM fixture `mpileup/1read.sam` opens with 0 records in `pysamx` whereas `pysam` raises `ValueError`.
-    - `TabixFile.mode` returns `"r"` (`pysam` returns `None`); `BGZFile.rewind()` seeks to offset `0` in read mode; `BGZFile(..., fileobj=...)` is not supported (pass a path).
+    - `TabixFile.mode` returns `"r"` (`pysam` returns `None`); accessing an unknown attribute on `GTFProxy` / `GFF3Proxy` raises `AttributeError` (`pysam` raises `KeyError`); `BGZFile.rewind()` seeks to offset `0` in read mode; `BGZFile(..., fileobj=...)` is not supported (pass a path).
     - Module-level flag/CIGAR constants (`FUNMAP`, `CMATCH`, etc.) are plain `int` values rather than `SAM_FLAGS` / `CIGAR_OPS` `IntEnum` members.
 
 ## Unimplemented `pysam 0.24.1` API Surfaces
@@ -44,8 +48,8 @@ This document lists all deliberate behavioral differences, edge-case divergences
 The following legacy, internal, or htslib-specific `pysam 0.24.1` symbols and attributes are not implemented in `pysamx v0.1.0` (verified programmatically against live `pysam 0.24.1`):
 
 - **Omitted top-level names (45):** `VCF`, `VCFRecord`, `HFile`, `BaseIndex`, `BaseIterator`, `BCFIndex`, `BCFIterator`, `TabixIndex`, `NamedTupleProxy`, `GZIteratorHead`, `VariantContig`, `VariantMetadata`, `VariantHeaderMetadata`, `VariantHeaderRecords`, `KEY_NAMES`, `bcftools`, `py_bcftools`, `py_samtools`, `samtools` (submodule object — individual commands are exported directly on `pysamx`), `utils`, `get_include`, `get_libraries`, `get_defines`, `set_runtime_libraries`, deprecated samtools 0.1.x wrappers (`bamshuf`, `rmdup`, `pad2unpad`, `fqimport`), re-exported stdlib/meta names (`os`, `sysconfig`, `pysam`, `version`, `Pileup`), and Cython submodule attributes (`libcalignedsegment`, `libcalignmentfile`, `libcbcf`, `libcbcftools`, `libcbgzf`, `libcfaidx`, `libchtslib`, `libcsamfile`, `libcsamtools`, `libctabix`, `libctabixproxies`, `libcutils`, `libcvcf` — shimmed into `sys.modules` by `install_as_pysam()`).
-- **Omitted attributes on shared classes and sub-objects:**
-  - `HTSFile`: serves as the common base type (`isinstance(af/vf/tb, HTSFile)` is `True`), with file-operation methods defined on the concrete subclasses rather than on `HTSFile` itself (`add_hts_options`, `category`, `check_truncation`, `close`, `closed`, `compression`, `description`, `duplicate_filehandle`, `filename`, `flush`, `format`, `get_reference_name`, `get_tid`, `index_filename`, `is_bam`, `is_bcf`, `is_closed`, `is_cram`, `is_open`, `is_read`, `is_remote`, `is_sam`, `is_stream`, `is_valid_reference_name`, `is_valid_tid`, `is_vcf`, `is_write`, `mode`, `parse_region`, `reset`, `seek`, `tell`, `threads`, `version`).
+- **Omitted attributes on shared classes and sub-objects** (excluding Cython's synthesized `__setstate__` stub on non-picklable Cython extension types):
+  - `HTSFile`: serves as the common base type (`isinstance(af/vf/tb, HTSFile)` is `True`), with file-operation methods defined on the concrete subclasses rather than on `HTSFile` itself (`__enter__`, `__exit__`, `add_hts_options`, `category`, `check_truncation`, `close`, `closed`, `compression`, `description`, `duplicate_filehandle`, `filename`, `flush`, `format`, `get_reference_name`, `get_tid`, `index_filename`, `is_bam`, `is_bcf`, `is_closed`, `is_cram`, `is_open`, `is_read`, `is_remote`, `is_sam`, `is_stream`, `is_valid_reference_name`, `is_valid_tid`, `is_vcf`, `is_write`, `mode`, `parse_region`, `reset`, `seek`, `tell`, `threads`, `version`).
   - `AlignmentFile`: `add_hts_options`, `duplicate_filehandle`.
   - `AlignmentHeader`: `__bool__`.
   - `IteratorRow` (`AlignmentIterator`): `nextiter`.
@@ -53,13 +57,16 @@ The following legacy, internal, or htslib-specific `pysam 0.24.1` symbols and at
   - `FastqProxy`: `__deepcopy__`.
   - `BGZFile`: `index`.
   - `TabixFile`: `add_hts_options`, `category`, `check_truncation`, `compression`, `description`, `duplicate_filehandle`, `format`, `version`.
+  - `tabix_generic_iterator`: `infile`, `parser`.
   - `TupleProxy`: `compare`, `getMaxFields`, `getMinFields`.
-  - `BedProxy`, `VCFProxy`: `compare`, `getMaxFields`, `getMinFields`, `map_key2field`.
-  - `GTFProxy`: `attribute_string2dict`, `attribute_string2iterator`, `compare`, `dict2attribute_string`, `getMaxFields`, `getMinFields`, `invert`, `map_key2field`, `separator`.
-  - `GFF3Proxy`: `as_dict` (`asDict`/`to_dict` exist), `attribute_string2dict`, `attribute_string2iterator`, `compare`, `dict2attribute_string`, `getMaxFields`, `getMinFields`, `invert`, `map_key2field`, `separator`.
+  - `BedProxy`, `VCFProxy`: `__getattr__`, `compare`, `getMaxFields`, `getMinFields`, `map_key2field`.
+  - `GTFProxy`: `__cmp__`, `__getattr__`, `attribute_string2dict`, `attribute_string2iterator`, `compare`, `dict2attribute_string`, `getMaxFields`, `getMinFields`, `invert`, `map_key2field`, `separator`.
+  - `GFF3Proxy`: `__cmp__`, `__getattr__`, `as_dict` (`asDict`/`to_dict` exist), `attribute_string2dict`, `attribute_string2iterator`, `compare`, `dict2attribute_string`, `getMaxFields`, `getMinFields`, `invert`, `map_key2field`, `separator`.
   - Tabix row parsers (`asTuple`, `asBed`, `asGTF`, `asGFF3`, `asVCF`): `__call__`, `get_encoding`, `set_encoding`.
   - `VariantFile`: `add_hts_options`, `duplicate_filehandle`, `open`.
+  - `VariantFile.index` (`VariantIndex`): `fetch`, `iteritems`, `iterkeys`, `itervalues`.
   - `VariantHeader`: `__bool__`.
+  - `VariantHeader.records`: plain Python `list` (no `.header` attribute or custom `__bool__`).
   - `VariantHeaderRecord`: `__bool__`, `attrs`, `header`, `pop`, `remove`, `update`.
   - `VariantHeaderContigs`: `__bool__`, `clear_header`, `remove_header`.
   - `VariantHeaderContig` (`VariantContig`): `header`, `remove_header`.

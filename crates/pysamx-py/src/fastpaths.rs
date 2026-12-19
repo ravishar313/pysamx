@@ -25,14 +25,12 @@ use samx_core::header::Header;
 use samx_core::io::{ByteStream, ReaderOptions};
 use samx_core::pileup::bam::Bam;
 use samx_core::raw::cram::CramRaw;
-use samx_core::rawbam::{
-    RawBamQuery, RawBamReader, RawRecord, load_index as load_bam_index, query_chunks,
-};
+use samx_core::rawbam::{RawBamQuery, RawBamReader, RawRecord, query_chunks};
 use samx_core::region::{IndexedReader, Region, find_index, parse as parse_region};
 use samx_core::remote::is_url;
 
 use crate::segment::PyAlignedSegment;
-use crate::shared::{catch_index, io_err, record_buf_to_bam};
+use crate::shared::{catch_index, io_err, load_bam_index, record_buf_to_bam};
 
 const DEFAULT_FLAG_FILTER: u16 = 0x704;
 const DEFAULT_BATCH_SIZE: usize = 65_536;

@@ -28,15 +28,15 @@ use samx_core::header::Header;
 use samx_core::io::{AlignmentWriter, OutFormat, ReaderOptions, WriterOptions};
 use samx_core::pileup::bam::{BAM_CDEL, BAM_CDIFF, BAM_CEQUAL, BAM_CMATCH, BAM_CREF_SKIP, Bam};
 use samx_core::raw::cram::CramRaw;
-use samx_core::rawbam::{RawBamQuery, RawBamReader, load_index as load_bam_index, query_chunks};
+use samx_core::rawbam::{RawBamQuery, RawBamReader, query_chunks};
 use samx_core::region::{IndexedReader, Region, find_index, parse as parse_region};
 
 use crate::header::PyAlignmentHeader;
 use crate::segment::PyAlignedSegment;
 use crate::shared::{
     PyCallableBool, PyHTSFile, PyStreamOwner, bam_to_disk_bytes, bam_to_record_buf, catch_index,
-    io_err, lock_no_reenter, lock_no_reenter_detached, record_buf_to_bam, register_open_writer,
-    sam_record_buf_to_bam, unregister_open_writer,
+    io_err, load_bam_index, lock_no_reenter, lock_no_reenter_detached, record_buf_to_bam,
+    register_open_writer, sam_record_buf_to_bam, unregister_open_writer,
 };
 
 const CLOSED_ERR: &str = "I/O operation on closed file";

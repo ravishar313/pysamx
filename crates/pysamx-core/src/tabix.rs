@@ -1,10 +1,11 @@
 //! Tabix (`.tbi` / `.csi`) indexed tabular readers, index builders, and row parsers.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Cursor, Read};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use noodles::bcf;
 use noodles::bgzf;
@@ -754,13 +755,203 @@ enum LoadedIndex {
     Csi(csi::Index),
 }
 
-fn catch_index<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+thread_local! {
+    static SUPPRESS_INDEX_PANIC_HOOK: Cell<usize> = const { Cell::new(0) };
+}
+
+static PANIC_HOOK_ONCE: Once = Once::new();
+
+fn install_silent_index_panic_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if SUPPRESS_INDEX_PANIC_HOOK.with(|c| c.get() == 0) {
+                prev(info);
+            }
+        }));
+    });
+}
+
+/// Contain panics inside third-party index decoders/queries without printing
+/// panic backtraces to stderr on expected corrupt-index inputs.
+pub fn catch_index_silent<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SUPPRESS_INDEX_PANIC_HOOK.with(|c| c.set(c.get().saturating_sub(1)));
+        }
+    }
+    install_silent_index_panic_hook();
+    SUPPRESS_INDEX_PANIC_HOOK.with(|c| c.set(c.get() + 1));
+    let _guard = Guard;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "corrupt or invalid index",
         ))
     })
+}
+
+fn catch_index<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    catch_index_silent(f)
+}
+
+/// Pre-validate binary `.tbi` / `.csi` counts against remaining uncompressed
+/// bytes so corrupt files with inflated `n_bin`/`n_chunk`/`n_intv` fail fast
+/// instead of triggering multi-GB `IndexMap::with_capacity` allocations inside
+/// `noodles-csi` / `noodles-tabix`.
+pub fn validate_tbi_csi_bytes(raw_bytes: &[u8]) -> io::Result<()> {
+    const MAX_INDEX_BYTES: u64 = 512 * 1024 * 1024;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "corrupt or invalid index");
+
+    let decompressed: Vec<u8>;
+    let data: &[u8] = if raw_bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut buf = Vec::new();
+        flate2::read::MultiGzDecoder::new(Cursor::new(raw_bytes))
+            .take(MAX_INDEX_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|_| invalid())?;
+        if buf.len() as u64 > MAX_INDEX_BYTES {
+            return Err(invalid());
+        }
+        decompressed = buf;
+        &decompressed
+    } else {
+        raw_bytes
+    };
+
+    if data.len() < 4 {
+        return Err(invalid());
+    }
+    let mut off = 4usize;
+    let read_i32 = |data: &[u8], off: &mut usize| -> io::Result<i32> {
+        let end = off.checked_add(4).ok_or_else(invalid)?;
+        let slice = data.get(*off..end).ok_or_else(invalid)?;
+        *off = end;
+        Ok(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+    let check_skip = |data: &[u8], off: &mut usize, n: usize| -> io::Result<()> {
+        let end = off.checked_add(n).ok_or_else(invalid)?;
+        if end > data.len() {
+            return Err(invalid());
+        }
+        *off = end;
+        Ok(())
+    };
+
+    match &data[..4] {
+        b"TBI\x01" => {
+            let n_ref = usize::try_from(read_i32(data, &mut off)?).map_err(|_| invalid())?;
+            // format, col_seq, col_beg, col_end, meta, skip (6 x i32 = 24 bytes)
+            check_skip(data, &mut off, 24)?;
+            let l_nm = usize::try_from(read_i32(data, &mut off)?).map_err(|_| invalid())?;
+            check_skip(data, &mut off, l_nm)?;
+            // Each reference needs at least n_bin (4) + n_intv (4) = 8 bytes.
+            if n_ref
+                .checked_mul(8)
+                .is_none_or(|need| need > data.len() - off)
+            {
+                return Err(invalid());
+            }
+            for _ in 0..n_ref {
+                let n_bin = usize::try_from(read_i32(data, &mut off)?).map_err(|_| invalid())?;
+                // Each bin needs at least bin (4) + n_chunk (4) = 8 bytes.
+                if n_bin
+                    .checked_mul(8)
+                    .is_none_or(|need| need > data.len() - off)
+                {
+                    return Err(invalid());
+                }
+                for _ in 0..n_bin {
+                    check_skip(data, &mut off, 4)?; // bin id
+                    let n_chunk =
+                        usize::try_from(read_i32(data, &mut off)?).map_err(|_| invalid())?;
+                    let chunk_bytes = n_chunk.checked_mul(16).ok_or_else(invalid)?;
+                    check_skip(data, &mut off, chunk_bytes)?;
+                }
+                let n_intv = usize::try_from(read_i32(data, &mut off)?).map_err(|_| invalid())?;
+                let intv_bytes = n_intv.checked_mul(8).ok_or_else(invalid)?;
+                check_skip(data, &mut off, intv_bytes)?;
+            }
+            Ok(())
+        }
+        b"CSI\x01" => {
+            let min_shift = read_i32(data, &mut off)?;
+            let depth = read_i32(data, &mut off)?;
+            if !(0..=30).contains(&min_shift) || !(0..=30).contains(&depth) {
+                return Err(invalid());
+            }
+            let l_aux = usize::try_from(read_i32(data, &mut off)?).map_err(|_| invalid())?;
+            let aux_start = off;
+            check_skip(data, &mut off, l_aux)?;
+            if l_aux > 0 {
+                if l_aux < 28 {
+                    return Err(invalid());
+                }
+                let mut aux_off = aux_start + 24;
+                let l_nm = usize::try_from(read_i32(data, &mut aux_off)?).map_err(|_| invalid())?;
+                if l_nm.checked_add(28) != Some(l_aux) {
+                    return Err(invalid());
+                }
+            }
+            let n_ref = usize::try_from(read_i32(data, &mut off)?).map_err(|_| invalid())?;
+            // Each reference needs at least n_bin (4 bytes).
+            if n_ref
+                .checked_mul(4)
+                .is_none_or(|need| need > data.len() - off)
+            {
+                return Err(invalid());
+            }
+            for _ in 0..n_ref {
+                let n_bin = usize::try_from(read_i32(data, &mut off)?).map_err(|_| invalid())?;
+                // Each CSI bin needs at least bin (4) + loffset (8) + n_chunk (4) = 16 bytes.
+                if n_bin
+                    .checked_mul(16)
+                    .is_none_or(|need| need > data.len() - off)
+                {
+                    return Err(invalid());
+                }
+                for _ in 0..n_bin {
+                    check_skip(data, &mut off, 12)?; // bin (4) + loffset (8)
+                    let n_chunk =
+                        usize::try_from(read_i32(data, &mut off)?).map_err(|_| invalid())?;
+                    let chunk_bytes = n_chunk.checked_mul(16).ok_or_else(invalid)?;
+                    check_skip(data, &mut off, chunk_bytes)?;
+                }
+            }
+            Ok(())
+        }
+        b"BAI\x01" => {
+            let n_ref = usize::try_from(read_i32(data, &mut off)?).map_err(|_| invalid())?;
+            if n_ref
+                .checked_mul(8)
+                .is_none_or(|need| need > data.len() - off)
+            {
+                return Err(invalid());
+            }
+            for _ in 0..n_ref {
+                let n_bin = usize::try_from(read_i32(data, &mut off)?).map_err(|_| invalid())?;
+                if n_bin
+                    .checked_mul(8)
+                    .is_none_or(|need| need > data.len() - off)
+                {
+                    return Err(invalid());
+                }
+                for _ in 0..n_bin {
+                    check_skip(data, &mut off, 4)?; // bin id
+                    let n_chunk =
+                        usize::try_from(read_i32(data, &mut off)?).map_err(|_| invalid())?;
+                    let chunk_bytes = n_chunk.checked_mul(16).ok_or_else(invalid)?;
+                    check_skip(data, &mut off, chunk_bytes)?;
+                }
+                let n_intv = usize::try_from(read_i32(data, &mut off)?).map_err(|_| invalid())?;
+                let intv_bytes = n_intv.checked_mul(8).ok_or_else(invalid)?;
+                check_skip(data, &mut off, intv_bytes)?;
+            }
+            Ok(())
+        }
+        _ => Err(invalid()),
+    }
 }
 
 impl LoadedIndex {
@@ -875,6 +1066,7 @@ impl TabixHandle {
             }
         };
 
+        validate_tbi_csi_bytes(&idx_bytes)?;
         let index = catch_index(|| {
             if force_csi {
                 match csi::io::Reader::new(Cursor::new(&idx_bytes)).read_index() {

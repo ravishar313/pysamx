@@ -558,6 +558,10 @@ def test_no_memory_leak_soak(tmp_path: Path) -> None:
     )
     gtfgz = pysamx.tabix_index(gtf, preset="gff", keep_original=True)
     try:
+        import numpy as np
+    except ImportError:
+        np = None
+    try:
         import pyarrow as pa
     except ImportError:
         pa = None
@@ -569,10 +573,11 @@ def test_no_memory_leak_soak(tmp_path: Path) -> None:
                 assert list(af.fetch("17", 0, 100))
                 assert list(af.pileup("17", 20, 50, truncate=True, compute_baq=False))
                 assert len(af.count_coverage("17", 0, 100)[0]) == 100
-                # Returned ndarrays retain U32MatrixBuffer owners until dropped.
-                cov = af.count_coverage("17", 0, 100, as_numpy=True)
-                pileup = af.pileup_numpy("17", 0, 100)
-                assert cov.shape == (4, 100) and pileup.shape == (6, 100)
+                if np is not None:
+                    # Returned ndarrays retain U32MatrixBuffer owners until dropped.
+                    cov = af.count_coverage("17", 0, 100, as_numpy=True)
+                    pileup = af.pileup_numpy("17", 0, 100)
+                    assert cov.shape == (4, 100) and pileup.shape == (6, 100)
         with AlignmentFile(cram, "rc", threads=1) as af:
             assert next(iter(af)).query_name
         with (
@@ -628,8 +633,9 @@ def test_no_memory_leak_soak(tmp_path: Path) -> None:
         for _ in range(100):
             cycle()
         gc.collect()
-        assert _settled_threads(threads_before) == threads_before, (
-            "OS thread count grew"
+        threads_after = _settled_threads(threads_before)
+        assert threads_after <= threads_before, (
+            f"OS thread count grew ({threads_before} -> {threads_after})"
         )
         assert _open_fd_count() == fds_before, "Open file descriptor count grew"
         rss_growth = _current_rss_bytes() - rss_before

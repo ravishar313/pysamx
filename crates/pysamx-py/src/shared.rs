@@ -80,12 +80,27 @@ impl PyCallableBool {
 /// Contain panics inside third-party index decoders/queries (e.g. corrupt
 /// `.bai`/`.csi`/`.tbi` files in `noodles-csi`) as `io::ErrorKind::InvalidData`.
 pub fn catch_index<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "corrupt or invalid index",
-        ))
-    })
+    pysamx_core::tabix::catch_index_silent(f)
+}
+
+/// Pre-validate local `.bai`/`.csi` counts against remaining bytes before
+/// delegating to `samx_core::rawbam::load_index`, preventing inflated `n_bin`
+/// allocations on corrupt index files.
+pub fn load_bam_index(
+    path: &str,
+    explicit: Option<&str>,
+) -> io::Result<Box<dyn noodles::csi::BinningIndex>> {
+    if !samx_core::remote::is_url(path) && !explicit.is_some_and(samx_core::remote::is_url) {
+        let idx_path = match explicit {
+            Some(e) => Some(std::path::PathBuf::from(e)),
+            None => samx_core::region::find_index(path, ".bai"),
+        };
+        if let Some(p) = idx_path {
+            let bytes = std::fs::read(&p)?;
+            pysamx_core::tabix::validate_tbi_csi_bytes(&bytes)?;
+        }
+    }
+    catch_index(|| samx_core::rawbam::load_index(path, explicit))
 }
 
 type WriterFlusher = Box<dyn FnOnce(Python<'_>) + Send>;

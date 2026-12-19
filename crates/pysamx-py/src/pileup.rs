@@ -21,13 +21,13 @@ use samx_core::pileup::bam::{
 use samx_core::pileup::baq::{self, Baq};
 use samx_core::pileup::input::{Input, InputOpts, OpenError};
 use samx_core::pileup::{Entry, Plp, insertion};
-use samx_core::rawbam::{RawBamQuery, RawRecord, load_index as load_bam_index, query_chunks};
+use samx_core::rawbam::{RawBamQuery, RawRecord, query_chunks};
 use samx_core::region::{self, Region};
 use samx_core::remote::is_url;
 
 use crate::faidx::PyFastaFile;
 use crate::segment::PyAlignedSegment;
-use crate::shared::{catch_index, io_err};
+use crate::shared::{catch_index, io_err, load_bam_index};
 
 /// Bases by 4-bit code, reverse and forward strand (code 0 is a reference match).
 const LC: &[u8; 16] = b",acmgrsvtwyhkdbn";

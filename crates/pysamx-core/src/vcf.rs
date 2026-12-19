@@ -6,7 +6,8 @@
 //! PyO3 `#[pymodule(gil_used = false)]`.
 
 use std::borrow::Cow;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use noodles::bgzf;
@@ -367,21 +368,17 @@ fn unescape_bcf_string_bytes(bytes: &[u8]) -> Cow<'_, [u8]> {
 }
 
 fn catch_bcf<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid BCF data",
-        ))
+    crate::tabix::catch_index_silent(f).map_err(|e| {
+        if e.kind() == io::ErrorKind::InvalidData && e.to_string() == "corrupt or invalid index" {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid BCF data")
+        } else {
+            e
+        }
     })
 }
 
 fn catch_index<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "corrupt or invalid index",
-        ))
-    })
+    crate::tabix::catch_index_silent(f)
 }
 
 // ---------------------------------------------------------------------------
@@ -427,6 +424,7 @@ pub fn parse_header_str(text: &str) -> io::Result<vcf::Header> {
     }
 
     let mut parser = vcf::header::Parser::default();
+    let mut string_maps = StringMaps::default();
     let mut order = Vec::new();
     // htslib installs PASS before processing input declarations, keeping its standard description.
     let pass = "##FILTER=<ID=PASS,Description=\"All filters passed\">";
@@ -443,7 +441,8 @@ pub fn parse_header_str(text: &str) -> io::Result<vcf::Header> {
             continue;
         }
         match parser.parse_partial(line.as_bytes()) {
-            Ok(_) => {
+            Ok(entry) => {
+                let _ = string_maps.insert_entry(&entry);
                 if line.starts_with("##") {
                     order.push(line.to_owned());
                 }
@@ -461,6 +460,7 @@ pub fn parse_header_str(text: &str) -> io::Result<vcf::Header> {
     let mut header = parser
         .finish()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    *header.string_maps_mut() = string_maps;
     // Retain a canonical snapshot so mutations never emit stale source attributes.
     let mut canonical = Vec::new();
     vcf::io::Writer::new(&mut canonical).write_header(&header)?;
@@ -478,7 +478,10 @@ pub fn parse_header_str(text: &str) -> io::Result<vcf::Header> {
         HEADER_ORDER.parse().unwrap(),
         vcf::header::record::value::Collection::Unstructured(order),
     );
-    sync_string_maps(&mut header)?;
+    // Do NOT overwrite `header.string_maps()` with `StringMaps::try_from(&header)` here:
+    // `parser.finish()` already built the exact line-order / IDX=-respecting dictionary
+    // matching htslib, whereas `StringMaps::try_from` regroups into INFO->FILTER->FORMAT
+    // when IDX= tags are absent.
     Ok(header)
 }
 
@@ -551,27 +554,48 @@ pub fn format_header(header: &vcf::Header) -> io::Result<String> {
     let mut out = Vec::new();
     vcf::io::Writer::new(&mut out).write_header(&h)?;
     let text = String::from_utf8_lossy(&out);
-    let mut lines: Vec<&str> = text.lines().collect();
-    let mut result = String::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut result = String::with_capacity(text.len());
     if let Some(vcf::header::record::value::Collection::Unstructured(order)) = order {
-        for old in order {
-            if let Some(i) = lines
-                .iter()
-                .position(|l| header_line_key(l) == header_line_key(&old))
-            {
-                let current = lines.remove(i);
-                let unchanged = snapshot
-                    .iter()
-                    .find(|l| header_line_key(l) == header_line_key(&old))
-                    .is_none_or(|l| l == current);
-                result.push_str(&without_header_idx(if unchanged { &old } else { current }));
+        let mut line_queues: HashMap<&str, VecDeque<usize>> = HashMap::with_capacity(lines.len());
+        for (idx, line) in lines.iter().enumerate() {
+            line_queues
+                .entry(header_line_key(line))
+                .or_default()
+                .push_back(idx);
+        }
+        let mut snap_first: HashMap<&str, &str> = HashMap::with_capacity(snapshot.len());
+        for snap in &snapshot {
+            snap_first
+                .entry(header_line_key(snap))
+                .or_insert(snap.as_str());
+        }
+        let mut used = vec![false; lines.len()];
+        for old in &order {
+            let key = header_line_key(old);
+            if let Some(i) = line_queues.get_mut(key).and_then(VecDeque::pop_front) {
+                used[i] = true;
+                let current = lines[i];
+                let unchanged = snap_first.get(key).is_none_or(|&l| l == current);
+                result.push_str(&without_header_idx(if unchanged {
+                    old.as_str()
+                } else {
+                    current
+                }));
                 result.push('\n');
             }
         }
-    }
-    for line in lines {
-        result.push_str(&without_header_idx(line));
-        result.push('\n');
+        for (i, line) in lines.iter().enumerate() {
+            if !used[i] {
+                result.push_str(&without_header_idx(line));
+                result.push('\n');
+            }
+        }
+    } else {
+        for line in lines {
+            result.push_str(&without_header_idx(line));
+            result.push('\n');
+        }
     }
     Ok(result)
 }
@@ -1346,18 +1370,29 @@ pub enum VariantIndex {
 
 impl VariantIndex {
     pub fn load(path: &Path) -> io::Result<Self> {
+        let bytes = std::fs::read(path)?;
+        crate::tabix::validate_tbi_csi_bytes(&bytes)?;
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase());
         catch_index(|| match ext.as_deref() {
-            Some("tbi") => Ok(Self::Tabix(tabix::fs::read(path)?)),
-            Some("csi") => Ok(Self::Csi(csi::fs::read(path)?)),
+            Some("tbi") => tabix::io::Reader::new(Cursor::new(&bytes))
+                .read_index()
+                .map(Self::Tabix),
+            Some("csi") => csi::io::Reader::new(Cursor::new(&bytes))
+                .read_index()
+                .map(Self::Csi),
             _ => {
                 // Fall back to trying TBI first, then CSI.
-                tabix::fs::read(path)
+                tabix::io::Reader::new(Cursor::new(&bytes))
+                    .read_index()
                     .map(Self::Tabix)
-                    .or_else(|_| csi::fs::read(path).map(Self::Csi))
+                    .or_else(|_| {
+                        csi::io::Reader::new(Cursor::new(&bytes))
+                            .read_index()
+                            .map(Self::Csi)
+                    })
             }
         })
     }
@@ -1776,10 +1811,12 @@ fn is_valid_vcf_header_prefix(line: &[u8]) -> bool {
 fn read_text_header<R: BufRead>(reader: &mut R) -> io::Result<vcf::Header> {
     const HEADER_LIMIT: usize = 512 * 1024 * 1024;
     const LINE_LIMIT: usize = 256 * 1024 * 1024;
+    const LINE_OVERHEAD: usize = 512;
     const MAX_BLANK_LINES: usize = 16;
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid VCF header");
     let mut text = String::new();
     let mut total = 0usize;
+    let mut line_count = 0usize;
     let mut blank_lines = 0usize;
     loop {
         // Inspect the first byte before allocating or scanning a potentially binary line.
@@ -1799,7 +1836,11 @@ fn read_text_header<R: BufRead>(reader: &mut R) -> io::Result<vcf::Header> {
         if first != b'#' {
             return Err(invalid());
         }
-        let line_cap = LINE_LIMIT.min(HEADER_LIMIT.saturating_sub(total));
+        line_count += 1;
+        let overhead_budget = HEADER_LIMIT
+            .checked_sub(total.saturating_add(line_count.saturating_mul(LINE_OVERHEAD)))
+            .ok_or_else(invalid)?;
+        let line_cap = LINE_LIMIT.min(overhead_budget);
         let mut line = Vec::new();
         let mut prefix_checked = false;
         loop {
@@ -1844,6 +1885,7 @@ fn read_text_header<R: BufRead>(reader: &mut R) -> io::Result<vcf::Header> {
 
 fn read_bcf_header<R: Read>(reader: &mut bcf::io::Reader<R>) -> io::Result<vcf::Header> {
     const BCF_HEADER_LIMIT: usize = 512 * 1024 * 1024;
+    const BCF_LINE_OVERHEAD: usize = 512;
     catch_bcf(|| {
         let mut reader = reader.header_reader();
         if reader.read_magic_number()? != *b"BCF" {
@@ -1858,7 +1900,13 @@ fn read_bcf_header<R: Read>(reader: &mut bcf::io::Reader<R>) -> io::Result<vcf::
         raw.by_ref()
             .take(BCF_HEADER_LIMIT as u64 + 1)
             .read_to_end(&mut bytes)?;
-        if bytes.len() > BCF_HEADER_LIMIT {
+        let line_count = bytes.iter().filter(|&&b| b == b'\n').count();
+        if bytes.len() > BCF_HEADER_LIMIT
+            || bytes
+                .len()
+                .saturating_add(line_count.saturating_mul(BCF_LINE_OVERHEAD))
+                > BCF_HEADER_LIMIT
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid BCF header",
@@ -1874,9 +1922,68 @@ fn read_bcf_record<R: Read>(
     header: &vcf::Header,
     rec: &mut RecordBuf,
 ) -> io::Result<bool> {
+    const MAX_BCF_RECORD_BYTES: usize = 512 * 1024 * 1024;
     catch_bcf(|| {
+        let inner = reader.get_mut();
+        let mut hdr_buf = [0u8; 8];
+        let mut got = 0usize;
+        while got < 4 {
+            match inner.read(&mut hdr_buf[got..4]) {
+                Ok(0) => {
+                    if got == 0 {
+                        return Ok(false);
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated BCF record header",
+                    ));
+                }
+                Ok(n) => got += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        inner.read_exact(&mut hdr_buf[4..8])?;
+        let l_shared =
+            u32::from_le_bytes([hdr_buf[0], hdr_buf[1], hdr_buf[2], hdr_buf[3]]) as usize;
+        let l_indiv = u32::from_le_bytes([hdr_buf[4], hdr_buf[5], hdr_buf[6], hdr_buf[7]]) as usize;
+        if l_shared < 24 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid BCF record length",
+            ));
+        }
+        let block_size = l_shared.checked_add(l_indiv).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid BCF record length")
+        })?;
+        if block_size > MAX_BCF_RECORD_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid BCF record length",
+            ));
+        }
+        let mut frame = if block_size <= 64 * 1024 {
+            let mut v = vec![0u8; 8 + block_size];
+            v[..8].copy_from_slice(&hdr_buf);
+            inner.read_exact(&mut v[8..])?;
+            v
+        } else {
+            // Read incrementally so corrupt records claiming hundreds of MB on
+            // a tiny file hit EOF before allocating big buffers.
+            let mut v = Vec::with_capacity(8 + 64 * 1024);
+            v.extend_from_slice(&hdr_buf);
+            let n = inner.take(block_size as u64).read_to_end(&mut v)?;
+            if n < block_size {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated BCF record",
+                ));
+            }
+            v
+        };
         let mut raw = bcf::Record::default();
-        if reader.read_record(&mut raw)? == 0 {
+        let mut cur_reader = bcf::io::Reader::from(Cursor::new(&mut frame));
+        if cur_reader.read_record(&mut raw)? == 0 {
             return Ok(false);
         }
         decode_bcf_record(header, &raw, rec)?;
@@ -2043,7 +2150,6 @@ fn decode_bcf_record(
     raw: &bcf::Record,
     rec: &mut RecordBuf,
 ) -> io::Result<()> {
-    use vcf::variant::record::samples::Sample as _;
     use vcf::variant::record::{Filters as _, Info as _, Samples as _};
     *rec = RecordBuf::default();
     *rec.reference_sequence_name_mut() = raw
@@ -2105,30 +2211,129 @@ fn decode_bcf_record(
         rec.info_mut().insert(key.to_owned(), value);
     }
     let samples = raw.samples()?;
-    let keys = samples
-        .column_names(header)
-        .map(|v| v.map(str::to_owned))
-        .collect::<io::Result<SampleKeys>>()?;
-    let rows = samples
-        .iter()
-        .map(|sample| {
-            sample
-                .iter(header)
-                .map(|v| match v {
-                    Ok((_, Some(value))) => decode_bcf_sample_value(value).map(Some),
-                    Ok((_, None)) => Ok(None),
-                    Err(e)
+    let indiv = samples.as_ref();
+    let n_fmt = samples.format_count();
+    let n_sample = samples.len();
+    let mut keys: Vec<String> = Vec::with_capacity(n_fmt);
+    let mut rows: Vec<Vec<Option<SampleValue>>> =
+        (0..n_sample).map(|_| Vec::with_capacity(n_fmt)).collect();
+    let mut series_iter = samples.series();
+    let mut off = 0usize;
+    for _ in 0..n_fmt {
+        let key_idx = bcf_typed_int_index(indiv, &mut off)?;
+        let key = header
+            .string_maps()
+            .strings()
+            .get_index(key_idx)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid BCF FORMAT key id")
+            })?;
+        keys.push(key.to_owned());
+        let (ty, width, stride) = bcf_typed_header_and_len(indiv, &mut off)?;
+        let payload_len = stride
+            .checked_mul(width)
+            .and_then(|v| v.checked_mul(n_sample))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid BCF FORMAT length")
+            })?;
+        let payload_end = off.checked_add(payload_len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid BCF FORMAT length")
+        })?;
+        let payload = indiv.get(off..payload_end).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "truncated BCF FORMAT data")
+        })?;
+        off = payload_end;
+        let series = series_iter.next().transpose()?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "missing BCF sample series")
+        })?;
+        if ty == 7 && key != "GT" {
+            let fmt_ty = header.formats().get(key).map(|m| m.ty());
+            let single = format_value_is_single(header, key).unwrap_or(true);
+            for (s_idx, row) in rows.iter_mut().enumerate() {
+                let raw_cell = if stride == 0 {
+                    &[][..]
+                } else {
+                    &payload[s_idx * stride..(s_idx + 1) * stride]
+                };
+                let end = raw_cell
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(raw_cell.len());
+                let cell = &raw_cell[..end];
+                let val = if cell.is_empty() || cell.iter().all(|&b| b == 0x07) {
+                    None
+                } else if fmt_ty == Some(FormatType::Character) {
+                    if single {
+                        if cell == b"." {
+                            None
+                        } else {
+                            let s = decode_vcf_bytes_lossless(cell);
+                            let mut chars = s.chars();
+                            match (chars.next(), chars.next()) {
+                                (Some(c), None) => Some(SampleValue::Character(c)),
+                                _ => Some(SampleValue::String(s.into_owned())),
+                            }
+                        }
+                    } else if cell == b"." {
+                        None
+                    } else {
+                        Some(SampleValue::Array(SampleArray::Character(
+                            cell.split(|&b| b == b',')
+                                .map(|part| {
+                                    if part == b"." || part.is_empty() {
+                                        None
+                                    } else {
+                                        decode_vcf_bytes_lossless(part).chars().next()
+                                    }
+                                })
+                                .collect(),
+                        )))
+                    }
+                } else if single {
+                    if cell == b"." {
+                        None
+                    } else {
+                        Some(SampleValue::String(
+                            decode_vcf_bytes_lossless(cell).into_owned(),
+                        ))
+                    }
+                } else if cell == b"." {
+                    None
+                } else {
+                    Some(SampleValue::Array(SampleArray::String(
+                        cell.split(|&b| b == b',')
+                            .map(|part| {
+                                if part == b"." {
+                                    None
+                                } else if part.is_empty() {
+                                    Some(String::new())
+                                } else {
+                                    Some(decode_vcf_bytes_lossless(part).into_owned())
+                                }
+                            })
+                            .collect(),
+                    )))
+                };
+                row.push(val);
+            }
+        } else {
+            for (s_idx, row) in rows.iter_mut().enumerate() {
+                let val = match series.get(header, s_idx) {
+                    Some(Some(Ok(v))) => Some(decode_bcf_sample_value(v)?),
+                    Some(None) | None => None,
+                    Some(Some(Err(e)))
                         if e.kind() == io::ErrorKind::InvalidData
                             && e.to_string() == "empty value" =>
                     {
-                        Ok(Some(SampleValue::String(String::new())))
+                        Some(SampleValue::String(String::new()))
                     }
-                    Err(e) => Err(e),
-                })
-                .collect::<io::Result<Vec<Option<SampleValue>>>>()
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    *rec.samples_mut() = Samples::new(keys, rows);
+                    Some(Some(Err(e))) => return Err(e),
+                };
+                row.push(val);
+            }
+        }
+    }
+    *rec.samples_mut() = Samples::new(keys.into_iter().collect(), rows);
     Ok(())
 }
 
@@ -2184,9 +2389,7 @@ impl VariantReader {
                 }
             }
         };
-        let mut header = reader.read_header()?;
-        // Ensure StringMaps exist even for plain VCF headers.
-        let _ = sync_string_maps(&mut header);
+        let header = reader.read_header()?;
         let data_start = reader.tell().unwrap_or(0);
         Ok((reader, header, format, data_start))
     }
@@ -2394,7 +2597,8 @@ pub struct VariantWriter {
     inner: VariantWriterInner,
     header: vcf::Header,
     header_written: bool,
-    raw_bcf_mode: bool,
+    bcf_header: Option<vcf::Header>,
+    bcf_encoder: Option<bcf::io::Writer<Vec<u8>>>,
 }
 
 enum VariantWriterInner {
@@ -2644,25 +2848,102 @@ fn record_contains_byte_esc(rec: &RecordBuf) -> bool {
     })
 }
 
-/// Encode through noodles, repairing REF normalization, `.`/`""` string-array elements,
+/// Extract the `ID=` value from a structured VCF header line (`##KIND=<ID=...,...>`).
+fn header_structured_id(line: &str) -> Option<&str> {
+    let (_, rest) = line.split_once("=<ID=")?;
+    let end = rest.find([',', '>']).unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// Build an htslib-compatible BCF header text (exact source order, no stale `IDX=`)
+/// together with a `vcf::Header` whose `idx()` fields and `string_maps` match the
+/// exact line-by-line dictionary indices that both htslib and noodles derive when
+/// reading that emitted header text.
+fn prepare_bcf_header(header: &vcf::Header) -> io::Result<(vcf::Header, String)> {
+    let hdr_text = format_header(header)?;
+    let mut contig_idx: HashMap<&str, usize> = HashMap::new();
+    let mut string_idx: HashMap<&str, usize> = HashMap::new();
+    string_idx.insert("PASS", 0);
+    let mut next_contig = 0usize;
+    let mut next_str = 1usize;
+
+    for line in hdr_text.lines() {
+        if line.starts_with("##contig=<ID=") {
+            if let Some(id) = header_structured_id(line)
+                && !contig_idx.contains_key(id)
+            {
+                contig_idx.insert(id, next_contig);
+                next_contig += 1;
+            }
+        } else if (line.starts_with("##FILTER=<ID=")
+            || line.starts_with("##INFO=<ID=")
+            || line.starts_with("##FORMAT=<ID="))
+            && let Some(id) = header_structured_id(line)
+            && !string_idx.contains_key(id)
+        {
+            string_idx.insert(id, next_str);
+            next_str += 1;
+        }
+    }
+
+    let mut bcf_h = header.clone();
+    bcf_h.other_records_mut().shift_remove(HEADER_ORDER);
+    bcf_h.other_records_mut().shift_remove(HEADER_SNAPSHOT);
+
+    for (id, entry) in bcf_h.contigs_mut() {
+        let idx = contig_idx.get(id.as_str()).copied().unwrap_or_else(|| {
+            let n = next_contig;
+            next_contig += 1;
+            n
+        });
+        *entry.idx_mut() = Some(idx);
+    }
+    let mut extra_str: HashMap<String, usize> = HashMap::new();
+    let mut assign_str = |id: &str| -> usize {
+        if let Some(&idx) = string_idx.get(id) {
+            return idx;
+        }
+        *extra_str.entry(id.to_owned()).or_insert_with(|| {
+            let n = next_str;
+            next_str += 1;
+            n
+        })
+    };
+    for (id, entry) in bcf_h.infos_mut() {
+        *entry.idx_mut() = Some(assign_str(id.as_str()));
+    }
+    for (id, entry) in bcf_h.filters_mut() {
+        *entry.idx_mut() = Some(assign_str(id.as_str()));
+    }
+    for (id, entry) in bcf_h.formats_mut() {
+        *entry.idx_mut() = Some(assign_str(id.as_str()));
+    }
+    sync_string_maps(&mut bcf_h)?;
+    Ok((bcf_h, hdr_text))
+}
+
+/// Encode through a reusable cached BCF encoder, repairing REF normalization,
+/// missing scalar INFO (`DP=.`/`FL=.`/`NOTE=.`), `.`/`""` string-array elements,
 /// and lossless non-UTF-8 byte escapes.
 fn write_bcf_record<W: Write>(
-    writer: &mut bcf::io::Writer<W>,
+    sink: &mut W,
+    encoder: &mut bcf::io::Writer<Vec<u8>>,
     header: &vcf::Header,
     rec: &RecordBuf,
-    force_encoder: bool,
 ) -> io::Result<()> {
     let needs_ref = rec
         .reference_bases()
         .bytes()
         .any(|b| !b"ACGTN".contains(&b));
-    let needs_info = rec.info().as_ref().values().any(|v| {
-        matches!(
-            v,
-            Some(InfoValue::Array(InfoArray::String(vs)))
-                if vs.is_empty()
-                    || vs.iter().any(|s| matches!(s.as_deref(), Some("" | ".")))
-        )
+    let needs_info = rec.info().as_ref().iter().any(|(k, v)| match v {
+        None => header
+            .infos()
+            .get(k)
+            .is_some_and(|m| m.ty() != InfoType::Flag),
+        Some(InfoValue::Array(InfoArray::String(vs))) => {
+            vs.is_empty() || vs.iter().any(|s| matches!(s.as_deref(), Some("" | ".")))
+        }
+        _ => false,
     });
     let needs_sample_fix = rec.samples().values().any(|row| {
         row.values().iter().any(|v| match v {
@@ -2674,9 +2955,13 @@ fn write_bcf_record<W: Write>(
         })
     });
     let needs_unescape = record_contains_byte_esc(rec);
-    if !force_encoder && !needs_ref && !needs_info && !needs_sample_fix && !needs_unescape {
-        return writer.write_variant_record(header, rec);
+
+    if !needs_ref && !needs_info && !needs_sample_fix && !needs_unescape {
+        encoder.get_mut().clear();
+        encoder.write_variant_record(header, rec)?;
+        return sink.write_all(encoder.get_ref());
     }
+
     let mut tmp = rec.clone();
     let mut has_empty_elem_marker = false;
     let ref_bytes =
@@ -2685,14 +2970,41 @@ fn write_bcf_record<W: Write>(
         *tmp.reference_bases_mut() = "A".repeat(rb.len());
     }
     if needs_info {
-        for v in tmp.info_mut().as_mut().values_mut() {
-            if let Some(InfoValue::Array(InfoArray::String(values))) = v {
-                let joined = values
-                    .iter()
-                    .map(|s| s.as_deref().unwrap_or("."))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                *v = Some(InfoValue::String(joined));
+        for (k, v) in tmp.info_mut().as_mut().iter_mut() {
+            match v {
+                None => {
+                    if let Some(meta) = header.infos().get(k) {
+                        match meta.ty() {
+                            InfoType::Integer => {
+                                *v = Some(InfoValue::Array(InfoArray::Integer(vec![None])));
+                            }
+                            InfoType::Float => {
+                                *v = Some(InfoValue::Array(InfoArray::Float(vec![None])));
+                            }
+                            InfoType::String => {
+                                *v = Some(InfoValue::String(".".to_owned()));
+                            }
+                            InfoType::Character => {
+                                *v = Some(InfoValue::Character('.'));
+                            }
+                            InfoType::Flag => {}
+                        }
+                    }
+                }
+                Some(InfoValue::Array(InfoArray::String(values))) => {
+                    let joined = values
+                        .iter()
+                        .map(|s| s.as_deref().unwrap_or("."))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    if joined.is_empty() {
+                        *v = Some(InfoValue::String(EMPTY_ELEM_MARK.to_owned()));
+                        has_empty_elem_marker = true;
+                    } else {
+                        *v = Some(InfoValue::String(joined));
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -2723,51 +3035,31 @@ fn write_bcf_record<W: Write>(
         }
         *tmp.samples_mut() = Samples::new(keys, rows);
     }
-    let mut encoder = bcf::io::Writer::from(Vec::new());
-    // noodles caches string maps in the writer only when writing its header.
-    encoder.write_header(header)?;
     encoder.get_mut().clear();
     encoder.write_variant_record(header, &tmp)?;
-    let encoded = encoder.into_inner();
     if needs_ref || needs_unescape || has_empty_elem_marker {
         let rewritten = rewrite_bcf_record_strings(
-            &encoded,
+            encoder.get_ref(),
             ref_bytes.as_deref(),
             needs_unescape || has_empty_elem_marker,
         )?;
-        writer.get_mut().write_all(&rewritten)
+        sink.write_all(&rewritten)
     } else {
-        writer.get_mut().write_all(&encoded)
+        sink.write_all(encoder.get_ref())
     }
 }
 
-/// Write a BCF header, restoring any raw non-UTF-8 bytes escaped with `BYTE_ESC`.
-/// Returns `Ok(true)` if custom raw header bytes were written (meaning `writer`'s
-/// internal string map cache was bypassed and records must use `force_encoder=true`).
-fn write_bcf_header_lossless<W: Write>(
-    writer: &mut bcf::io::Writer<W>,
-    header: &vcf::Header,
-) -> io::Result<bool> {
-    let mut probe = bcf::io::Writer::from(Vec::new());
-    probe.write_header(header)?;
-    let raw = probe.into_inner();
-    const ESC_UTF8: [u8; 3] = [0xee, 0x80, 0x80];
-    if raw.len() < 10 || !raw[9..].windows(3).any(|w| w == ESC_UTF8) {
-        writer.write_header(header)?;
-        return Ok(false);
-    }
-    let body = raw[9..].strip_suffix(&[0]).unwrap_or(&raw[9..]);
-    let text =
-        std::str::from_utf8(body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let mut unescaped = encode_vcf_bytes_lossless(text).into_owned();
+/// Write a BCF 2.2 header in exact source line order, restoring any raw non-UTF-8
+/// bytes escaped with `BYTE_ESC`.
+fn write_bcf_header_bytes<W: Write>(sink: &mut W, hdr_text: &str) -> io::Result<()> {
+    let mut unescaped = encode_vcf_bytes_lossless(hdr_text).into_owned();
     unescaped.push(0);
     let l_text = u32::try_from(unescaped.len())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let sink = writer.get_mut();
-    sink.write_all(&raw[..5])?;
+    sink.write_all(b"BCF\x02\x02")?;
     sink.write_all(&l_text.to_le_bytes())?;
     sink.write_all(&unescaped)?;
-    Ok(true)
+    Ok(())
 }
 
 /// Locate one BCF typed string, including an extended-length integer descriptor.
@@ -2852,8 +3144,7 @@ impl VariantWriter {
         compression_level: Option<u8>,
         header: &vcf::Header,
     ) -> io::Result<(Self, vcf::Header)> {
-        let mut h = header.clone();
-        sync_string_maps(&mut h)?;
+        let h = header.clone();
 
         let inner = match format {
             VariantFormat::Vcf => {
@@ -2876,7 +3167,8 @@ impl VariantWriter {
             inner,
             header: h.clone(),
             header_written: false,
-            raw_bcf_mode: false,
+            bcf_header: None,
+            bcf_encoder: None,
         };
         Ok((writer, h))
     }
@@ -2911,21 +3203,23 @@ impl VariantWriter {
                 .get_mut()
                 .write_all(&encode_vcf_bytes_lossless(&format_header(header)?)),
             VariantWriterInner::BcfGz(w) => {
-                let mut h = header.clone();
-                h.other_records_mut().shift_remove(HEADER_ORDER);
-                h.other_records_mut().shift_remove(HEADER_SNAPSHOT);
-                if write_bcf_header_lossless(w, &h)? {
-                    self.raw_bcf_mode = true;
-                }
+                let (bcf_h, hdr_text) = prepare_bcf_header(header)?;
+                let mut enc = bcf::io::Writer::from(Vec::new());
+                enc.write_header(&bcf_h)?;
+                enc.get_mut().clear();
+                write_bcf_header_bytes(w.get_mut(), &hdr_text)?;
+                self.bcf_header = Some(bcf_h);
+                self.bcf_encoder = Some(enc);
                 Ok(())
             }
             VariantWriterInner::BcfPlain(w) => {
-                let mut h = header.clone();
-                h.other_records_mut().shift_remove(HEADER_ORDER);
-                h.other_records_mut().shift_remove(HEADER_SNAPSHOT);
-                if write_bcf_header_lossless(w, &h)? {
-                    self.raw_bcf_mode = true;
-                }
+                let (bcf_h, hdr_text) = prepare_bcf_header(header)?;
+                let mut enc = bcf::io::Writer::from(Vec::new());
+                enc.write_header(&bcf_h)?;
+                enc.get_mut().clear();
+                write_bcf_header_bytes(w.get_mut(), &hdr_text)?;
+                self.bcf_header = Some(bcf_h);
+                self.bcf_encoder = Some(enc);
                 Ok(())
             }
         }
@@ -2935,7 +3229,6 @@ impl VariantWriter {
         if !self.header_written {
             self.write_header(header)?;
         }
-        let raw_bcf_mode = self.raw_bcf_mode;
         match &mut self.inner {
             VariantWriterInner::VcfPlain(w) => w
                 .get_mut()
@@ -2943,8 +3236,22 @@ impl VariantWriter {
             VariantWriterInner::VcfGz(w) => w
                 .get_mut()
                 .write_all(&encode_vcf_bytes_lossless(&format_record(header, rec)?)),
-            VariantWriterInner::BcfGz(w) => write_bcf_record(w, header, rec, raw_bcf_mode),
-            VariantWriterInner::BcfPlain(w) => write_bcf_record(w, header, rec, raw_bcf_mode),
+            VariantWriterInner::BcfGz(w) => {
+                let bcf_hdr = self.bcf_header.as_ref().unwrap_or(header);
+                let enc = self
+                    .bcf_encoder
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("BCF encoder not initialized"))?;
+                write_bcf_record(w.get_mut(), enc, bcf_hdr, rec)
+            }
+            VariantWriterInner::BcfPlain(w) => {
+                let bcf_hdr = self.bcf_header.as_ref().unwrap_or(header);
+                let enc = self
+                    .bcf_encoder
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("BCF encoder not initialized"))?;
+                write_bcf_record(w.get_mut(), enc, bcf_hdr, rec)
+            }
         }
     }
 
@@ -3083,11 +3390,12 @@ mod vcf_regressions {
                 &format!("chr1\t1\tlong_variant_identifier\t{reference}\tA\t.\tPASS\tCSQ=a,b,,c\n"),
                 &mut rec,
             )?;
-            let mut writer = bcf::io::Writer::from(Vec::new());
-            writer.write_header(&header)?;
-            writer.get_mut().clear();
-            write_bcf_record(&mut writer, &header, &rec, false)?;
-            let mut reader = bcf::io::Reader::from(Cursor::new(writer.into_inner()));
+            let mut enc = bcf::io::Writer::from(Vec::new());
+            enc.write_header(&header)?;
+            enc.get_mut().clear();
+            let mut out = Vec::new();
+            write_bcf_record(&mut out, &mut enc, &header, &rec)?;
+            let mut reader = bcf::io::Reader::from(Cursor::new(out));
             let mut decoded = RecordBuf::default();
             assert!(read_bcf_record(&mut reader, &header, &mut decoded)?);
             assert_eq!(decoded.reference_bases(), reference);
@@ -3198,5 +3506,161 @@ mod vcf_regressions {
             assert_eq!(rec.reference_bases(), "R");
             assert!(!reader.read_record(&header, &mut rec).unwrap());
         }
+    }
+
+    #[test]
+    fn bcf_to_bcf_gatk_header_order_roundtrip() -> io::Result<()> {
+        // Non-PASS FILTER and FORMAT before INFO (default GATK layout).
+        let text = concat!(
+            "##fileformat=VCFv4.2\n",
+            "##FILTER=<ID=LowQual,Description=\"Low quality\">\n",
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n",
+            "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allelic depths\">\n",
+            "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n",
+            "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype quality\">\n",
+            "##INFO=<ID=AC,Number=A,Type=Integer,Description=\"Allele count\">\n",
+            "##INFO=<ID=AF,Number=A,Type=Float,Description=\"Allele freq\">\n",
+            "##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Total depth\">\n",
+            "##INFO=<ID=MQ,Number=1,Type=Float,Description=\"RMS MQ\">\n",
+            "##contig=<ID=chr1,length=100000>\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n",
+        );
+        let h = parse_header_str(text)?;
+        let line = "chr1\t10002\trs1\tA\tG\t9.5\tLowQual\tAC=2;AF=1;DP=4;MQ=22.5\tGT:AD:DP:GQ\t1/1:0,4:4:12\n";
+        let rec = parse_record_line(&h, line)?;
+
+        // Write BCF #1
+        let buf1 = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        struct SharedVec(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for SharedVec {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (mut w1, h1) = VariantWriter::open(
+            Box::new(SharedVec(std::sync::Arc::clone(&buf1))),
+            VariantFormat::BcfUncompressed,
+            None,
+            &h,
+        )?;
+        w1.write_record(&h1, &rec)?;
+        w1.finish()?;
+
+        // Read BCF #1 and copy into BCF #2
+        let bytes1 = buf1.lock().unwrap().clone();
+        let (mut r1, rh1, _, _) = VariantReader::open(
+            SeekableInput::Custom(Box::new(Cursor::new(bytes1))),
+            Some(VariantFormat::BcfUncompressed),
+        )?;
+        let mut rec1 = RecordBuf::default();
+        assert!(r1.read_record(&rh1, &mut rec1)?);
+        assert_eq!(format_record(&rh1, &rec1)?, line);
+
+        let buf2 = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let (mut w2, h2) = VariantWriter::open(
+            Box::new(SharedVec(std::sync::Arc::clone(&buf2))),
+            VariantFormat::BcfUncompressed,
+            None,
+            &rh1,
+        )?;
+        w2.write_record(&h2, &rec1)?;
+        w2.finish()?;
+
+        // Read BCF #2 and verify zero field shifting
+        let bytes2 = buf2.lock().unwrap().clone();
+        let (mut r2, rh2, _, _) = VariantReader::open(
+            SeekableInput::Custom(Box::new(Cursor::new(bytes2))),
+            Some(VariantFormat::BcfUncompressed),
+        )?;
+        let mut rec2 = RecordBuf::default();
+        assert!(r2.read_record(&rh2, &mut rec2)?);
+        assert_eq!(format_record(&rh2, &rec2)?, line);
+        Ok(())
+    }
+
+    #[test]
+    fn bcf_latin1_format_u_e000_and_missing_dp_roundtrip() -> io::Result<()> {
+        let raw_vcf = concat!(
+            "##fileformat=VCFv4.2\n",
+            "##contig=<ID=chr1,length=1000>\n",
+            "##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n",
+            "##INFO=<ID=NOTE,Number=1,Type=String,Description=\"Note\">\n",
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+            "##FORMAT=<ID=FS,Number=1,Type=String,Description=\"FS\">\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n",
+        );
+        let h = parse_header_str(raw_vcf)?;
+        let mut line_bytes = b"chr1\t10\t.\tA\tG\t.\tPASS\tDP=.;NOTE=caf".to_vec();
+        line_bytes.push(0xe9);
+        line_bytes.extend_from_slice(b"\tGT:FS\t0/1:f");
+        line_bytes.push(0xe9);
+        line_bytes.extend_from_slice(
+            "_\u{E000}_\u{E000}\u{E000}_\u{E000}\u{E001}_\u{E000}\u{E0E9}\n".as_bytes(),
+        );
+        let decoded_line = decode_vcf_bytes_lossless(&line_bytes);
+        let rec = parse_record_line(&h, &decoded_line)?;
+
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        struct SharedVec(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for SharedVec {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (mut w, wh) = VariantWriter::open(
+            Box::new(SharedVec(std::sync::Arc::clone(&buf))),
+            VariantFormat::BcfUncompressed,
+            None,
+            &h,
+        )?;
+        w.write_record(&wh, &rec)?;
+        w.finish()?;
+
+        let bcf_bytes = buf.lock().unwrap().clone();
+        let (mut r, rh, _, _) = VariantReader::open(
+            SeekableInput::Custom(Box::new(Cursor::new(bcf_bytes))),
+            Some(VariantFormat::BcfUncompressed),
+        )?;
+        let mut out = RecordBuf::default();
+        assert!(r.read_record(&rh, &mut out)?);
+        let formatted = encode_vcf_bytes_lossless(&format_record(&rh, &out)?).into_owned();
+        assert_eq!(formatted, line_bytes);
+        assert_eq!(out.info().get("DP"), Some(None));
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_tbi_csi_bai_counts_and_aux_rejected_fast() {
+        // Inflated n_bin in TBI
+        let mut bad_tbi = b"TBI\x01".to_vec();
+        bad_tbi.extend_from_slice(&1i32.to_le_bytes()); // n_ref = 1
+        bad_tbi.extend_from_slice(&[0u8; 24]); // 6 header i32s
+        bad_tbi.extend_from_slice(&0i32.to_le_bytes()); // l_nm = 0
+        bad_tbi.extend_from_slice(&100_000_000i32.to_le_bytes()); // n_bin = 1e8
+        assert!(crate::tabix::validate_tbi_csi_bytes(&bad_tbi).is_err());
+
+        // Mismatched CSI l_aux vs l_nm
+        let mut bad_csi = b"CSI\x01".to_vec();
+        bad_csi.extend_from_slice(&14i32.to_le_bytes());
+        bad_csi.extend_from_slice(&5i32.to_le_bytes());
+        bad_csi.extend_from_slice(&43i32.to_le_bytes()); // l_aux = 43
+        bad_csi.extend_from_slice(&[0u8; 28]); // l_nm = 0 (28 + 0 != 43)
+        bad_csi.extend_from_slice(b"chr1\0chr2\0chr3\0");
+        bad_csi.extend_from_slice(&0i32.to_le_bytes()); // n_ref = 0
+        assert!(crate::tabix::validate_tbi_csi_bytes(&bad_csi).is_err());
+
+        // Inflated n_bin in BAI
+        let mut bad_bai = b"BAI\x01".to_vec();
+        bad_bai.extend_from_slice(&1i32.to_le_bytes());
+        bad_bai.extend_from_slice(&100_000_000i32.to_le_bytes());
+        assert!(crate::tabix::validate_tbi_csi_bytes(&bad_bai).is_err());
     }
 }

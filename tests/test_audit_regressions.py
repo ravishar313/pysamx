@@ -959,3 +959,188 @@ def test_audit3_is_open_callable_pileup_len_and_variant_subobjects(tmp_path: Pat
         assert tbx.is_open() is True
     assert bool(tbx.is_open) is False
     assert tbx.is_open() is False
+
+
+def test_r5_bcf_to_bcf_gatk_header_order_and_dp_missing(tmp_path: Path) -> None:
+    """BCF->BCF copy with non-PASS FILTER and FORMAT-before-INFO must preserve all keys."""
+    src_vcf = tmp_path / "gatk.vcf"
+    src_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        '##FILTER=<ID=LowQual,Description="Low quality">\n'
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        '##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Allelic depths">\n'
+        '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">\n'
+        '##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Genotype quality">\n'
+        '##INFO=<ID=AC,Number=A,Type=Integer,Description="Allele count">\n'
+        '##INFO=<ID=AF,Number=A,Type=Float,Description="Allele freq">\n'
+        '##INFO=<ID=DP,Number=1,Type=Integer,Description="Total depth">\n'
+        '##INFO=<ID=MQ,Number=1,Type=Float,Description="RMS MQ">\n'
+        "##contig=<ID=chr1,length=100000>\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n"
+        "chr1\t10002\trs1\tA\tG\t9.5\tLowQual\tAC=2;AF=1;DP=4;MQ=22.5\tGT:AD:DP:GQ\t1/1:0,4:4:12\n"
+        "chr1\t10005\trs2\tC\tT\t20\tPASS\tDP=.\tGT:DP\t0/1:.\n",
+        encoding="utf-8",
+    )
+    bcf1 = tmp_path / "s1.bcf"
+    bcf2 = tmp_path / "s2.bcf"
+    with pysamx.VariantFile(src_vcf) as inp, pysamx.VariantFile(bcf1, "wb", header=inp.header) as out:
+        for r in inp:
+            out.write(r)
+    with pysamx.VariantFile(bcf1) as inp, pysamx.VariantFile(bcf2, "wb", header=inp.header) as out:
+        for r in inp:
+            out.write(r)
+
+    with pysamx.VariantFile(bcf2) as vf:
+        recs = list(vf)
+        assert len(recs) == 2
+        assert list(recs[0].filter.keys()) == ["LowQual"]
+        assert recs[0].info["AC"] == (2,)
+        assert recs[0].info["DP"] == 4
+        assert recs[0].info["MQ"] == pytest.approx(22.5)
+        assert recs[0].samples["S1"]["GT"] == (1, 1)
+        assert recs[0].samples["S1"]["AD"] == (0, 4)
+        assert recs[0].samples["S1"]["DP"] == 4
+        assert recs[0].samples["S1"]["GQ"] == 12
+        assert recs[1].info["DP"] is None
+        assert "DP=." in str(recs[1])
+
+
+def test_r5_u_e000_getters_setters_and_latin1_bcf_format(tmp_path: Path) -> None:
+    """Literal U+E000 sequences must round-trip cleanly across Python getters/setters and BCF."""
+    vcf_in = tmp_path / "e000.vcf"
+    vcf_out = tmp_path / "e000_out.vcf"
+    bcf_out = tmp_path / "e000_out.bcf"
+    vcf_in.write_text(
+        "##fileformat=VCFv4.2\n"
+        '##INFO=<ID=S,Number=1,Type=String,Description="desc \ue000 \ue000\ue000 \ue000\ue001 \ue000\ue0e9">\n'
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="GT">\n'
+        '##FORMAT=<ID=FS,Number=1,Type=String,Description="FS">\n'
+        "##contig=<ID=chr1,length=10000>\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\ue0001\n"
+        "chr1\t10\t.\tA\tG\t.\tPASS\tS=init\tGT:FS\t0/1:init\n",
+        encoding="utf-8",
+    )
+    values = ["\ue000", "\ue000\ue000", "\ue000\ue001", "\ue000\ue0e9", "\ue000\ue0ff"]
+    with pysamx.VariantFile(vcf_in) as src:
+        assert src.header.info["S"].description == "desc \ue000 \ue000\ue000 \ue000\ue001 \ue000\ue0e9"
+        assert list(src.header.samples) == ["S\ue0001"]
+        base = next(src)
+        with (
+            pysamx.VariantFile(vcf_out, "w", header=src.header) as vo,
+            pysamx.VariantFile(bcf_out, "wb", header=src.header) as bo,
+        ):
+            for idx, val in enumerate(values):
+                rec = base.copy()
+                rec.pos = 100 + idx
+                rec.id = val
+                rec.info["S"] = val
+                rec.samples["S\ue0001"]["FS"] = val
+                assert rec.id == val
+                assert rec.info["S"] == val
+                assert rec.samples["S\ue0001"]["FS"] == val
+                vo.write(rec)
+                bo.write(rec)
+
+    for p in (vcf_out, bcf_out):
+        with pysamx.VariantFile(p) as vf:
+            assert list(vf.header.samples) == ["S\ue0001"]
+            recs = list(vf)
+            assert [r.id for r in recs] == values
+            assert [r.info["S"] for r in recs] == values
+            assert [r.samples["S\ue0001"]["FS"] for r in recs] == values
+
+    # Latin-1 FORMAT string round-trip through BCF without UTF-8 decode crash
+    latin1_vcf = tmp_path / "latin1_fmt.vcf"
+    latin1_bcf = tmp_path / "latin1_fmt.bcf"
+    latin1_vcf.write_bytes(
+        b"##fileformat=VCFv4.2\n"
+        b'##FORMAT=<ID=GT,Number=1,Type=String,Description="GT">\n'
+        b'##FORMAT=<ID=FS,Number=1,Type=String,Description="FS">\n'
+        b"##contig=<ID=chr1,length=1000>\n"
+        b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n"
+        b"chr1\t10\t.\tA\tG\t.\tPASS\t.\tGT:FS\t0/1:caf\xe9\n"
+    )
+    with pysamx.VariantFile(latin1_vcf) as src, pysamx.VariantFile(latin1_bcf, "wb", header=src.header) as bo:
+        for r in src:
+            bo.write(r)
+    with pysamx.VariantFile(latin1_bcf) as vf:
+        r = next(vf)
+        with pytest.raises(UnicodeDecodeError):
+            _ = r.samples["S1"]["FS"]
+        # Re-writing back to VCF preserves raw Latin-1 bytes
+        roundtrip_vcf = tmp_path / "latin1_rt.vcf"
+        with pysamx.VariantFile(roundtrip_vcf, "w", header=vf.header) as vo:
+            vo.write(r)
+    assert b"0/1:caf\xe9\n" in roundtrip_vcf.read_bytes()
+
+
+def test_r5_corrupt_index_bounded_memory_and_silent_stderr(tmp_path: Path) -> None:
+    """Corrupt TBI/CSI with inflated counts or mismatched aux must fail fast with zero stderr panic."""
+    import gzip
+    import struct
+    import subprocess
+
+    bed_gz = tmp_path / "t.bed.gz"
+    with pysamx.BGZFile(bed_gz, "wb") as bgz:
+        bgz.write(b"chr1\t10\t20\n")
+
+    bad_tbi = tmp_path / "t.bed.gz.tbi"
+    raw_tbi = b"TBI\x01" + struct.pack("<i24xi", 1, 0) + struct.pack("<i", 100_000_000)
+    bad_tbi.write_bytes(gzip.compress(raw_tbi))
+
+    bad_csi = tmp_path / "t.bed.gz.csi"
+    raw_csi = (
+        b"CSI\x01"
+        + struct.pack("<iii", 14, 5, 43)
+        + b"\x00" * 28
+        + b"chr1\x00chr2\x00chr3\x00"
+        + struct.pack("<i", 0)
+    )
+    bad_csi.write_bytes(gzip.compress(raw_csi))
+
+    for idx_path in (bad_tbi, bad_csi):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                f"import pysamx\ntry:\n  pysamx.TabixFile({str(bed_gz)!r}, index={str(idx_path)!r})\n"
+                "except ValueError as e:\n  print('CAUGHT:', e)\n",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        assert "CAUGHT:" in proc.stdout
+        assert "panicked" not in proc.stderr
+
+
+def test_r5_large_contig_header_linear_and_line_bomb_bounded(tmp_path: Path) -> None:
+    """str(header) must scale linearly with contig count, and compressed ##k=v bombs must fail fast."""
+    import gzip
+    import time
+
+    txt = (
+        "##fileformat=VCFv4.2\n"
+        + "".join(f"##contig=<ID=c{i},length=1000>\n" for i in range(25_000))
+        + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+    )
+    h = pysamx.VariantHeader(txt)
+    t0 = time.perf_counter()
+    s = str(h)
+    elapsed = time.perf_counter() - t0
+    assert len(s) > 500_000
+    assert elapsed < 2.0, f"str(header) regressed to super-linear: {elapsed:.2f}s"
+
+    # Compressed 20 MB of tiny '##k=v\n' lines (~3.3M lines > 512 MiB line-overhead budget)
+    bomb = tmp_path / "bomb.vcf.gz"
+    with gzip.open(bomb, "wb", compresslevel=1) as gz:
+        gz.write(b"##fileformat=VCFv4.2\n")
+        chunk = b"##k=v\n" * 100_000
+        for _ in range(35):
+            gz.write(chunk)
+        gz.write(b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+    t1 = time.perf_counter()
+    with pytest.raises(ValueError):
+        pysamx.VariantFile(bomb)
+    assert (time.perf_counter() - t1) < 5.0
