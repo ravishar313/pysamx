@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import array
-from collections.abc import Iterable, Iterator, Sequence
-from enum import IntEnum, IntFlag
 import gzip
 import os
+from collections.abc import Iterable, Iterator, Sequence
+from enum import IntEnum, IntFlag
 from types import ModuleType
-from typing import Any
+from typing import Any, NamedTuple
 
 from pysamx import _pysamx  # type: ignore[attr-defined]
 
@@ -160,7 +160,9 @@ class GZIterator(Iterator[str]):
 class tabix_generic_iterator(Iterator[Any]):
     """Iterate over lines of any file-like object, skipping `#` comments and parsing rows."""
 
-    def __init__(self, infile: Iterable[str | bytes], parser: Any, encoding: str = "ascii") -> None:
+    def __init__(
+        self, infile: Iterable[str | bytes], parser: Any, encoding: str = "ascii"
+    ) -> None:
         self._iter = iter(infile)
         self._parser = parser
         self._encoding = encoding
@@ -170,7 +172,11 @@ class tabix_generic_iterator(Iterator[Any]):
 
     def __next__(self) -> Any:
         for raw in self._iter:
-            line = raw.decode(self._encoding) if isinstance(raw, (bytes, bytearray)) else str(raw)
+            line = (
+                raw.decode(self._encoding)
+                if isinstance(raw, (bytes, bytearray))
+                else str(raw)
+            )
             line = line.rstrip("\r\n")
             if not line or line.startswith("#"):
                 continue
@@ -188,3 +194,68 @@ def tabix_iterator(
 ) -> tabix_generic_iterator:
     """Return an iterator parsing all non-comment records from `infile` with `parser`."""
     return tabix_generic_iterator(infile, parser, encoding=encoding)
+
+
+class IndexStats(NamedTuple):
+    contig: str
+    mapped: int
+    unmapped: int
+    total: int
+
+
+# Native get_index_statistics caches its result type in this extension slot.
+# Share it so isinstance(result, pysam.IndexStats) works under the shim.
+setattr(_pysamx, "IndexStats", IndexStats)
+_ENCODING_ERROR_HANDLER = "strict"
+
+
+def get_encoding_error_handler() -> str:
+    """Return the pysam string decoding error policy."""
+    return _ENCODING_ERROR_HANDLER
+
+
+def set_encoding_error_handler(name: str) -> str:
+    """Set the decoding error policy and return the previous value, like pysam."""
+    global _ENCODING_ERROR_HANDLER
+    previous = _ENCODING_ERROR_HANDLER
+    _ENCODING_ERROR_HANDLER = name
+    return previous
+
+
+def parse_region(
+    contig: str | None = None,
+    start: int | None = None,
+    stop: int | None = None,
+    region: str | None = None,
+    reference: str | None = None,
+    end: int | None = None,
+) -> tuple[str | None, int, int]:
+    """Parse pysam's 0-based coordinates or 1-based samtools region string."""
+    if reference is not None:
+        if contig is not None:
+            raise ValueError("contig and reference should not both be specified")
+        contig = reference
+    if contig is not None and region is not None:
+        raise ValueError("contig/reference and region should not both be specified")
+    if end is not None:
+        if stop is not None:
+            raise ValueError("stop and end should not both be specified")
+        stop = end
+    if contig is None and region is None:
+        raise ValueError("neither contig nor region are given")
+    maximum = (1 << 31) - 1
+    first, last = 0 if start is None else start, maximum if stop is None else stop
+    if region:
+        if ":" in region:
+            contig, coordinates = region.split(":")
+            bounds = coordinates.split("-")
+            first, last = int(bounds[0]) - 1, int(bounds[1])
+        else:
+            contig = region
+    if first > last:
+        raise ValueError(f"invalid coordinates: start ({first}) > stop ({last})")
+    if not 0 <= first < maximum:
+        raise ValueError(f"start out of range ({first})")
+    if not 0 <= last <= maximum:
+        raise ValueError(f"stop out of range ({last})")
+    return contig, first, last

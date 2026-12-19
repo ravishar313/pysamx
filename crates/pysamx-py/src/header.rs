@@ -11,7 +11,7 @@ use samx_core::header::Header;
 
 use crate::shared::io_err;
 
-#[pyclass(name = "AlignmentHeader", module = "pysamx")]
+#[pyclass(subclass, name = "AlignmentHeader", module = "pysamx")]
 #[derive(Clone)]
 pub struct PyAlignmentHeader {
     pub(crate) inner: Arc<Header>,
@@ -44,13 +44,23 @@ fn dict_to_sam_text(header_dict: &Bound<'_, PyDict>) -> PyResult<Vec<u8>> {
     let emit_line =
         |kind: &str, mapping: &Bound<'_, PyDict>, out: &mut Vec<String>| -> PyResult<()> {
             let mut line = format!("@{kind}");
+            let mut command_line = None;
             for (k, v) in mapping.iter() {
                 let ks: String = k.extract()?;
                 let vs: String = v.str()?.extract()?;
+                if kind == "PG" && ks == "CL" {
+                    command_line = Some(vs);
+                    continue;
+                }
                 line.push('\t');
                 line.push_str(&ks);
                 line.push(':');
                 line.push_str(&vs);
+            }
+            // pysam treats the complete tail after CL as its value, so emit it last.
+            if let Some(value) = command_line {
+                line.push_str("\tCL:");
+                line.push_str(&value);
             }
             out.push(line);
             Ok(())
@@ -137,13 +147,21 @@ fn sam_text_to_dict(py: Python<'_>, text: &[u8]) -> PyResult<Py<PyDict>> {
             continue;
         }
         let entry = PyDict::new(py);
-        for field in line[3..].split(|&b| b == b'\t') {
+        let mut fields = line[3..].split(|&b| b == b'\t');
+        while let Some(field) = fields.next() {
             if field.is_empty() {
                 continue;
             }
             if let Some(colon) = field.iter().position(|&b| b == b':') {
                 let k = String::from_utf8_lossy(&field[..colon]);
-                let v = String::from_utf8_lossy(&field[colon + 1..]);
+                let mut value = field[colon + 1..].to_vec();
+                if kind == "PG" && k == "CL" {
+                    for rest in fields.by_ref() {
+                        value.push(b'\t');
+                        value.extend_from_slice(rest);
+                    }
+                }
+                let v = String::from_utf8_lossy(&value);
                 if kind == "SQ"
                     && k == "LN"
                     && let Ok(len) = v.parse::<i64>()

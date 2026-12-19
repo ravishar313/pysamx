@@ -3,17 +3,26 @@
 from __future__ import annotations
 
 from pysamx import _pysamx
-from pysamx._cli import SAMTOOLS_COMMANDS, SamtoolsError, find_samx_binary
+from pysamx._cli import (
+    SAMTOOLS_COMMANDS,
+    PysamDispatcher,
+    SamtoolsError,
+    find_samx_binary,
+)
 from pysamx._compat import (
     CIGAR_OPS,
-    GZIterator,
     SAM_FLAGS,
+    GZIterator,
+    IndexStats,
     array_to_qualitystring,
     config,
+    get_encoding_error_handler,
+    parse_region,
     qualities_to_qualitystring,
     qualitystring_to_array,
     reverse_complement,
     reverse_complement_inplace,
+    set_encoding_error_handler,
     tabix_file_iterator,
     tabix_generic_iterator,
     tabix_iterator,
@@ -89,6 +98,8 @@ VariantRecordSample = _pysamx.VariantRecordSample
 VariantRecordSamples = _pysamx.VariantRecordSamples
 
 # Standard pysam legacy aliases
+AlignedRead = AlignedSegment
+HTSFile = AlignmentFile
 Samfile = AlignmentFile
 Fastafile = FastaFile
 FastqFile = FastxFile
@@ -133,6 +144,13 @@ __all__ = [
     "set_verbosity",
     "install_as_pysam",
     "uninstall_as_pysam",
+    "AlignedRead",
+    "HTSFile",
+    "IndexStats",
+    "parse_region",
+    "get_encoding_error_handler",
+    "set_encoding_error_handler",
+    "PysamDispatcher",
     "SamtoolsError",
     "find_samx_binary",
     "AlignmentHeader",
@@ -230,3 +248,8 @@ __all__ = [
     "FSUPPLEMENTARY",
     *SAMTOOLS_COMMANDS.keys(),
 ]
+
+# Newer extension builds expose header records. Keep base-wheel imports valid.
+if (_header_record := getattr(_pysamx, "VariantHeaderRecord", None)) is not None:
+    VariantHeaderRecord = _header_record
+    __all__.append("VariantHeaderRecord")

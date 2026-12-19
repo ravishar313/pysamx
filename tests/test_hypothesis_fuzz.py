@@ -6,21 +6,20 @@ import array
 import gc
 import io
 import math
+import os
 import pickle
 import random
+import subprocess
 import sys
 import tempfile
+import time
 import tracemalloc
 from pathlib import Path
 from typing import Any
 
-try:
-    import resource
-except ImportError:  # Windows
-    resource = None  # type: ignore[assignment]
-
-from hypothesis import HealthCheck, given, settings, strategies as st
-
+import pysamx
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 from pysamx import AlignedSegment, AlignmentFile, AlignmentHeader, BGZFile, FastaFile
 
 # ---------------------------------------------------------------------------
@@ -70,7 +69,9 @@ def _cigar_and_seq() -> st.SearchStrategy[tuple[list[tuple[int, int]], str]]:
         if lead_s:
             tuples.append((4, lead_s))
         # Ensure at least one query-consuming op exists so SEQ is non-empty.
-        has_query = lead_s > 0 or trail_s > 0 or any(op in _QUERY_OPS for op, _ in body_ops)
+        has_query = (
+            lead_s > 0 or trail_s > 0 or any(op in _QUERY_OPS for op, _ in body_ops)
+        )
         if not has_query:
             body_ops.append((0, draw(st.integers(min_value=1, max_value=8))))
         tuples.extend(body_ops)
@@ -95,7 +96,9 @@ def _tags_strategy() -> st.SearchStrategy[list[tuple[str, Any, str]]]:
         if draw(st.booleans()):
             tags.append(("XA", draw(st.sampled_from(list(_PRINTABLE_NO_WS))), "A"))
         if draw(st.booleans()):
-            tags.append(("Xi", draw(st.integers(min_value=-(2**31), max_value=2**31 - 1)), "i"))
+            tags.append(
+                ("Xi", draw(st.integers(min_value=-(2**31), max_value=2**31 - 1)), "i")
+            )
         if draw(st.booleans()):
             fval = draw(
                 st.floats(
@@ -118,15 +121,31 @@ def _tags_strategy() -> st.SearchStrategy[list[tuple[str, Any, str]]]:
         if draw(st.booleans()):
             bkind = draw(st.sampled_from(["Bi", "BC", "Bf"]))
             if bkind == "Bi":
-                vals = draw(st.lists(st.integers(min_value=-(2**30), max_value=2**30), min_size=1, max_size=6))
+                vals = draw(
+                    st.lists(
+                        st.integers(min_value=-(2**30), max_value=2**30),
+                        min_size=1,
+                        max_size=6,
+                    )
+                )
                 tags.append(("XB", array.array("i", vals), "Bi"))
             elif bkind == "BC":
-                vals = draw(st.lists(st.integers(min_value=0, max_value=255), min_size=1, max_size=6))
+                vals = draw(
+                    st.lists(
+                        st.integers(min_value=0, max_value=255), min_size=1, max_size=6
+                    )
+                )
                 tags.append(("XB", array.array("B", vals), "BC"))
             else:
                 vals = draw(
                     st.lists(
-                        st.floats(min_value=-1e3, max_value=1e3, allow_nan=False, allow_infinity=False, width=32),
+                        st.floats(
+                            min_value=-1e3,
+                            max_value=1e3,
+                            allow_nan=False,
+                            allow_infinity=False,
+                            width=32,
+                        ),
                         min_size=1,
                         max_size=6,
                     )
@@ -204,7 +223,9 @@ def _assert_segments_equivalent(
     mapq=st.integers(min_value=0, max_value=255),
     cigar_seq=_cigar_and_seq(),
     has_qual=st.booleans(),
-    qual_seed=st.lists(st.integers(min_value=0, max_value=93), min_size=1, max_size=128),
+    qual_seed=st.lists(
+        st.integers(min_value=0, max_value=93), min_size=1, max_size=128
+    ),
     tags=_tags_strategy(),
 )
 def test_aligned_segment_roundtrips(
@@ -366,7 +387,12 @@ def test_fasta_fetch_matches_python_slice(
         expected = raw[contig][start:end]
         with FastaFile(fa_path) as fa:
             assert fa.fetch(contig, start, end) == expected
-            if start is not None and end is not None and start < end and start < len(raw[contig]):
+            if (
+                start is not None
+                and end is not None
+                and start < end
+                and start < len(raw[contig])
+            ):
                 region_str = f"{contig}:{start + 1}-{end}"
                 assert fa.fetch(region=region_str) == expected
 
@@ -380,7 +406,7 @@ def _current_rss_bytes() -> int:
     statm = Path("/proc/self/statm")
     if statm.is_file():
         rss_pages = int(statm.read_text(encoding="ascii").split()[1])
-        return rss_pages * 4096
+        return rss_pages * os.sysconf("SC_PAGE_SIZE")
     if sys.platform == "win32":
         import ctypes
 
@@ -401,97 +427,226 @@ def _current_rss_bytes() -> int:
         k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
         psapi = ctypes.windll.psapi  # type: ignore[attr-defined]
         k32.GetCurrentProcess.restype = ctypes.c_void_p
-        psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+        psapi.GetProcessMemoryInfo.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+        ]
         psapi.GetProcessMemoryInfo.restype = ctypes.c_int
         pmc = _PMC()
         pmc.cb = ctypes.sizeof(_PMC)
         hproc = k32.GetCurrentProcess()
-        if psapi.GetProcessMemoryInfo(hproc, ctypes.byref(pmc), pmc.cb):
-            return int(pmc.WorkingSetSize)
-        return 0
-    assert resource is not None
-    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return int(ru if sys.platform == "darwin" else ru * 1024)
+        assert psapi.GetProcessMemoryInfo(hproc, ctypes.byref(pmc), pmc.cb), (
+            "GetProcessMemoryInfo failed"
+        )
+        assert pmc.WorkingSetSize > 0, "Windows reported invalid zero RSS"
+        return int(pmc.WorkingSetSize)
+    if sys.platform == "darwin":
+        rss = (
+            int(
+                subprocess.check_output(
+                    ["ps", "-o", "rss=", "-p", str(os.getpid())], text=True
+                ).strip()
+            )
+            * 1024
+        )
+        assert rss > 0
+        return rss
+    raise AssertionError(f"Current RSS measurement unsupported on {sys.platform}")
 
 
-def _soak_batch(bam_path: str, n_handles: int) -> int:
-    total_records = 0
-    for _ in range(n_handles):
-        with AlignmentFile(bam_path, "rb", threads=1) as f:
-            for rec in f:
-                _ = rec.reference_start
-                total_records += 1
-    return total_records
+def _open_fd_count() -> int | None:
+    if os.name == "posix":
+        directory = (
+            Path("/proc/self/fd") if Path("/proc/self/fd").is_dir() else Path("/dev/fd")
+        )
+        assert directory.is_dir(), "FD measurement unavailable"
+        return len(list(directory.iterdir()))
+    return None
 
 
-def test_no_memory_leak_soak() -> None:
-    """Open/iterate/close 2,000 handles streaming 200,000 records with bounded RSS and zero Python leaks."""
-    n_handles = 2_000
-    recs_per_handle = 100
-
-    with tempfile.TemporaryDirectory(prefix="pysamx_soak_") as td:
-        bam_path = str(Path(td) / "soak.bam")
-        with AlignmentFile(bam_path, "wb", header=_BASE_HEADER) as w:
-            for i in range(recs_per_handle):
-                s = AlignedSegment(_BASE_HEADER)
-                s.query_name = f"soak_{i}"
-                s.flag = 0
-                s.reference_id = 0
-                s.reference_start = i * 10
-                s.mapping_quality = 60
-                s.cigartuples = [(0, 20)]
-                s.query_sequence = "ACGT" * 5
-                s.query_qualities = array.array("B", [30] * 20)
-                s.set_tag("NM", i % 5)
-                s.set_tag("RG", "rg1")
-                w.write(s)
-
-        # Warm up caches/allocators before establishing baseline.
-        _soak_batch(bam_path, 50)
-        gc.collect()
-
-        rss_before = _current_rss_bytes()
-        tracemalloc.start()
-
-        half = n_handles // 2
-        total_records = _soak_batch(bam_path, half)
-
-        # Measure steady-state delta across the second 1,000 handles / 100,000 records.
-        gc.collect()
-        traced_before, _ = tracemalloc.get_traced_memory()
-        snap_before = tracemalloc.take_snapshot()
-
-        total_records += _soak_batch(bam_path, n_handles - half)
-
-        gc.collect()
-        snap_after = tracemalloc.take_snapshot()
-        traced_after, _ = tracemalloc.get_traced_memory()
-        tracemalloc.stop()
-        rss_after = _current_rss_bytes()
-
-        assert total_records == n_handles * recs_per_handle
-
-        rss_growth_mib = (rss_after - rss_before) / (1024.0 * 1024.0)
-        assert rss_growth_mib < 15.0, f"RSS grew by {rss_growth_mib:.2f} MiB (limit 15 MiB)"
-
-        # Assert zero steady-state allocation growth in pysamx or `_soak_batch`.
-        soak_start = _soak_batch.__code__.co_firstlineno
-        soak_lines = set(range(soak_start, soak_start + 12))
-        diffs = snap_after.compare_to(snap_before, "lineno")
-        py_growth = sum(
-            d.size_diff
-            for d in diffs
-            if d.size_diff > 0
-            and (
-                "/python/pysamx/" in str(d.traceback)
-                or (
-                    "test_hypothesis_fuzz.py" in str(d.traceback)
-                    and d.traceback[0].lineno in soak_lines
-                )
+def _os_thread_count() -> int:
+    status = Path("/proc/self/status")
+    if status.is_file():
+        return int(
+            next(
+                line.split()[1]
+                for line in status.read_text().splitlines()
+                if line.startswith("Threads:")
             )
         )
-        assert py_growth == 0, (
-            f"tracemalloc detected {py_growth} bytes growth in pysamx/_soak_batch "
-            f"(total traced delta={traced_after - traced_before} B): "
-            f"{[str(d) for d in diffs if d.size_diff > 0][:5]}"
+    if sys.platform == "darwin":
+        output = subprocess.check_output(
+            ["ps", "-M", "-p", str(os.getpid())], text=True
         )
+        return len(output.strip().splitlines()) - 1
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        class ThreadEntry(ctypes.Structure):
+            _fields_ = [
+                ("size", wintypes.DWORD),
+                ("usage", wintypes.DWORD),
+                ("tid", wintypes.DWORD),
+                ("pid", wintypes.DWORD),
+                ("priority", wintypes.LONG),
+                ("delta", wintypes.LONG),
+                ("flags", wintypes.DWORD),
+            ]
+
+        api = ctypes.windll.kernel32
+        api.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        api.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(ThreadEntry)]
+        api.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(ThreadEntry)]
+        api.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = api.CreateToolhelp32Snapshot(4, 0)
+        assert handle != wintypes.HANDLE(-1).value
+        entry = ThreadEntry()
+        entry.size = ctypes.sizeof(entry)
+        count = 0
+        try:
+            more = api.Thread32First(handle, ctypes.byref(entry))
+            assert more, "Thread enumeration failed"
+            while more:
+                count += entry.pid == os.getpid()
+                more = api.Thread32Next(handle, ctypes.byref(entry))
+        finally:
+            api.CloseHandle(handle)
+        assert count > 0
+        return count
+    raise AssertionError("OS thread measurement unavailable")
+
+
+def _settled_threads(expected: int) -> int:
+    # Joined native workers may take a scheduling tick to disappear from /proc.
+    for _ in range(100):
+        count = _os_thread_count()
+        if count <= expected:
+            return count
+        time.sleep(0.01)
+    return count
+
+
+def test_no_memory_leak_soak(tmp_path: Path) -> None:
+    """Exercise native owners repeatedly; RSS covers Rust/C heaps, tracemalloc Python only."""
+    data = Path(__file__).parent / "data/small"
+    bam = data / "mpileup/small.bam"
+    cram = data / "cramr/embed2.cram"
+    fasta = data / "faidx/multi.fa"
+    fastq = tmp_path / "reads.fq"
+    fastq.write_text("@a\nACGT\n+\nIIII\n")
+    vcf = tmp_path / "variants.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n"
+        '##INFO=<ID=DP,Number=1,Type=Integer,Description="Depth">\n'
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n"
+        "chr1\t11\t.\tA\tG\t30\tPASS\tDP=10\tGT\t0/1\n"
+    )
+    vcfgz = pysamx.tabix_index(vcf, preset="vcf", keep_original=True)
+    bcf = tmp_path / "variants.bcf"
+    with (
+        pysamx.VariantFile(vcf) as src,
+        pysamx.VariantFile(bcf, "wb", header=src.header) as dst,
+    ):
+        for record in src:
+            dst.write(record)
+    gtf = tmp_path / "features.gtf"
+    gtf.write_text(
+        'chr1\tsrc\texon\t11\t20\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n'
+    )
+    gtfgz = pysamx.tabix_index(gtf, preset="gff", keep_original=True)
+    try:
+        import pyarrow as pa
+    except ImportError:
+        pa = None
+
+    def cycle() -> None:
+        for kwargs in ({"threads": 1}, {}):
+            with AlignmentFile(bam, "rb", **kwargs) as af:
+                assert next(iter(af)).query_name
+                assert list(af.fetch("17", 0, 100))
+                assert list(af.pileup("17", 20, 50, truncate=True, compute_baq=False))
+                assert len(af.count_coverage("17", 0, 100)[0]) == 100
+                # Returned ndarrays retain U32MatrixBuffer owners until dropped.
+                cov = af.count_coverage("17", 0, 100, as_numpy=True)
+                pileup = af.pileup_numpy("17", 0, 100)
+                assert cov.shape == (4, 100) and pileup.shape == (6, 100)
+        with AlignmentFile(cram, "rc", threads=1) as af:
+            assert next(iter(af)).query_name
+        with (
+            AlignmentFile(bam, "rb", threads=1) as src,
+            AlignmentFile(tmp_path / "out.bam", "wb", template=src) as dst,
+        ):
+            dst.write(next(iter(src)))
+        stream = pysamx.fetch_arrow_file(bam, contig="17", start=0, stop=100, threads=1)
+        if pa is not None:
+            assert pa.table(stream).num_rows > 0
+        del stream
+        unconsumed = pysamx.fetch_arrow_file(bam, threads=1)
+        capsule = unconsumed.__arrow_c_stream__()
+        del capsule, unconsumed
+        for path in (vcfgz, bcf):
+            with pysamx.VariantFile(path) as vf:
+                record = next(iter(vf))
+                assert record.samples["S1"]["GT"] == (0, 1)
+                output = tmp_path / ("out.bcf" if path == bcf else "out.vcf.gz")
+                with pysamx.VariantFile(
+                    output, "wb" if path == bcf else "wz", header=vf.header
+                ) as dst:
+                    dst.write(record)
+            if path == vcfgz:
+                with pysamx.VariantFile(path) as vf:
+                    assert len(list(vf.fetch("chr1", 0, 100))) == 1
+        with pysamx.TabixFile(gtfgz, parser=pysamx.asGTF()) as tabix:
+            row = next(tabix.fetch("chr1", 0, 100))
+            assert isinstance(row, pysamx.GTFProxy)
+            assert row["gene_id"] == "G1"
+        with FastaFile(fasta) as fa:
+            assert fa.fetch("seq1", 0, 4) == "ACGT"
+        with pysamx.FastxFile(fastq) as fx:
+            assert next(fx).sequence == "ACGT"
+        with BGZFile(tmp_path / "out.bgz", "wb") as bgz:
+            bgz.write(b"payload\n")
+        with BGZFile(tmp_path / "out.bgz", "rb") as bgz:
+            assert bgz.read() == b"payload\n"
+
+    # Warm lazy imports, native worker pools and allocator size classes first.
+    for _ in range(20):
+        cycle()
+    gc.collect()
+    tracemalloc.start()
+    try:
+        for _ in range(100):
+            cycle()
+        gc.collect()
+        threads_before = _os_thread_count()
+        fds_before = _open_fd_count()
+        snap_before = tracemalloc.take_snapshot()
+        rss_before = _current_rss_bytes()
+        for _ in range(100):
+            cycle()
+        gc.collect()
+        assert _settled_threads(threads_before) == threads_before, (
+            "OS thread count grew"
+        )
+        assert _open_fd_count() == fds_before, "Open file descriptor count grew"
+        rss_growth = _current_rss_bytes() - rss_before
+        assert rss_growth < 8 * 1024 * 1024, (
+            f"Steady-state RSS grew {rss_growth / 1024**2:.2f} MiB"
+        )
+        snap_after = tracemalloc.take_snapshot()
+        # Only Python allocations attributed to the wrapper package are traced.
+        # Native/Rust allocations are checked by resident size above.
+        py_growth = sum(
+            diff.size_diff
+            for diff in snap_after.compare_to(snap_before, "lineno")
+            if any(
+                "/python/pysamx/" in frame.filename.replace("\\", "/")
+                for frame in diff.traceback
+            )
+        )
+        assert py_growth <= 0, f"Python wrapper allocations grew by {py_growth} bytes"
+    finally:
+        tracemalloc.stop()

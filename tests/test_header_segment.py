@@ -452,7 +452,10 @@ def test_segment_string_dict_copy_pickle(monkeypatch: pytest.MonkeyPatch) -> Non
     assert s.next_reference_start == 300
     assert s.template_length == 210
     assert s.to_string() == sam_line
-    assert str(s) == sam_line
+    assert (
+        str(s)
+        == "r1\t99\tchr1\t101\t60\t10M\tchr1\t301\t210\tACGTACGTAC\tarray('B', [40, 40, 40, 40, 40, 40, 40, 40, 40, 40])\t[('NM', 0), ('RG', 'rg1')]"
+    )
 
     d = s.to_dict()
     s2 = AlignedSegment.from_dict(d, hdr)

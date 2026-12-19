@@ -450,22 +450,13 @@ fn index_bcf(bgzf_path: &Path, index_path: &Path, opt_min_shift: i32) -> io::Res
     let header = reader.read_header()?;
     let mut n_refs = header.contigs().len();
 
-    struct BcfEntry {
-        tid: usize,
-        start: Position,
-        end: Position,
-        chunk: Chunk,
-    }
-    let mut entries = Vec::new();
     let mut max_end: usize = 0;
     let mut record = bcf::Record::default();
 
     loop {
-        let start_vpos = reader.get_ref().virtual_position();
         if reader.read_record(&mut record)? == 0 {
             break;
         }
-        let end_vpos = reader.get_ref().virtual_position();
         let tid = record.reference_sequence_id()?;
         if tid + 1 > n_refs {
             n_refs = tid + 1;
@@ -478,12 +469,6 @@ fn index_bcf(bgzf_path: &Path, index_path: &Path, opt_min_shift: i32) -> io::Res
         if e1 > max_end {
             max_end = e1;
         }
-        entries.push(BcfEntry {
-            tid,
-            start,
-            end,
-            chunk: Chunk::new(start_vpos, end_vpos),
-        });
     }
 
     let mut min_shift = if opt_min_shift > 0 {
@@ -513,9 +498,24 @@ fn index_bcf(bgzf_path: &Path, index_path: &Path, opt_min_shift: i32) -> io::Res
                 format!("invalid CSI parameters min_shift={min_shift}, depth={depth}"),
             )
         })?;
-    for e in entries {
+    let mut reader = bcf::io::Reader::new(File::open(bgzf_path)?);
+    let _ = reader.read_header()?;
+    loop {
+        let start_vpos = reader.get_ref().virtual_position();
+        if reader.read_record(&mut record)? == 0 {
+            break;
+        }
+        let end_vpos = reader.get_ref().virtual_position();
+        let tid = record.reference_sequence_id()?;
+        let Some(start) = record.variant_start().transpose()? else {
+            continue;
+        };
+        let end = record.end()?.max(start);
         indexer
-            .add_record(Some((e.tid, e.start, e.end, true)), e.chunk)
+            .add_record(
+                Some((tid, start, end, true)),
+                Chunk::new(start_vpos, end_vpos),
+            )
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     }
     let idx = indexer.build(n_refs);
@@ -575,10 +575,7 @@ pub fn tabix_index(filename: &Path, opts: &TabixIndexOptions) -> io::Result<Stri
     let bgzf_path = if already_bgzf {
         filename.to_path_buf()
     } else {
-        let gz_name = format!("{}.gz", filename.display());
-        let gz_path = Path::new(&gz_name).to_path_buf();
-        tabix_compress(filename, &gz_path, opts.force)?;
-        gz_path
+        Path::new(&format!("{}.gz", filename.display())).to_path_buf()
     };
 
     let use_csi = opts.csi || opts.min_shift > 0;
@@ -600,21 +597,61 @@ pub fn tabix_index(filename: &Path, opts: &TabixIndexOptions) -> io::Result<Stri
         ));
     }
 
-    // Read records & virtual offsets via noodles::bgzf::io::Reader.
+    // CSI needs the maximum coordinate to choose its depth. A bounded first pass
+    // measures it; the second pass feeds each record directly into the indexer.
+    let mut min_shift = if opts.min_shift > 0 {
+        opts.min_shift
+    } else {
+        DEFAULT_MIN_SHIFT
+    };
+    if use_csi && min_shift > 30 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "min_shift is too large",
+        ));
+    }
+    if !already_bgzf {
+        tabix_compress(filename, &bgzf_path, opts.force)?;
+    }
+    let mut max_end = 0i64;
+    if use_csi {
+        let mut reader = bgzf::io::Reader::new(File::open(&bgzf_path)?);
+        let mut line = Vec::new();
+        let mut lineno = 0u64;
+        while reader.read_until(b'\n', &mut line)? != 0 {
+            lineno += 1;
+            strip_line_ending(&mut line);
+            if lineno > u64::from(meta.line_skip) && !line.is_empty() && !meta.is_meta_line(&line) {
+                let (_, beg, end) = meta.parse_interval(&line)?;
+                max_end = max_end.max(end.max(beg.saturating_add(1)));
+            }
+            line.clear();
+        }
+    }
+    let mut depth = DEFAULT_DEPTH;
+    let max_needed = max_end.saturating_add(256);
+    while depth < MAX_DEPTH && max_needed > (1i64 << (min_shift + depth * 3)) {
+        depth += 1;
+    }
+    while max_needed > (1i64 << (min_shift + depth * 3)) && min_shift < 30 {
+        min_shift += 1;
+    }
+    let mut csi_indexer = if use_csi {
+        Some(
+            csi::binning_index::Indexer::<BinnedIndex>::new(min_shift as u8, depth as u8)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid CSI parameters")
+                })?,
+        )
+    } else {
+        None
+    };
+    let mut tbi_indexer = tabix::index::Indexer::default();
+    tbi_indexer.set_header(meta.to_index_header(ReferenceSequenceNames::new()));
     let mut reader = bgzf::io::Reader::new(File::open(&bgzf_path)?);
     let mut line_buf = Vec::with_capacity(4096);
-    let mut lineno: u64 = 0;
-
-    // Collect records so CSI can auto-adjust depth if needed.
-    struct IndexedEntry {
-        tid: usize,
-        start: Position,
-        end: Position,
-        chunk: Chunk,
-    }
+    let mut lineno = 0u64;
     let mut names = ReferenceSequenceNames::new();
-    let mut entries: Vec<IndexedEntry> = Vec::new();
-    let mut max_end: usize = 0;
 
     loop {
         let start_vpos = reader.virtual_position();
@@ -663,67 +700,23 @@ pub fn tabix_index(filename: &Path, opts: &TabixIndexOptions) -> io::Result<Stri
             Position::try_from(e1).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         let (tid, _) = names.insert_full(contig_str.to_string().into());
-        if e1 > max_end {
-            max_end = e1;
+        let chunk = Chunk::new(start_vpos, end_vpos);
+        if let Some(indexer) = &mut csi_indexer {
+            indexer
+                .add_record(Some((tid, start_pos, end_pos, true)), chunk)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        } else {
+            tbi_indexer.add_record(contig_str, start_pos, end_pos, chunk)?;
         }
-        entries.push(IndexedEntry {
-            tid,
-            start: start_pos,
-            end: end_pos,
-            chunk: Chunk::new(start_vpos, end_vpos),
-        });
     }
 
-    let header = meta.to_index_header(names.clone());
-
-    if use_csi {
-        let mut min_shift = if opts.min_shift > 0 {
-            opts.min_shift
-        } else {
-            DEFAULT_MIN_SHIFT
-        };
-        if min_shift > 30 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("min_shift {min_shift} is too large"),
-            ));
-        }
-        let mut depth = DEFAULT_DEPTH;
-        let max_needed = (max_end as i64) + 256;
-        while depth < MAX_DEPTH && max_needed > (1i64 << (min_shift + depth * 3)) {
-            depth += 1;
-        }
-        while max_needed > (1i64 << (min_shift + depth * 3)) && min_shift < 30 {
-            min_shift += 1;
-        }
-        let mut indexer =
-            csi::binning_index::Indexer::<BinnedIndex>::new(min_shift as u8, depth as u8)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid CSI parameters min_shift={min_shift}, depth={depth}"),
-                    )
-                })?
-                .set_header(header);
-        for e in entries {
-            indexer
-                .add_record(Some((e.tid, e.start, e.end, true)), e.chunk)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        }
-        let idx = indexer.build(names.len());
+    if let Some(indexer) = csi_indexer {
+        let idx = indexer
+            .set_header(meta.to_index_header(names.clone()))
+            .build(names.len());
         csi::fs::write(&index_path, &idx)?;
     } else {
-        let mut indexer = tabix::index::Indexer::default();
-        indexer.set_header(header);
-        for e in entries {
-            let name = names
-                .get_index(e.tid)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing contig name"))?;
-            let name_str = std::str::from_utf8(name.as_ref())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 contig name"))?;
-            indexer.add_record(name_str, e.start, e.end, e.chunk)?;
-        }
-        let idx = indexer.build();
+        let idx = tbi_indexer.build();
         // Sort each reference sequence's bins by ID for byte-exact htslib TBI output.
         let mut sorted_refs = Vec::with_capacity(idx.reference_sequences().len());
         for rs in idx.reference_sequences() {

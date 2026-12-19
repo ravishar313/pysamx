@@ -17,7 +17,9 @@ use samx_core::pileup::bam::{Bam, SEQ_NT16_STR, SEQ_NT16_TABLE, cigar_type};
 use samx_core::pileup::mods::{BaseMod, ModState};
 
 use crate::header::{PyAlignmentHeader, header_from_state};
-use crate::shared::{bam_to_disk_bytes, build_bam, empty_bam, io_err, record_buf_to_bam, reg2bin};
+use crate::shared::{
+    bam_to_disk_bytes, build_bam, empty_bam, io_err, reg2bin, sam_record_buf_to_bam,
+};
 use crate::tags::{
     all_aux_sam_fields, get_tag, get_tags, has_tag, py_uint8_array, py_uint32_array, set_tag,
     set_tags,
@@ -38,7 +40,7 @@ const BAM_FSUPPLEMENTARY: u16 = 0x800;
 
 const CIGAR_OPS: &[u8; 10] = b"MIDNSHP=XB";
 
-#[pyclass(name = "AlignedSegment", module = "pysamx")]
+#[pyclass(subclass, name = "AlignedSegment", module = "pysamx")]
 #[derive(Clone)]
 pub struct PyAlignedSegment {
     pub(crate) bam: Bam,
@@ -136,7 +138,7 @@ impl PyAlignedSegment {
 
     fn qual_slice_bounds(&self) -> (usize, usize) {
         if self.bam.cigar.is_empty() {
-            return (0, 0);
+            return (0, self.bam.l_qseq());
         }
         let total = if self.bam.l_qseq() > 0 {
             self.bam.l_qseq()
@@ -351,6 +353,11 @@ fn parse_cigar_string(s: &str) -> PyResult<Vec<u32>> {
         let len: u32 = s[start..i]
             .parse()
             .map_err(|_| PyValueError::new_err(format!("invalid CIGAR length in {s:?}")))?;
+        if len >= (1 << 28) {
+            return Err(PyValueError::new_err(
+                "CIGAR operation length exceeds 28 bits",
+            ));
+        }
         let op_byte = bytes[i];
         i += 1;
         let op = CIGAR_OPS
@@ -611,7 +618,7 @@ impl PyAlignedSegment {
             return None;
         }
         let rlen = self.bam.rlen();
-        if rlen == 0 { None } else { Some(rlen) }
+        Some(rlen.max(1))
     }
 
     #[getter]
@@ -837,11 +844,7 @@ impl PyAlignedSegment {
             Some(s) => {
                 let packed = pack_seq(s);
                 let l_seq = s.len();
-                let qual = if self.bam.qual().len() == l_seq {
-                    self.bam.qual().to_vec()
-                } else {
-                    vec![0xffu8; l_seq]
-                };
+                let qual = vec![0xffu8; l_seq];
                 self.rebuild(&qname, &cigar, &packed, l_seq, &qual)
             }
         }
@@ -1220,7 +1223,7 @@ impl PyAlignedSegment {
     // ---- alignment coordinate methods ----
 
     fn get_blocks(&self) -> Vec<(i64, i64)> {
-        if self.bam.flag() & BAM_FUNMAP != 0 || self.bam.pos() < 0 || self.bam.cigar.is_empty() {
+        if self.bam.cigar.is_empty() {
             return Vec::new();
         }
         let mut rpos = self.bam.pos();
@@ -1231,9 +1234,7 @@ impl PyAlignedSegment {
             match op {
                 0 | 7 | 8 => {
                     // M, =, X: each operation emits a block (matching pysam 0.24.1 `get_blocks`)
-                    if len > 0 {
-                        blocks.push((rpos, rpos + len));
-                    }
+                    blocks.push((rpos, rpos + len));
                     rpos += len;
                 }
                 2 | 3 => {
@@ -1246,9 +1247,12 @@ impl PyAlignedSegment {
         blocks
     }
 
-    fn get_overlap(&self, start: i64, stop: i64) -> i64 {
+    fn get_overlap(&self, start: i64, stop: i64) -> Option<i64> {
+        if self.bam.cigar.is_empty() {
+            return None;
+        }
         if stop <= start {
-            return 0;
+            return Some(0);
         }
         let mut total = 0i64;
         for (bs, be) in self.get_blocks() {
@@ -1258,18 +1262,13 @@ impl PyAlignedSegment {
                 total += hi - lo;
             }
         }
-        total
+        Some(total)
     }
 
     #[pyo3(signature = (full_length=false))]
     fn get_reference_positions(&self, py: Python<'_>, full_length: bool) -> PyResult<Py<PyList>> {
         let out = PyList::empty(py);
-        if self.bam.flag() & BAM_FUNMAP != 0 || self.bam.pos() < 0 || self.bam.cigar.is_empty() {
-            if full_length {
-                for _ in 0..self.bam.l_qseq() {
-                    out.append(py.None())?;
-                }
-            }
+        if self.bam.cigar.is_empty() {
             return Ok(out.unbind());
         }
         let mut rpos = self.bam.pos();
@@ -1308,14 +1307,14 @@ impl PyAlignedSegment {
         with_cigar: bool,
     ) -> PyResult<Py<PyList>> {
         let out = PyList::empty(py);
-        if self.bam.cigar.is_empty() {
-            return Ok(out.unbind());
-        }
         let md_events = if with_seq {
             Some(expand_md(self.md_tag_bytes()?)?)
         } else {
             None
         };
+        if self.bam.cigar.is_empty() {
+            return Ok(out.unbind());
+        }
         let mut md_idx = 0usize;
         let mut qpos = 0usize;
         let mut rpos = self.bam.pos();
@@ -1510,6 +1509,11 @@ impl PyAlignedSegment {
 
     fn get_forward_qualities(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         if !self.has_qual() {
+            if self.bam.flag() & BAM_FREVERSE != 0 {
+                return Err(PyTypeError::new_err(
+                    "'NoneType' object is not subscriptable",
+                ));
+            }
             return Ok(None);
         }
         if self.bam.flag() & BAM_FREVERSE != 0 {
@@ -1647,7 +1651,7 @@ impl PyAlignedSegment {
         if n == 0 {
             return Err(PyValueError::new_err("empty SAM record string"));
         }
-        let bam = record_buf_to_bam(&hdr_arc, &rec).map_err(io_err)?;
+        let bam = sam_record_buf_to_bam(&hdr_arc, &rec).map_err(io_err)?;
         Ok(Self::from_bam(bam, Some(hdr_arc)))
     }
 
@@ -1716,9 +1720,7 @@ impl PyAlignedSegment {
                 .unwrap_or_else(|| "*".to_string()),
         )?;
         let tags = all_aux_sam_fields(&self.bam)?;
-        if !tags.is_empty() {
-            d.set_item("tags", PyList::new(py, tags)?)?;
-        }
+        d.set_item("tags", PyList::new(py, tags)?)?;
         Ok(d.unbind())
     }
 
@@ -1770,8 +1772,53 @@ impl PyAlignedSegment {
         self.clone()
     }
 
-    fn __str__(&self) -> PyResult<String> {
-        self.to_string()
+    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
+        let none = || "None".to_string();
+        let rname = |tid| -> PyResult<String> {
+            if self.header.is_some() {
+                Ok(self
+                    .ref_name_for_tid(tid)?
+                    .unwrap_or_else(|| "*".to_string()))
+            } else if tid < 0 {
+                Ok("*".to_string())
+            } else {
+                Ok(tid.to_string())
+            }
+        };
+        let qualities = match self.query_qualities(py)? {
+            Some(q) => q.bind(py).repr()?.extract::<String>()?,
+            None => none(),
+        };
+        let tags = PyList::empty(py);
+        for entry in self.get_tags(py, true)?.bind(py).iter() {
+            let entry = entry.cast::<PyTuple>()?;
+            let tag = entry.get_item(0)?;
+            let value = entry.get_item(1)?;
+            let kind: String = entry.get_item(2)?.extract()?;
+            // pysam's get_tags/str expose scalar uint32 tags through a signed C int,
+            // whereas get_tag and the SAM representation retain their unsigned value.
+            if kind == "I" {
+                tags.append((tag, value.extract::<u32>()? as i32))?;
+            } else {
+                tags.append((tag, value))?;
+            }
+        }
+        let tags: String = tags.repr()?.extract()?;
+        Ok(format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            self.query_name().unwrap_or_else(none),
+            self.bam.flag(),
+            rname(self.bam.tid())?,
+            self.bam.pos() + 1,
+            self.bam.mapq(),
+            self.cigarstring().unwrap_or_else(none),
+            rname(self.bam.mtid())?,
+            self.bam.mpos() + 1,
+            self.bam.isize(),
+            self.query_sequence().unwrap_or_else(none),
+            qualities,
+            tags
+        ))
     }
 
     fn __repr__(&self) -> String {

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use noodles::sam::alignment::RecordBuf;
 use noodles::{bgzf, cram, sam};
-use pyo3::exceptions::{PyNotImplementedError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyNotImplementedError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyBytes, PyCapsule, PyDict, PyList, PyTuple};
 
@@ -265,7 +265,15 @@ fn read_file_header(
             let _ = reference_filename;
             Ok(Arc::new(read_cram_header(&mut tmp)?))
         }
-        StreamFormat::Sam | StreamFormat::Empty | StreamFormat::PlainGzip => {
+        StreamFormat::PlainGzip => {
+            let file = samx_core::io::open_stream(path)?;
+            let mut reader =
+                sam::io::Reader::new(BufReader::new(flate2::read::MultiGzDecoder::new(file)));
+            let mut text = Vec::new();
+            reader.header_reader().read_to_end(&mut text)?;
+            Ok(Arc::new(Header::from_text(text)?))
+        }
+        StreamFormat::Sam | StreamFormat::Empty => {
             let f = samx_core::io::open_stream(path)?;
             let mut r = sam::io::Reader::new(BufReader::new(f));
             let mut text = Vec::new();
@@ -289,7 +297,7 @@ fn effective_index(path: &str, fmt: StreamFormat, explicit: Option<&str>) -> Opt
     }
     if let Some(p) = explicit {
         let pb = PathBuf::from(p);
-        return pb.exists().then_some(pb);
+        return Some(pb);
     }
     match fmt {
         StreamFormat::Bam | StreamFormat::SamGz => find_index(path, ".bai"),
@@ -465,7 +473,8 @@ where
             } else {
                 effective_index(path, fmt, index_path).is_some()
             };
-            if can_try_raw && let Ok(index) = load_bam_index(path, index_path) {
+            if can_try_raw {
+                let index = load_bam_index(path, index_path)?;
                 let chunks = query_chunks(index.as_ref(), *tid as usize, *beg as u64, *end as u64)?;
                 let mut query = RawBamQuery::new(path, extra_t, chunks, *tid, *beg, *end)?;
                 if let Some(f) = filter {
@@ -763,6 +772,33 @@ fn matches_span(bam: &Bam, resolved: &ResolvedSpan) -> bool {
 // 1. Zero-copy Arrow C Data Interface (`ArrowBatchStream`)
 // ---------------------------------------------------------------------------
 
+enum DecodedArrowReader {
+    Cram(SendCramStream),
+    Sam {
+        reader: sam::io::Reader<Box<dyn BufRead + Send>>,
+        header: Arc<Header>,
+        record: RecordBuf,
+    },
+}
+
+impl DecodedArrowReader {
+    fn next_bam(&mut self) -> io::Result<Option<Bam>> {
+        match self {
+            Self::Cram(reader) => reader.next_bam(),
+            Self::Sam {
+                reader,
+                header,
+                record,
+            } => {
+                if reader.read_record_buf(header.parsed(), record)? == 0 {
+                    return Ok(None);
+                }
+                record_buf_to_bam(header, record).map(Some)
+            }
+        }
+    }
+}
+
 enum ArrowSource {
     BamQuery {
         query: SendRawBamQuery,
@@ -773,15 +809,18 @@ enum ArrowSource {
         buf: Vec<u8>,
         resolved: ResolvedSpan,
     },
-    /// Pre-materialized batches (used for CRAM / SAM / SAM.gz or empty regions).
-    Prebuilt(VecDeque<ArrowBatch>),
+    Decoded {
+        reader: Box<DecodedArrowReader>,
+        resolved: ResolvedSpan,
+        pending: Option<Bam>,
+    },
     Done,
 }
 
 struct StreamingBatchProducer {
     source: ArrowSource,
     builder: RecordBatchBuilder,
-    batch_size: usize,
+    pending_raw: bool,
     pred: RawPredicate,
     filter: Option<RecordFilter>,
 }
@@ -790,17 +829,51 @@ impl BatchProducer for StreamingBatchProducer {
     fn next_batch(&mut self) -> io::Result<Option<ArrowBatch>> {
         match &mut self.source {
             ArrowSource::Done => Ok(None),
-            ArrowSource::Prebuilt(q) => Ok(q.pop_front()),
+            ArrowSource::Decoded {
+                reader,
+                resolved,
+                pending,
+            } => {
+                while !self.builder.is_full() {
+                    let Some(bam) = pending
+                        .take()
+                        .map(|b| Ok(Some(b)))
+                        .unwrap_or_else(|| reader.next_bam())?
+                    else {
+                        self.source = ArrowSource::Done;
+                        return Ok((!self.builder.is_empty()).then(|| self.builder.flush()));
+                    };
+                    if !matches_span(&bam, resolved) || !self.pred.matches_bam(&bam) {
+                        continue;
+                    }
+                    if let Some(flt) = &self.filter
+                        && !flt.keep_raw(&bam.data)?
+                    {
+                        continue;
+                    }
+                    if self.builder.would_overflow_bam(&bam) && !self.builder.is_empty() {
+                        *pending = Some(bam);
+                        return Ok(Some(self.builder.flush()));
+                    }
+                    self.builder.push_bam(&bam)?;
+                }
+                Ok(Some(self.builder.flush()))
+            }
             ArrowSource::BamQuery { query, buf } => {
                 while !self.builder.is_full() {
-                    if !query.0.read_record(buf)? {
+                    if !self.pending_raw && !query.0.read_record(buf)? {
                         self.source = ArrowSource::Done;
                         if self.builder.is_empty() {
                             return Ok(None);
                         }
                         return Ok(Some(self.builder.flush()));
                     }
+                    self.pending_raw = false;
                     if self.pred.matches_raw(buf) {
+                        if self.builder.would_overflow_raw(buf) && !self.builder.is_empty() {
+                            self.pending_raw = true;
+                            return Ok(Some(self.builder.flush()));
+                        }
                         self.builder.push_raw(buf)?;
                     }
                 }
@@ -812,13 +885,14 @@ impl BatchProducer for StreamingBatchProducer {
                 resolved,
             } => {
                 while !self.builder.is_full() {
-                    if !reader.0.read_record(buf)? {
+                    if !self.pending_raw && !reader.0.read_record(buf)? {
                         self.source = ArrowSource::Done;
                         if self.builder.is_empty() {
                             return Ok(None);
                         }
                         return Ok(Some(self.builder.flush()));
                     }
+                    self.pending_raw = false;
                     if let Some(flt) = &self.filter
                         && !flt.keep_raw(buf)?
                     {
@@ -853,10 +927,13 @@ impl BatchProducer for StreamingBatchProducer {
                         }
                     }
                     if self.pred.matches_raw(buf) {
+                        if self.builder.would_overflow_raw(buf) && !self.builder.is_empty() {
+                            self.pending_raw = true;
+                            return Ok(Some(self.builder.flush()));
+                        }
                         self.builder.push_raw(buf)?;
                     }
                 }
-                let _ = self.batch_size;
                 Ok(Some(self.builder.flush()))
             }
         }
@@ -1024,16 +1101,6 @@ pub(crate) fn fetch_arrow_with_expr_impl(
                         buf: Vec::new(),
                     }
                 }
-                Err(_) if is_url(&clean_path) => {
-                    let f = samx_core::io::open_stream(&clean_path).map_err(io_err)?;
-                    let mut reader = RawBamReader::new(BufReader::new(f), extra_t);
-                    let _ = reader.read_header().map_err(io_err)?;
-                    ArrowSource::BamSeq {
-                        reader: SendRawBamReader(reader),
-                        buf: Vec::new(),
-                        resolved,
-                    }
-                }
                 Err(e) => return Err(io_err(e)),
             }
         }
@@ -1048,41 +1115,59 @@ pub(crate) fn fetch_arrow_with_expr_impl(
             }
         }
         _ => {
-            let mut batches = VecDeque::new();
-            let mut bld = RecordBatchBuilder::new(cols.clone(), ref_names.clone(), batch_size);
-            visit_records(
-                &clean_path,
-                fmt,
-                &header,
-                idx_path.as_deref(),
-                reference_filename,
-                extra_t,
-                &resolved,
-                pred,
-                filter.as_ref(),
-                |rec| {
-                    match rec {
-                        VisitedRecord::Raw(raw) => bld.push_raw(raw)?,
-                        VisitedRecord::Bam(bam) => bld.push_bam(bam)?,
-                    }
-                    if bld.is_full() {
-                        batches.push_back(bld.flush());
-                    }
-                    Ok(())
-                },
-            )
-            .map_err(io_err)?;
-            if !bld.is_empty() {
-                batches.push_back(bld.flush());
+            // Validate an existing index even though decoded streaming uses a sequential reader.
+            // A corrupt explicit or discovered index must never be silently ignored.
+            if let Some(index) = effective_index(&clean_path, fmt, idx_path.as_deref()) {
+                let opts = ReaderOptions {
+                    reference: reference_filename.map(PathBuf::from),
+                    threads: extra_t,
+                    ..Default::default()
+                };
+                let _ = IndexedReader::open_with_header(
+                    &clean_path,
+                    index.to_str(),
+                    &opts,
+                    Some(&header),
+                )
+                .map_err(io_err)?;
             }
-            ArrowSource::Prebuilt(batches)
+            let reader = if fmt == StreamFormat::Cram {
+                DecodedArrowReader::Cram(
+                    open_cram_stream(&clean_path, Arc::clone(&header), reference_filename)
+                        .map_err(io_err)?,
+                )
+            } else {
+                let file = samx_core::io::open_stream(&clean_path).map_err(io_err)?;
+                let input: Box<dyn BufRead + Send> = if fmt == StreamFormat::SamGz {
+                    Box::new(bgzf::io::Reader::new(BufReader::new(file)))
+                } else if fmt == StreamFormat::PlainGzip {
+                    Box::new(BufReader::new(flate2::read::MultiGzDecoder::new(file)))
+                } else {
+                    Box::new(BufReader::new(file))
+                };
+                let mut reader = sam::io::Reader::new(input);
+                reader
+                    .header_reader()
+                    .read_to_end(&mut Vec::new())
+                    .map_err(io_err)?;
+                DecodedArrowReader::Sam {
+                    reader,
+                    header: Arc::clone(&header),
+                    record: RecordBuf::default(),
+                }
+            };
+            ArrowSource::Decoded {
+                reader: Box::new(reader),
+                resolved,
+                pending: None,
+            }
         }
     };
 
     let producer = Box::new(StreamingBatchProducer {
         source,
         builder: RecordBatchBuilder::new(cols.clone(), ref_names, batch_size),
-        batch_size,
+        pending_raw: false,
         pred,
         filter,
     });
@@ -1288,7 +1373,8 @@ pub(crate) fn count_coverage_numpy_impl(
                     end: end0,
                 }
             };
-            let mut acc = CoverageAccumulator::new(beg, end0, quality_threshold, flag_filter);
+            let mut acc = CoverageAccumulator::try_new(beg, end0, quality_threshold, flag_filter)
+                .map_err(|e| PyMemoryError::new_err(e.to_string()))?;
             visit_records(
                 &clean_path,
                 fmt,
@@ -1392,13 +1478,14 @@ pub(crate) fn pileup_numpy_impl(
                     end: end0,
                 }
             };
-            let mut acc = PileupMatrixAccumulator::new(
+            let mut acc = PileupMatrixAccumulator::try_new(
                 beg,
                 end0,
                 min_base_quality,
                 min_mapping_quality,
                 flag_filter,
-            );
+            )
+            .map_err(|e| PyMemoryError::new_err(e.to_string()))?;
             visit_records(
                 &clean_path,
                 fmt,
@@ -1708,8 +1795,12 @@ fn parse_bed_file(path: &str, header: &Header) -> PyResult<Vec<Region>> {
 }
 
 fn parse_regions_input(obj: &Bound<'_, PyAny>, header: &Header) -> PyResult<Vec<Region>> {
-    // Path-like or string => BED file path.
     if let Ok(p) = extract_path(obj) {
+        if !Path::new(&p).exists() && obj.extract::<String>().is_ok() && p.contains(':') {
+            return parse_region(&p, header)
+                .map(|r| vec![r])
+                .map_err(|e| PyValueError::new_err(e.to_string()));
+        }
         return parse_bed_file(&p, header);
     }
 

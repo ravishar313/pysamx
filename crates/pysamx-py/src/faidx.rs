@@ -177,7 +177,7 @@ fn try_load_buffered_http(url: &str, fai: Option<&str>) -> Option<FastaBackend> 
     Some(FastaBackend::Buffered { index, data })
 }
 
-#[pyclass(name = "FastaFile", module = "pysamx")]
+#[pyclass(name = "FastaFile", module = "pysamx", subclass)]
 pub struct PyFastaFile {
     pub(crate) filename: String,
     pub(crate) inner: Mutex<Option<FastaBackend>>,

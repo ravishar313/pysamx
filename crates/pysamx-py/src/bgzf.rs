@@ -6,10 +6,11 @@
 //! `flate2::Decompress` + `samx_core::index::crc32`).
 
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use flate2::read::MultiGzDecoder;
 use flate2::{Decompress, FlushDecompress};
 use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
@@ -74,6 +75,7 @@ fn is_bgzf_header(h: &[u8; BLOCK_HEADER_LENGTH]) -> bool {
 /// BGZF reader with exact htslib `bgzf_tell` / `bgzf_seek` / `bgzf_getline` semantics.
 struct BgzfReadStream {
     file: File,
+    gzip: Option<Box<BufReader<MultiGzDecoder<File>>>>,
     htell: u64,
     block_address: u64,
     block_offset: usize,
@@ -84,9 +86,20 @@ struct BgzfReadStream {
 }
 
 impl BgzfReadStream {
-    fn new(file: File) -> Self {
-        Self {
+    fn new(mut file: File) -> io::Result<Self> {
+        let mut header = [0; BLOCK_HEADER_LENGTH];
+        let n = read_full(&mut file, &mut header)?;
+        file.seek(SeekFrom::Start(0))?;
+        let gzip = if n >= 2 && header[..2] == [31, 139] && !is_bgzf_header(&header) {
+            Some(Box::new(BufReader::new(MultiGzDecoder::new(
+                file.try_clone()?,
+            ))))
+        } else {
+            None
+        };
+        Ok(Self {
             file,
+            gzip,
             htell: 0,
             block_address: 0,
             block_offset: 0,
@@ -94,11 +107,15 @@ impl BgzfReadStream {
             data: Box::new([0u8; MAX_BLOCK_SIZE]),
             cblock: Box::new([0u8; MAX_BLOCK_SIZE]),
             decomp: Decompress::new(false),
-        }
+        })
     }
 
     fn tell(&self) -> u64 {
-        (self.block_address << 16) | (self.block_offset as u64 & 0xffff)
+        if self.gzip.is_some() {
+            self.htell
+        } else {
+            (self.block_address << 16) | (self.block_offset as u64 & 0xffff)
+        }
     }
 
     fn read_block(&mut self) -> io::Result<()> {
@@ -177,6 +194,11 @@ impl BgzfReadStream {
     }
 
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(reader) = &mut self.gzip {
+            let n = reader.read(buf)?;
+            self.htell += n as u64;
+            return Ok(n);
+        }
         let mut done = 0;
         while done < buf.len() {
             let mut available = self.block_length - self.block_offset;
@@ -203,6 +225,17 @@ impl BgzfReadStream {
 
     fn getline(&mut self, line: &mut Vec<u8>) -> io::Result<bool> {
         line.clear();
+        if let Some(reader) = &mut self.gzip {
+            let n = reader.read_until(b'\n', line)?;
+            self.htell += n as u64;
+            if line.last() == Some(&b'\n') {
+                line.pop();
+            }
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Ok(n != 0);
+        }
         let mut any = false;
         loop {
             if self.block_offset >= self.block_length {
@@ -235,6 +268,12 @@ impl BgzfReadStream {
     }
 
     fn seek_virtual(&mut self, voffset: u64) -> io::Result<()> {
+        if self.gzip.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "seek is not supported on plain gzip",
+            ));
+        }
         let address = voffset >> 16;
         let offset = (voffset & 0xffff) as usize;
         self.file.seek(SeekFrom::Start(address))?;
@@ -327,10 +366,84 @@ impl Drop for BgzfInner {
     }
 }
 
-#[pyclass(name = "BGZFile", module = "pysamx")]
+fn validate_gzi(path: &str) -> io::Result<()> {
+    let mut file = BufReader::new(File::open(path)?);
+    let length = file.get_ref().metadata()?.len();
+    let mut word = [0; 8];
+    file.read_exact(&mut word)?;
+    let count = u64::from_le_bytes(word);
+    if count.checked_mul(16).and_then(|n| n.checked_add(8)) != Some(length) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid .gzi index length",
+        ));
+    }
+    let mut previous = (0, 0);
+    for _ in 0..count {
+        file.read_exact(&mut word)?;
+        let compressed = u64::from_le_bytes(word);
+        file.read_exact(&mut word)?;
+        let uncompressed = u64::from_le_bytes(word);
+        if compressed <= previous.0 || uncompressed <= previous.1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid .gzi offsets",
+            ));
+        }
+        previous = (compressed, uncompressed);
+    }
+    Ok(())
+}
+
+fn write_gzi(data_path: &str, index_path: &str) -> io::Result<()> {
+    let mut input = File::open(data_path)?;
+    let mut output = File::create(index_path)?;
+    output.write_all(&0u64.to_le_bytes())?;
+    let mut compressed = 0u64;
+    let mut uncompressed = 0u64;
+    let mut count = 0u64;
+    let mut header = [0; BLOCK_HEADER_LENGTH];
+    while read_full(&mut input, &mut header)? != 0 {
+        if !is_bgzf_header(&header) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid BGZF header",
+            ));
+        }
+        let length = u64::from(u16::from_le_bytes([header[16], header[17]])) + 1;
+        if length < 26 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid BGZF block length",
+            ));
+        }
+        input.seek(SeekFrom::Start(compressed + length - 4))?;
+        let mut size = [0; 4];
+        input.read_exact(&mut size)?;
+        let size = u64::from(u32::from_le_bytes(size));
+        if compressed != 0 && size != 0 {
+            output.write_all(&compressed.to_le_bytes())?;
+            output.write_all(&uncompressed.to_le_bytes())?;
+            count += 1;
+        }
+        compressed += length;
+        uncompressed += size;
+    }
+    output.seek(SeekFrom::Start(0))?;
+    output.write_all(&count.to_le_bytes())
+}
+
+#[pyclass(name = "BGZFile", module = "pysamx", subclass)]
 pub struct PyBGZFile {
     filename: String,
+    index_path: Option<String>,
     inner: Mutex<Option<BgzfInner>>,
+}
+
+impl Drop for PyBGZFile {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
 }
 
 #[pymethods]
@@ -343,14 +456,22 @@ impl PyBGZFile {
         index: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let path = extract_path(filename)?;
-        let _index_path = index.map(extract_path).transpose()?;
+        let index_path = index.map(extract_path).transpose()?;
+        if index_path.as_deref() == Some(path.as_str()) {
+            return Err(PyValueError::new_err(
+                "index and data filenames must differ",
+            ));
+        }
         let parsed = parse_mode(mode)?;
 
         let state = match parsed {
             BgzfMode::Read => {
+                if let Some(ref index) = index_path {
+                    validate_gzi(index).map_err(io_err)?;
+                }
                 let file = File::open(&path).map_err(io_err)?;
                 BgzfInner::Read {
-                    reader: BgzfReadStream::new(file),
+                    reader: BgzfReadStream::new(file).map_err(io_err)?,
                     line_buf: Vec::new(),
                 }
             }
@@ -372,6 +493,7 @@ impl PyBGZFile {
 
         Ok(Self {
             filename: path,
+            index_path,
             inner: Mutex::new(Some(state)),
         })
     }
@@ -406,31 +528,22 @@ impl PyBGZFile {
         if size == 0 {
             return Ok(PyBytes::new(py, b""));
         }
-        if size < 0 {
-            let mut out = Vec::new();
-            let mut chunk = [0u8; 65536];
-            loop {
-                let n = reader.read(&mut chunk).map_err(io_err)?;
-                if n == 0 {
-                    break;
-                }
-                out.extend_from_slice(&chunk[..n]);
-            }
-            Ok(PyBytes::new(py, &out))
+        let want = if size < 0 {
+            usize::MAX
         } else {
-            let want = size as usize;
-            let mut out = vec![0u8; want];
-            let mut done = 0;
-            while done < want {
-                let n = reader.read(&mut out[done..]).map_err(io_err)?;
-                if n == 0 {
-                    break;
-                }
-                done += n;
+            usize::try_from(size).unwrap_or(usize::MAX)
+        };
+        let mut out = Vec::with_capacity(want.min(1024 * 1024));
+        let mut chunk = [0u8; 65536];
+        while out.len() < want {
+            let n = (want - out.len()).min(chunk.len());
+            let got = reader.read(&mut chunk[..n]).map_err(io_err)?;
+            if got == 0 {
+                break;
             }
-            out.truncate(done);
-            Ok(PyBytes::new(py, &out))
+            out.extend_from_slice(&chunk[..got]);
         }
+        Ok(PyBytes::new(py, &out))
     }
 
     fn readline<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
@@ -481,7 +594,13 @@ impl PyBGZFile {
         }
     }
 
-    fn seek(&self, offset: u64) -> PyResult<i64> {
+    #[pyo3(signature = (offset, whence=0))]
+    fn seek(&self, offset: i64, whence: i32) -> PyResult<i64> {
+        if whence != 0 {
+            return Err(PyValueError::new_err("Seek from end not supported"));
+        }
+        let offset = u64::try_from(offset)
+            .map_err(|_| PyOSError::new_err("Error seeking BGZFFile object"))?;
         let mut guard = self
             .inner
             .lock()
@@ -527,6 +646,9 @@ impl PyBGZFile {
             && let Some(w) = writer.take()
         {
             w.finish().map_err(io_err)?;
+            if let Some(ref index) = self.index_path {
+                write_gzi(&self.filename, index).map_err(io_err)?;
+            }
         }
         Ok(())
     }

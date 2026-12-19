@@ -5,8 +5,7 @@
 //! record coordinate/INFO/FORMAT helpers, and `Send`-safe stream abstractions suitable for
 //! PyO3 `#[pymodule(gil_used = false)]`.
 
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use noodles::bgzf;
@@ -31,7 +30,7 @@ use noodles::vcf::variant::record_buf::{
 };
 use noodles::{bcf, vcf};
 
-use crate::io_bridge::{SNIFF_BYTES, SeekableInput, bgzf_check_header};
+use crate::io_bridge::{PrefixReader, SNIFF_BYTES, SeekableInput, bgzf_check_header};
 
 /// BCF magic prefix (`BCF\x02`).
 const BCF_MAGIC: &[u8; 3] = b"BCF";
@@ -199,7 +198,11 @@ pub fn sniff_variant_format(head: &[u8]) -> VariantFormat {
         }
         return VariantFormat::VcfGz;
     }
-    VariantFormat::Vcf
+    if head.starts_with(&[0x1f, 0x8b]) {
+        VariantFormat::VcfGz
+    } else {
+        VariantFormat::Vcf
+    }
 }
 
 /// Sniff variant format from a seekable reader and rewind back to its original offset.
@@ -235,6 +238,8 @@ pub fn sniff_variant_reader<R: Read + Seek>(r: &mut R) -> io::Result<VariantForm
         } else {
             VariantFormat::VcfGz
         }
+    } else if slice.starts_with(&[0x1f, 0x8b]) {
+        VariantFormat::VcfGz
     } else {
         VariantFormat::Vcf
     };
@@ -256,9 +261,7 @@ pub fn sync_string_maps(header: &mut vcf::Header) -> io::Result<()> {
 
 /// Create a minimal valid VCFv4.2 header.
 pub fn default_header() -> vcf::Header {
-    let mut h = vcf::Header::default();
-    let _ = sync_string_maps(&mut h);
-    h
+    parse_header_str("##fileformat=VCFv4.2\n").expect("valid default header")
 }
 
 /// Parse VCF header text into a `noodles::vcf::Header` with synchronized `StringMaps`.
@@ -271,7 +274,8 @@ pub fn parse_header_str(text: &str) -> io::Result<vcf::Header> {
     }
     let mut has_chrom = false;
     for line in trimmed.lines() {
-        let l = line.strip_suffix('\r').unwrap_or(line);
+        let normalized = normalize_header_line(line.strip_suffix('\r').unwrap_or(line));
+        let l = normalized.as_str();
         if l.is_empty() {
             continue;
         }
@@ -285,20 +289,154 @@ pub fn parse_header_str(text: &str) -> io::Result<vcf::Header> {
         buf.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n");
     }
 
-    let mut reader = vcf::io::Reader::new(Cursor::new(buf.as_bytes()));
-    let mut header = reader.read_header()?;
+    let mut parser = vcf::header::Parser::default();
+    let mut order = Vec::new();
+    // htslib installs PASS before processing input declarations, keeping its standard description.
+    let pass = "##FILTER=<ID=PASS,Description=\"All filters passed\">";
+    for line in buf.lines() {
+        if line.starts_with("##fileformat=") {
+            parser
+                .parse_partial(line.as_bytes())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            parser
+                .parse_partial(pass.as_bytes())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            order.push(line.to_owned());
+            order.push(pass.to_owned());
+            continue;
+        }
+        match parser.parse_partial(line.as_bytes()) {
+            Ok(_) => {
+                if line.starts_with("##") {
+                    order.push(line.to_owned());
+                }
+            }
+            Err(
+                vcf::header::parser::ParseError::DuplicateInfoId(_)
+                | vcf::header::parser::ParseError::DuplicateFilterId(_)
+                | vcf::header::parser::ParseError::DuplicateFormatId(_)
+                | vcf::header::parser::ParseError::DuplicateAlternativeAlleleId(_)
+                | vcf::header::parser::ParseError::DuplicateContigId(_),
+            ) => {}
+            Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+        }
+    }
+    let mut header = parser
+        .finish()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    // Retain a canonical snapshot so mutations never emit stale source attributes.
+    let mut canonical = Vec::new();
+    vcf::io::Writer::new(&mut canonical).write_header(&header)?;
+    header.other_records_mut().insert(
+        HEADER_SNAPSHOT.parse().unwrap(),
+        vcf::header::record::value::Collection::Unstructured(
+            String::from_utf8_lossy(&canonical)
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+        ),
+    );
+    // Carry source order through Header clones without a process-global cache.
+    header.other_records_mut().insert(
+        HEADER_ORDER.parse().unwrap(),
+        vcf::header::record::value::Collection::Unstructured(order),
+    );
     sync_string_maps(&mut header)?;
     Ok(header)
 }
 
-/// Serialize a `noodles::vcf::Header` into complete VCF header text (ending with `\n`).
-pub fn format_header(header: &vcf::Header) -> io::Result<String> {
-    let mut out = Vec::new();
-    {
-        let mut writer = vcf::io::Writer::new(&mut out);
-        writer.write_header(header)?;
+/// htslib permits spaces before structured attribute names.
+fn normalize_header_line(line: &str) -> String {
+    if !line.contains("=<") {
+        return line.to_owned();
     }
-    String::from_utf8(out).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    let mut out = String::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut skip_space = false;
+    for c in line.chars() {
+        if skip_space && c.is_ascii_whitespace() {
+            continue;
+        }
+        if c == '"' && !escaped {
+            quoted = !quoted;
+        }
+        out.push(c);
+        skip_space = !quoted && (c == ',' || c == '<' || c == '=');
+        escaped = c == '\\' && !escaped;
+    }
+    out
+}
+
+/// Remember dynamically inferred declarations in encounter order, too.
+pub fn remember_header_line(h: &mut vcf::Header, line: String) {
+    if let Some(vcf::header::record::value::Collection::Unstructured(order)) =
+        h.other_records_mut().get_mut(HEADER_ORDER)
+    {
+        order.push(line);
+    }
+}
+
+const HEADER_ORDER: &str = "pysamx_internal_header_order";
+const HEADER_SNAPSHOT: &str = "pysamx_internal_header_snapshot";
+
+fn without_header_idx(line: &str) -> String {
+    if let Some(start) = line.find(",IDX=") {
+        let end = line[start + 1..]
+            .find([',', '>'])
+            .map(|i| start + 1 + i)
+            .unwrap_or(line.len());
+        format!("{}{}", &line[..start], &line[end..])
+    } else {
+        line.to_owned()
+    }
+}
+
+fn header_line_key(line: &str) -> &str {
+    if line.contains("=<ID=")
+        && let Some(i) = line.find([',', '>'])
+    {
+        &line[..i]
+    } else {
+        line
+    }
+}
+
+/// Serialize header entries in their original order, appending new declarations.
+pub fn format_header(header: &vcf::Header) -> io::Result<String> {
+    let mut h = header.clone();
+    let order = h.other_records_mut().shift_remove(HEADER_ORDER);
+    let snapshot = h.other_records_mut().shift_remove(HEADER_SNAPSHOT);
+    let snapshot = match snapshot {
+        Some(vcf::header::record::value::Collection::Unstructured(lines)) => lines,
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    vcf::io::Writer::new(&mut out).write_header(&h)?;
+    let text = String::from_utf8_lossy(&out);
+    let mut lines: Vec<&str> = text.lines().collect();
+    let mut result = String::new();
+    if let Some(vcf::header::record::value::Collection::Unstructured(order)) = order {
+        for old in order {
+            if let Some(i) = lines
+                .iter()
+                .position(|l| header_line_key(l) == header_line_key(&old))
+            {
+                let current = lines.remove(i);
+                let unchanged = snapshot
+                    .iter()
+                    .find(|l| header_line_key(l) == header_line_key(&old))
+                    .is_none_or(|l| l == current);
+                result.push_str(&without_header_idx(if unchanged { &old } else { current }));
+                result.push('\n');
+            }
+        }
+    }
+    for line in lines {
+        result.push_str(&without_header_idx(line));
+        result.push('\n');
+    }
+    Ok(result)
 }
 
 /// Return all `##...` meta lines of a VCF header.
@@ -655,7 +793,13 @@ pub fn record_stop(rec: &RecordBuf) -> i64 {
 pub fn set_record_stop(rec: &mut RecordBuf, stop: i64) {
     let start = record_start(rec);
     let default_stop = start + rec.reference_bases().len() as i64;
-    if stop == default_stop {
+    if stop == default_stop
+        && !rec
+            .alternate_bases()
+            .as_ref()
+            .iter()
+            .any(|a| a.as_deref().is_some_and(|s| s.starts_with('<')))
+    {
         remove_info_key(rec.info_mut(), "END");
     } else {
         rec.info_mut()
@@ -717,138 +861,158 @@ pub fn set_record_filters(rec: &mut RecordBuf, names: &[String]) {
     *rec.filters_mut() = f;
 }
 
-/// Check whether any text field of `rec` contains non-ASCII UTF-8 characters.
-fn record_has_non_ascii(rec: &RecordBuf) -> bool {
-    if !rec.reference_sequence_name().is_ascii()
-        || !rec.reference_bases().is_ascii()
-        || rec
-            .alternate_bases()
-            .as_ref()
-            .iter()
-            .any(|a| a.as_deref().is_some_and(|s| !s.is_ascii()))
-        || rec.ids().as_ref().iter().any(|s| !s.is_ascii())
-        || rec.filters().as_ref().iter().any(|s| !s.is_ascii())
-    {
-        return true;
-    }
-    for (k, v) in rec.info().as_ref().iter() {
-        if !k.is_ascii() {
-            return true;
-        }
-        match v {
-            Some(InfoValue::String(s)) if !s.is_ascii() => return true,
-            Some(InfoValue::Character(c)) if !c.is_ascii() => return true,
-            Some(InfoValue::Array(InfoArray::String(vs)))
-                if vs
-                    .iter()
-                    .any(|s| s.as_deref().is_some_and(|x| !x.is_ascii())) =>
-            {
-                return true;
-            }
-            Some(InfoValue::Array(InfoArray::Character(vs)))
-                if vs.iter().any(|c| c.is_some_and(|x| !x.is_ascii())) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    for k in rec.samples().keys().as_ref().iter() {
-        if !k.is_ascii() {
-            return true;
-        }
-    }
-    for row in rec.samples().values() {
-        for cell in row.values() {
-            match cell {
-                Some(SampleValue::String(s)) if !s.is_ascii() => return true,
-                Some(SampleValue::Character(c)) if !c.is_ascii() => return true,
-                Some(SampleValue::Array(SampleArray::String(vs)))
-                    if vs
-                        .iter()
-                        .any(|s| s.as_deref().is_some_and(|x| !x.is_ascii())) =>
-                {
-                    return true;
-                }
-                Some(SampleValue::Array(SampleArray::Character(vs)))
-                    if vs.iter().any(|c| c.is_some_and(|x| !x.is_ascii())) =>
-                {
-                    return true;
-                }
-                _ => {}
-            }
-        }
-    }
-    false
-}
-
-#[inline]
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Decode contiguous percent-encoded non-ASCII UTF-8 byte runs (`>= 0x80`) back to raw UTF-8,
-/// leaving ASCII percent-escapes (`%3A`, `%25`, `%2C`, `%2E`, etc.) untouched.
-fn restore_non_ascii_utf8(bytes: &[u8]) -> Option<Vec<u8>> {
-    if !bytes.contains(&b'%') {
-        return None;
-    }
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut changed = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            let first = (hi << 4) | lo;
-            if first >= 0x80 {
-                let mut run = Vec::with_capacity(4);
-                let mut j = i;
-                while j + 2 < bytes.len() && bytes[j] == b'%' {
-                    if let (Some(h), Some(l)) = (hex_val(bytes[j + 1]), hex_val(bytes[j + 2])) {
-                        let b = (h << 4) | l;
-                        if b >= 0x80 {
-                            run.push(b);
-                            j += 3;
-                            continue;
-                        }
-                    }
-                    break;
-                }
-                if std::str::from_utf8(&run).is_ok() {
-                    out.extend_from_slice(&run);
-                    i = j;
-                    changed = true;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    if changed { Some(out) } else { None }
-}
-
-/// Format a single `RecordBuf` into a VCF text line ending with `\n`.
-/// Preserves raw UTF-8 characters (matching htslib / pysam) instead of percent-encoding them.
+/// Format text directly: noodles' VCF writer normalizes REF and escapes string values.
+/// htslib emits these values literally, including percent signs and UTF-8.
 pub fn format_record(header: &vcf::Header, rec: &RecordBuf) -> io::Result<String> {
-    let mut buf = Vec::with_capacity(128);
-    {
-        let mut writer = vcf::io::Writer::new(&mut buf);
-        writer.write_variant_record(header, rec)?;
+    let missing = |s: &str| {
+        if s.is_empty() {
+            ".".to_owned()
+        } else {
+            s.to_owned()
+        }
+    };
+    let join = |xs: Vec<String>, sep: &str| {
+        if xs.is_empty() {
+            ".".to_owned()
+        } else {
+            xs.join(sep)
+        }
+    };
+    let mut fields = vec![
+        missing(rec.reference_sequence_name()),
+        record_pos(rec).to_string(),
+        join(rec.ids().as_ref().iter().cloned().collect(), ";"),
+        missing(rec.reference_bases()),
+        join(
+            rec.alternate_bases()
+                .as_ref()
+                .iter()
+                .map(|a| a.clone().unwrap_or_else(|| ".".into()))
+                .collect(),
+            ",",
+        ),
+        rec.quality_score()
+            .map(format_float)
+            .unwrap_or_else(|| ".".into()),
+        join(rec.filters().as_ref().iter().cloned().collect(), ";"),
+    ];
+    let info = rec
+        .info()
+        .as_ref()
+        .iter()
+        .map(|(k, v)| match v {
+            Some(InfoValue::Flag) => k.clone(),
+            Some(InfoValue::Array(a))
+                if match a {
+                    InfoArray::Integer(v) => v.is_empty(),
+                    InfoArray::Float(v) => v.is_empty(),
+                    InfoArray::String(v) => v.is_empty(),
+                    InfoArray::Character(v) => v.is_empty(),
+                } =>
+            {
+                k.clone()
+            }
+            _ => format!("{k}={}", format_info(v.as_ref())),
+        })
+        .collect();
+    fields.push(join(info, ";"));
+    if !header.sample_names().is_empty() && rec.samples().values().next().is_some() {
+        let keys = rec.samples().keys().as_ref();
+        fields.push(join(keys.iter().cloned().collect(), ":"));
+        for row in rec.samples().values() {
+            // Keep every FORMAT column, even trailing missing values.
+            fields.push(join(
+                row.values()
+                    .iter()
+                    .map(|v| format_sample(v.as_ref()))
+                    .collect(),
+                ":",
+            ));
+        }
     }
-    if record_has_non_ascii(rec)
-        && let Some(decoded) = restore_non_ascii_utf8(&buf)
-    {
-        buf = decoded;
+    Ok(fields.join("\t") + "\n")
+}
+
+fn format_float(f: f32) -> String {
+    // htslib's VCF text conversion uses six significant digits (%g).
+    if !f.is_finite() || f == 0.0 {
+        return f.to_string();
     }
-    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    let exponent = f.abs().log10().floor() as i32;
+    if !(-4..6).contains(&exponent) {
+        let s = format!("{f:.5e}");
+        let (m, e) = s.split_once('e').unwrap();
+        let n: i32 = e.parse().unwrap();
+        format!("{}e{n:+03}", m.trim_end_matches('0').trim_end_matches('.'))
+    } else {
+        let s = format!("{:.*}", (5 - exponent).max(0) as usize, f);
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            s
+        }
+    }
+}
+
+fn format_array<T>(xs: &[Option<T>], f: impl Fn(&T) -> String) -> String {
+    if xs.is_empty() {
+        return ".".into();
+    }
+    xs.iter()
+        .map(|v| v.as_ref().map(&f).unwrap_or_else(|| ".".into()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn format_info(v: Option<&InfoValue>) -> String {
+    match v {
+        None => ".".into(),
+        Some(InfoValue::Flag) => String::new(),
+        Some(InfoValue::Integer(n)) => n.to_string(),
+        Some(InfoValue::Float(n)) => format_float(*n),
+        Some(InfoValue::Character(c)) => c.to_string(),
+        Some(InfoValue::String(s)) => s.clone(),
+        Some(InfoValue::Array(a)) => match a {
+            InfoArray::Integer(v) => format_array(v, ToString::to_string),
+            InfoArray::Float(v) => format_array(v, |f| format_float(*f)),
+            InfoArray::Character(v) => format_array(v, ToString::to_string),
+            InfoArray::String(v) => format_array(v, Clone::clone),
+        },
+    }
+}
+
+fn format_sample(v: Option<&SampleValue>) -> String {
+    match v {
+        None => ".".into(),
+        Some(SampleValue::Integer(n)) => n.to_string(),
+        Some(SampleValue::Float(n)) => format_float(*n),
+        Some(SampleValue::Character(c)) => c.to_string(),
+        Some(SampleValue::String(s)) => s.clone(),
+        Some(SampleValue::Genotype(gt)) => {
+            let mut s = String::new();
+            for (i, a) in gt.as_ref().iter().enumerate() {
+                if i > 0 {
+                    s.push(if a.phasing() == Phasing::Phased {
+                        '|'
+                    } else {
+                        '/'
+                    });
+                }
+                s.push_str(
+                    &a.position()
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| ".".into()),
+                );
+            }
+            if s.is_empty() { ".".into() } else { s }
+        }
+        Some(SampleValue::Array(a)) => match a {
+            SampleArray::Integer(v) => format_array(v, ToString::to_string),
+            SampleArray::Float(v) => format_array(v, |f| format_float(*f)),
+            SampleArray::Character(v) => format_array(v, ToString::to_string),
+            SampleArray::String(v) => format_array(v, Clone::clone),
+        },
+    }
 }
 
 /// Compute htslib-compatible `alleles_variant_types` for `rec` (`REF`, `SNP`, `MNP`, `INDEL`, `BND`, `OVERLAP`, `OTHER`).
@@ -968,10 +1132,10 @@ pub fn genotype_is_phased(gt: &Genotype) -> bool {
         return false;
     }
     if alleles.len() == 1 {
-        return alleles[0].position().is_some();
+        return true;
     }
     // Check allele[1..]: phased if all trailing separators are Phased (htslib stores per-allele phased bit on allele 1..).
-    alleles[1..].iter().any(|a| a.phasing() == Phasing::Phased)
+    alleles[1..].iter().all(|a| a.phasing() == Phasing::Phased)
 }
 
 /// Build a `Genotype` from `Vec<Option<usize>>` and a single `phased` flag.
@@ -997,7 +1161,7 @@ pub fn info_value_is_single(header: &vcf::Header, key: &str) -> Option<bool> {
     let map = header.infos().get(key)?;
     Some(match map.number() {
         InfoNumber::Count(1) => true,
-        InfoNumber::Count(0) => true, // Flag
+        InfoNumber::Count(0) => map.ty() == InfoType::Flag,
         _ => false,
     })
 }
@@ -1184,7 +1348,7 @@ pub fn parse_region_str(region: &str) -> io::Result<(String, Option<i64>, Option
         Ok((contig, s0, e0))
     } else {
         let p = clean(range_str)?;
-        Ok((contig, Some((p - 1).max(0)), Some(p)))
+        Ok((contig, Some((p - 1).max(0)), None))
     }
 }
 
@@ -1266,46 +1430,233 @@ pub fn normalize_vcf_empty_sample_fields(line: &str) -> Option<String> {
 
 /// Parse a single VCF line using `header`, tolerating htslib-style empty sample subfields.
 fn parse_vcf_line_lenient(header: &vcf::Header, line: &str, rec: &mut RecordBuf) -> io::Result<()> {
-    let normalized = normalize_vcf_empty_sample_fields(line);
-    let src = normalized.as_deref().unwrap_or(line);
-    let mut r = vcf::io::Reader::new(Cursor::new(src.as_bytes()));
-    let n = r.read_record_buf(header, rec)?;
-    if n == 0 {
+    let cols: Vec<&str> = line.trim_end_matches(['\r', '\n']).split('\t').collect();
+    if cols.len() < 8 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "failed to parse VCF record line",
+            "VCF record has fewer than eight columns",
         ));
+    }
+    *rec = RecordBuf::default();
+    *rec.reference_sequence_name_mut() = cols[0].into();
+    let pos = cols[1]
+        .parse::<usize>()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    *rec.variant_start_mut() = Position::new(pos);
+    set_record_id(rec, Some(cols[2]));
+    *rec.reference_bases_mut() = cols[3].to_ascii_uppercase();
+    set_record_alts(
+        rec,
+        Some(&cols[4].split(',').map(str::to_owned).collect::<Vec<_>>()),
+    );
+    *rec.quality_score_mut() = if cols[5] == "." {
+        None
+    } else {
+        cols[5].parse().ok()
+    };
+    set_record_filters(
+        rec,
+        &cols[6].split(';').map(str::to_owned).collect::<Vec<_>>(),
+    );
+    if cols[7] != "." {
+        for field in cols[7].split(';').filter(|s| !s.is_empty()) {
+            let (key, value) = field.split_once('=').unwrap_or((field, ""));
+            let meta = header.infos().get(key);
+            let ty = meta.map(|m| m.ty()).unwrap_or(InfoType::String);
+            let single = info_value_is_single(header, key).unwrap_or(true);
+            let v = parse_text_info(value, ty, single);
+            rec.info_mut().insert(key.into(), v);
+        }
+    }
+    if let Some(format) = cols.get(8) {
+        let keys: SampleKeys = if *format == "." {
+            Default::default()
+        } else {
+            format.split(':').map(str::to_owned).collect()
+        };
+        let mut rows = Vec::new();
+        for col in &cols[9..] {
+            let values: Vec<&str> = col.split(':').collect();
+            let mut row = Vec::new();
+            for (i, key) in keys.as_ref().iter().enumerate() {
+                let val = values.get(i).copied().unwrap_or(".");
+                let val = if val.is_empty() { "." } else { val };
+                let v = if key == "GT" && i != 0 {
+                    Some(SampleValue::String(val.to_owned()))
+                } else if key == "GT" {
+                    let mut alleles = Vec::new();
+                    let mut phased = Phasing::Unphased;
+                    let mut begin = 0;
+                    for (j, ch) in val.bytes().enumerate() {
+                        if ch == b'/' || ch == b'|' {
+                            alleles.push(Allele::new(val[begin..j].parse().ok(), phased));
+                            phased = if ch == b'|' {
+                                Phasing::Phased
+                            } else {
+                                Phasing::Unphased
+                            };
+                            begin = j + 1;
+                        }
+                    }
+                    alleles.push(Allele::new(val[begin..].parse().ok(), phased));
+                    Some(SampleValue::Genotype(alleles.into_iter().collect()))
+                } else {
+                    let meta = header.formats().get(key);
+                    let ty = meta.map(|m| m.ty()).unwrap_or(FormatType::String);
+                    let it = match ty {
+                        FormatType::Integer => InfoType::Integer,
+                        FormatType::Float => InfoType::Float,
+                        FormatType::Character => InfoType::Character,
+                        FormatType::String => InfoType::String,
+                    };
+                    if ty == FormatType::String && values.get(i) == Some(&"") {
+                        row.push(Some(SampleValue::String(String::new())));
+                        continue;
+                    }
+                    if ty == FormatType::String && val == "." {
+                        row.push(None);
+                        continue;
+                    }
+                    parse_text_info(val, it, format_value_is_single(header, key).unwrap_or(true))
+                        .and_then(|v| match v {
+                            InfoValue::Integer(n) => Some(SampleValue::Integer(n)),
+                            InfoValue::Float(f) => Some(SampleValue::Float(f)),
+                            InfoValue::String(s) => Some(SampleValue::String(s)),
+                            InfoValue::Character(c) => Some(SampleValue::Character(c)),
+                            InfoValue::Flag => None,
+                            InfoValue::Array(a) => Some(SampleValue::Array(match a {
+                                InfoArray::Integer(v) => SampleArray::Integer(v),
+                                InfoArray::Float(v) => SampleArray::Float(v),
+                                InfoArray::Character(v) => SampleArray::Character(v),
+                                InfoArray::String(v) => SampleArray::String(v),
+                            })),
+                        })
+                };
+                row.push(v);
+            }
+            rows.push(row);
+        }
+        *rec.samples_mut() = Samples::new(keys, rows);
     }
     Ok(())
 }
 
-/// Read the next VCF record from a `BufRead`, skipping blank/comment lines and normalizing
-/// empty sample subfields to match htslib.
+fn parse_text_info(s: &str, ty: InfoType, single: bool) -> Option<InfoValue> {
+    if ty == InfoType::Flag {
+        return Some(InfoValue::Flag);
+    }
+    if ty == InfoType::String {
+        if s.is_empty() {
+            return None;
+        }
+        if single {
+            return Some(InfoValue::String(s.to_owned()));
+        }
+        return Some(InfoValue::Array(InfoArray::String(
+            s.split(',').map(|v| Some(v.to_owned())).collect(),
+        )));
+    }
+    if s.is_empty() {
+        return Some(InfoValue::Array(match ty {
+            InfoType::Integer => InfoArray::Integer(Vec::new()),
+            InfoType::Float => InfoArray::Float(Vec::new()),
+            InfoType::Character => InfoArray::Character(Vec::new()),
+            _ => unreachable!(),
+        }));
+    }
+    if single && !s.contains(',') {
+        if s == "." {
+            return None;
+        }
+        return match ty {
+            InfoType::Integer => s.parse().ok().map(InfoValue::Integer),
+            InfoType::Float => s.parse().ok().map(InfoValue::Float),
+            InfoType::Character => s.chars().next().map(InfoValue::Character),
+            _ => Some(InfoValue::String(s.into())),
+        };
+    }
+    Some(InfoValue::Array(match ty {
+        InfoType::Integer => InfoArray::Integer(s.split(',').map(|v| v.parse().ok()).collect()),
+        InfoType::Float => InfoArray::Float(s.split(',').map(|v| v.parse().ok()).collect()),
+        InfoType::Character => InfoArray::Character(
+            s.split(',')
+                .map(|v| if v == "." { None } else { v.chars().next() })
+                .collect(),
+        ),
+        _ => InfoArray::String(
+            s.split(',')
+                .map(|v| {
+                    if v == "." || v.is_empty() {
+                        None
+                    } else {
+                        Some(v.into())
+                    }
+                })
+                .collect(),
+        ),
+    }))
+}
+
 fn read_next_vcf_record_buf<R: BufRead>(
     reader: &mut R,
     header: &vcf::Header,
     rec: &mut RecordBuf,
 ) -> io::Result<bool> {
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
         line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
+        if reader.read_until(b'\n', &mut line)? == 0 {
             return Ok(false);
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let text = String::from_utf8_lossy(&line);
+        if text.trim().is_empty() || text.starts_with('#') {
             continue;
         }
-        parse_vcf_line_lenient(header, &line, rec)?;
+        parse_vcf_line_lenient(header, &text, rec)?;
         return Ok(true);
     }
+}
+
+fn read_text_header<R: BufRead>(reader: &mut R) -> io::Result<vcf::Header> {
+    let mut text = String::new();
+    loop {
+        let mut line = Vec::new();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing VCF header",
+            ));
+        }
+        let line = String::from_utf8_lossy(&line);
+        text.push_str(&line);
+        if line.starts_with("#CHROM") {
+            break;
+        }
+    }
+    parse_header_str(&text)
+}
+
+fn read_bcf_header<R: Read>(reader: &mut bcf::io::Reader<R>) -> io::Result<vcf::Header> {
+    let mut reader = reader.header_reader();
+    if reader.read_magic_number()? != *b"BCF" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid BCF magic",
+        ));
+    }
+    reader.read_format_version()?;
+    let mut raw = reader.raw_vcf_header_reader()?;
+    let mut bytes = Vec::new();
+    raw.read_to_end(&mut bytes)?;
+    raw.discard_to_end()?;
+    parse_header_str(&String::from_utf8_lossy(&bytes))
 }
 
 /// `Send`-safe VCF / VCF.gz / BCF / uncompressed-BCF sequential reader.
 pub enum VariantReader {
     VcfPlain(vcf::io::Reader<BufReader<SeekableInput>>),
     VcfGz(vcf::io::Reader<bgzf::io::Reader<SeekableInput>>),
+    VcfGzip(BufReader<flate2::read::MultiGzDecoder<SeekableInput>>),
     BcfGz(bcf::io::Reader<bgzf::io::Reader<SeekableInput>>),
     BcfPlain(bcf::io::Reader<BufReader<SeekableInput>>),
 }
@@ -1316,29 +1667,52 @@ impl VariantReader {
         mut input: SeekableInput,
         forced_format: Option<VariantFormat>,
     ) -> io::Result<(Self, vcf::Header, VariantFormat, u64)> {
-        let format = match forced_format {
-            Some(f) => f,
-            None => sniff_variant_reader(&mut input)?,
-        };
-        let mut reader = match format {
-            VariantFormat::Vcf => Self::VcfPlain(vcf::io::Reader::new(BufReader::new(input))),
-            VariantFormat::VcfGz => Self::VcfGz(vcf::io::Reader::new(bgzf::io::Reader::new(input))),
-            VariantFormat::Bcf => Self::BcfGz(bcf::io::Reader::new(input)),
-            VariantFormat::BcfUncompressed => {
-                Self::BcfPlain(bcf::io::Reader::from(BufReader::new(input)))
+        let origin = input.stream_position().ok();
+        let mut head = Vec::new();
+        input.by_ref().take(18).read_to_end(&mut head)?;
+        if bgzf_check_header(&head) == Some(true) {
+            let size = usize::from(u16::from_le_bytes([head[16], head[17]])) + 1;
+            input
+                .by_ref()
+                .take(size.saturating_sub(head.len()) as u64)
+                .read_to_end(&mut head)?;
+        }
+        let gzip = head.starts_with(&[0x1f, 0x8b]) && bgzf_check_header(&head) != Some(true);
+        let format = forced_format.unwrap_or_else(|| {
+            if gzip {
+                VariantFormat::VcfGz
+            } else {
+                sniff_variant_format(&head)
+            }
+        });
+        if !origin.is_some_and(|pos| input.seek(SeekFrom::Start(pos)).is_ok()) {
+            input = SeekableInput::Prefixed(Box::new(PrefixReader::new(head, input)));
+        }
+        let mut reader = if gzip {
+            Self::VcfGzip(BufReader::new(flate2::read::MultiGzDecoder::new(input)))
+        } else {
+            match format {
+                VariantFormat::Vcf => Self::VcfPlain(vcf::io::Reader::new(BufReader::new(input))),
+                VariantFormat::VcfGz => {
+                    Self::VcfGz(vcf::io::Reader::new(bgzf::io::Reader::new(input)))
+                }
+                VariantFormat::Bcf => Self::BcfGz(bcf::io::Reader::new(input)),
+                VariantFormat::BcfUncompressed => {
+                    Self::BcfPlain(bcf::io::Reader::from(BufReader::new(input)))
+                }
             }
         };
         let mut header = reader.read_header()?;
         // Ensure StringMaps exist even for plain VCF headers.
         let _ = sync_string_maps(&mut header);
-        let data_start = reader.tell()?;
+        let data_start = reader.tell().unwrap_or(0);
         Ok((reader, header, format, data_start))
     }
 
     pub fn format(&self) -> VariantFormat {
         match self {
             Self::VcfPlain(_) => VariantFormat::Vcf,
-            Self::VcfGz(_) => VariantFormat::VcfGz,
+            Self::VcfGz(_) | Self::VcfGzip(_) => VariantFormat::VcfGz,
             Self::BcfGz(_) => VariantFormat::Bcf,
             Self::BcfPlain(_) => VariantFormat::BcfUncompressed,
         }
@@ -1346,10 +1720,11 @@ impl VariantReader {
 
     fn read_header(&mut self) -> io::Result<vcf::Header> {
         match self {
-            Self::VcfPlain(r) => r.read_header(),
-            Self::VcfGz(r) => r.read_header(),
-            Self::BcfGz(r) => r.read_header(),
-            Self::BcfPlain(r) => r.read_header(),
+            Self::VcfPlain(r) => read_text_header(r.get_mut()),
+            Self::VcfGz(r) => read_text_header(r.get_mut()),
+            Self::VcfGzip(r) => read_text_header(r),
+            Self::BcfGz(r) => read_bcf_header(r),
+            Self::BcfPlain(r) => read_bcf_header(r),
         }
     }
 
@@ -1357,6 +1732,7 @@ impl VariantReader {
     pub fn read_record(&mut self, header: &vcf::Header, rec: &mut RecordBuf) -> io::Result<bool> {
         match self {
             Self::VcfPlain(r) => read_next_vcf_record_buf(r.get_mut(), header, rec),
+            Self::VcfGzip(r) => read_next_vcf_record_buf(r, header, rec),
             Self::VcfGz(r) => read_next_vcf_record_buf(r.get_mut(), header, rec),
             Self::BcfGz(r) => Ok(r.read_record_buf(header, rec)? > 0),
             Self::BcfPlain(r) => Ok(r.read_record_buf(header, rec)? > 0),
@@ -1367,6 +1743,10 @@ impl VariantReader {
     pub fn tell(&mut self) -> io::Result<u64> {
         match self {
             Self::VcfPlain(r) => r.get_mut().stream_position(),
+            Self::VcfGzip(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "ordinary gzip is not seekable",
+            )),
             Self::VcfGz(r) => Ok(u64::from(r.get_ref().virtual_position())),
             Self::BcfGz(r) => Ok(u64::from(r.get_ref().virtual_position())),
             Self::BcfPlain(r) => r.get_mut().stream_position(),
@@ -1377,6 +1757,10 @@ impl VariantReader {
     pub fn seek(&mut self, pos: u64) -> io::Result<u64> {
         match self {
             Self::VcfPlain(r) => r.get_mut().seek(SeekFrom::Start(pos)),
+            Self::VcfGzip(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "ordinary gzip is not seekable",
+            )),
             Self::VcfGz(r) => {
                 let vp = bgzf::VirtualPosition::from(pos);
                 let out = r.get_mut().seek(vp)?;
@@ -1392,7 +1776,66 @@ impl VariantReader {
     }
 }
 
-/// Run an indexed region query on a filesystem path, returning all matching `RecordBuf`s.
+/// Incremental indexed query. Only index chunks and the current record are retained.
+pub struct IndexedVariantQuery {
+    reader: VariantReader,
+    header: vcf::Header,
+    chunks: std::collections::VecDeque<
+        noodles::csi::binning_index::index::reference_sequence::bin::Chunk,
+    >,
+    end: u64,
+    last_end: u64,
+    contig: String,
+    start: i64,
+    stop: Option<i64>,
+    done: bool,
+}
+
+impl Iterator for IndexedVariantQuery {
+    type Item = io::Result<RecordBuf>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let result = (|| {
+            loop {
+                if self.end == 0 || self.reader.tell()? >= self.end {
+                    let Some(chunk) = self.chunks.pop_front() else {
+                        return Ok(None);
+                    };
+                    let start = u64::from(chunk.start()).max(self.last_end);
+                    self.end = u64::from(chunk.end());
+                    if start >= self.end {
+                        self.end = 0;
+                        continue;
+                    }
+                    self.reader.seek(start)?;
+                }
+                let mut rec = RecordBuf::default();
+                if !self.reader.read_record(&self.header, &mut rec)? {
+                    return Ok(None);
+                }
+                self.last_end = self.reader.tell()?;
+                if record_overlaps(&rec, &self.contig, self.start, self.stop) {
+                    return Ok(Some(rec));
+                }
+            }
+        })();
+        match result {
+            Ok(Some(rec)) => Some(Ok(rec)),
+            Ok(None) => {
+                self.done = true;
+                None
+            }
+            Err(e) => {
+                self.done = true;
+                Some(Err(e))
+            }
+        }
+    }
+}
+
+/// Open a streaming indexed query, seeking directly to its first chunk on demand.
 pub fn query_indexed_file(
     data_path: &Path,
     format: VariantFormat,
@@ -1401,153 +1844,52 @@ pub fn query_indexed_file(
     contig: &str,
     start: Option<i64>,
     stop: Option<i64>,
-) -> io::Result<Vec<RecordBuf>> {
-    let Some(region) = make_noodles_region(contig, start, stop)? else {
-        return Ok(Vec::new());
+) -> io::Result<IndexedVariantQuery> {
+    let region = make_noodles_region(contig, start, stop)?;
+    let query = |idx: &dyn BinningIndex| -> io::Result<Vec<_>> {
+        let id = idx
+            .header()
+            .and_then(|h| h.reference_sequence_names().get_index_of(contig.as_bytes()))
+            .or_else(|| {
+                if format.is_bcf() {
+                    header.contigs().get_index_of(contig)
+                } else {
+                    None
+                }
+            });
+        match (id, region.as_ref()) {
+            (Some(id), Some(r)) => idx.query(id, r.interval()),
+            _ => Ok(Vec::new()),
+        }
     };
-    let q_start = start.unwrap_or(0).max(0);
-    let file = File::open(data_path)?;
-    let mut out = Vec::new();
-
-    match format {
+    let chunks = match index {
+        VariantIndex::Tabix(i) => query(i)?,
+        VariantIndex::Csi(i) => query(i)?,
+    };
+    let input = SeekableInput::Stream(samx_core::io::open_stream(data_path)?);
+    let reader = match format {
         VariantFormat::VcfGz => {
-            let mut reader = vcf::io::Reader::new(bgzf::io::Reader::new(file));
-            let _ = reader.read_header()?;
-            #[allow(clippy::too_many_arguments)]
-            fn run_vcf<I: BinningIndex>(
-                reader: &mut vcf::io::Reader<bgzf::io::Reader<File>>,
-                header: &vcf::Header,
-                idx: &I,
-                region: &noodles::core::Region,
-                contig: &str,
-                q_start: i64,
-                stop: Option<i64>,
-                out: &mut Vec<RecordBuf>,
-            ) -> io::Result<()> {
-                let Some(ref_seq_id) = idx
-                    .header()
-                    .and_then(|h| h.reference_sequence_names().get_index_of(contig.as_bytes()))
-                else {
-                    return Ok(());
-                };
-                let chunks = idx.query(ref_seq_id, region.interval())?;
-                let bgzf_r = reader.get_mut();
-                let mut rec = RecordBuf::default();
-                let mut last_end = bgzf::VirtualPosition::MIN;
-                for chunk in chunks {
-                    let start_vp = chunk.start().max(last_end);
-                    let end_vp = chunk.end();
-                    if start_vp >= end_vp {
-                        continue;
-                    }
-                    bgzf_r.seek(start_vp)?;
-                    while bgzf_r.virtual_position() < end_vp {
-                        if !read_next_vcf_record_buf(bgzf_r, header, &mut rec)? {
-                            break;
-                        }
-                        if record_overlaps(&rec, contig, q_start, stop) {
-                            out.push(rec.clone());
-                        }
-                    }
-                    last_end = bgzf_r.virtual_position().max(end_vp);
-                }
-                Ok(())
-            }
-            match index {
-                VariantIndex::Tabix(idx) => {
-                    run_vcf(
-                        &mut reader,
-                        header,
-                        idx,
-                        &region,
-                        contig,
-                        q_start,
-                        stop,
-                        &mut out,
-                    )?;
-                }
-                VariantIndex::Csi(idx) => {
-                    run_vcf(
-                        &mut reader,
-                        header,
-                        idx,
-                        &region,
-                        contig,
-                        q_start,
-                        stop,
-                        &mut out,
-                    )?;
-                }
-            }
+            VariantReader::VcfGz(vcf::io::Reader::new(bgzf::io::Reader::new(input)))
         }
-        VariantFormat::Bcf => {
-            let mut reader = bcf::io::Reader::new(file);
-            let bcf_header = reader.read_header()?;
-            #[allow(clippy::too_many_arguments)]
-            fn run_bcf<I: BinningIndex>(
-                reader: &mut bcf::io::Reader<bgzf::io::Reader<File>>,
-                bcf_header: &vcf::Header,
-                idx: &I,
-                region: &noodles::core::Region,
-                contig: &str,
-                q_start: i64,
-                stop: Option<i64>,
-                out: &mut Vec<RecordBuf>,
-            ) -> io::Result<()> {
-                if bcf_header
-                    .string_maps()
-                    .contigs()
-                    .get_index_of(contig)
-                    .is_none()
-                {
-                    return Ok(());
-                }
-                let query = reader.query(bcf_header, idx, region)?;
-                for item in query.records() {
-                    let raw = item?;
-                    let rec = RecordBuf::try_from_variant_record(bcf_header, &raw)?;
-                    if record_overlaps(&rec, contig, q_start, stop) {
-                        out.push(rec);
-                    }
-                }
-                Ok(())
-            }
-            match index {
-                VariantIndex::Tabix(idx) => {
-                    run_bcf(
-                        &mut reader,
-                        &bcf_header,
-                        idx,
-                        &region,
-                        contig,
-                        q_start,
-                        stop,
-                        &mut out,
-                    )?;
-                }
-                VariantIndex::Csi(idx) => {
-                    run_bcf(
-                        &mut reader,
-                        &bcf_header,
-                        idx,
-                        &region,
-                        contig,
-                        q_start,
-                        stop,
-                        &mut out,
-                    )?;
-                }
-            }
-        }
-        VariantFormat::Vcf | VariantFormat::BcfUncompressed => {
+        VariantFormat::Bcf => VariantReader::BcfGz(bcf::io::Reader::new(input)),
+        _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "indexed fetch requires BGZF-compressed VCF.gz or BCF",
+                "indexed fetch requires BGZF-compressed VCF or BCF",
             ));
         }
-    }
-
-    Ok(out)
+    };
+    Ok(IndexedVariantQuery {
+        reader,
+        header: header.clone(),
+        chunks: chunks.into(),
+        end: 0,
+        last_end: 0,
+        contig: contig.into(),
+        start: start.unwrap_or(0),
+        stop,
+        done: false,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1555,7 +1897,13 @@ pub fn query_indexed_file(
 // ---------------------------------------------------------------------------
 
 /// `Send`-safe VCF / VCF.gz / BCF / uncompressed-BCF writer.
-pub enum VariantWriter {
+pub struct VariantWriter {
+    inner: VariantWriterInner,
+    header: vcf::Header,
+    header_written: bool,
+}
+
+enum VariantWriterInner {
     VcfPlain(vcf::io::Writer<Box<dyn Write + Send>>),
     VcfGz(vcf::io::Writer<bgzf::io::Writer<Box<dyn Write + Send>>>),
     BcfGz(bcf::io::Writer<bgzf::io::Writer<Box<dyn Write + Send>>>),
@@ -1589,76 +1937,133 @@ impl VariantWriter {
         let mut h = header.clone();
         sync_string_maps(&mut h)?;
 
-        let mut writer = match format {
-            VariantFormat::Vcf => Self::VcfPlain(vcf::io::Writer::new(sink)),
+        let inner = match format {
+            VariantFormat::Vcf => {
+                VariantWriterInner::VcfPlain(vcf::io::Writer::new(Box::new(BufWriter::new(sink))))
+            }
             VariantFormat::VcfGz => {
                 let bgzf_w = build_bgzf_writer(sink, compression_level)?;
-                Self::VcfGz(vcf::io::Writer::new(bgzf_w))
+                VariantWriterInner::VcfGz(vcf::io::Writer::new(bgzf_w))
             }
             VariantFormat::Bcf => {
                 let bgzf_w = build_bgzf_writer(sink, compression_level)?;
-                Self::BcfGz(bcf::io::Writer::from(bgzf_w))
+                VariantWriterInner::BcfGz(bcf::io::Writer::from(bgzf_w))
             }
-            VariantFormat::BcfUncompressed => Self::BcfPlain(bcf::io::Writer::from(sink)),
+            VariantFormat::BcfUncompressed => {
+                VariantWriterInner::BcfPlain(bcf::io::Writer::from(sink))
+            }
         };
 
-        writer.write_header(&h)?;
+        let writer = Self {
+            inner,
+            header: h.clone(),
+            header_written: false,
+        };
         Ok((writer, h))
     }
 
     pub fn format(&self) -> VariantFormat {
-        match self {
-            Self::VcfPlain(_) => VariantFormat::Vcf,
-            Self::VcfGz(_) => VariantFormat::VcfGz,
-            Self::BcfGz(_) => VariantFormat::Bcf,
-            Self::BcfPlain(_) => VariantFormat::BcfUncompressed,
+        match &self.inner {
+            VariantWriterInner::VcfPlain(_) => VariantFormat::Vcf,
+            VariantWriterInner::VcfGz(_) => VariantFormat::VcfGz,
+            VariantWriterInner::BcfGz(_) => VariantFormat::Bcf,
+            VariantWriterInner::BcfPlain(_) => VariantFormat::BcfUncompressed,
         }
     }
 
     fn write_header(&mut self, header: &vcf::Header) -> io::Result<()> {
-        match self {
-            Self::VcfPlain(w) => w.write_header(header),
-            Self::VcfGz(w) => w.write_header(header),
-            Self::BcfGz(w) => w.write_header(header),
-            Self::BcfPlain(w) => w.write_header(header),
+        self.header_written = true;
+        match &mut self.inner {
+            VariantWriterInner::VcfPlain(w) => {
+                w.get_mut().write_all(format_header(header)?.as_bytes())
+            }
+            VariantWriterInner::VcfGz(w) => {
+                w.get_mut().write_all(format_header(header)?.as_bytes())
+            }
+            VariantWriterInner::BcfGz(w) => {
+                let mut h = header.clone();
+                h.other_records_mut().shift_remove(HEADER_ORDER);
+                h.other_records_mut().shift_remove(HEADER_SNAPSHOT);
+                w.write_header(&h)
+            }
+            VariantWriterInner::BcfPlain(w) => {
+                let mut h = header.clone();
+                h.other_records_mut().shift_remove(HEADER_ORDER);
+                h.other_records_mut().shift_remove(HEADER_SNAPSHOT);
+                w.write_header(&h)
+            }
         }
     }
 
     pub fn write_record(&mut self, header: &vcf::Header, rec: &RecordBuf) -> io::Result<()> {
-        match self {
-            Self::VcfPlain(w) => w.write_variant_record(header, rec),
-            Self::VcfGz(w) => w.write_variant_record(header, rec),
-            Self::BcfGz(w) => w.write_variant_record(header, rec),
-            Self::BcfPlain(w) => w.write_variant_record(header, rec),
+        if !self.header_written {
+            self.write_header(header)?;
+        }
+        // Empty String values represent htslib's empty FORMAT string in text. The
+        // noodles BCF encoder accepts the equivalent missing value instead.
+        let mut binary_record;
+        let rec = if self.format().is_bcf()
+            && rec.samples().values().any(|row| {
+                row.values()
+                    .iter()
+                    .any(|v| matches!(v, Some(SampleValue::String(s)) if s.is_empty()))
+            }) {
+            binary_record = rec.clone();
+            let (keys, mut rows): (SampleKeys, Vec<Vec<Option<SampleValue>>>) =
+                std::mem::take(binary_record.samples_mut()).into();
+            for row in &mut rows {
+                for value in row {
+                    if matches!(value, Some(SampleValue::String(s)) if s.is_empty()) {
+                        *value = None;
+                    }
+                }
+            }
+            *binary_record.samples_mut() = Samples::new(keys, rows);
+            &binary_record
+        } else {
+            rec
+        };
+        match &mut self.inner {
+            VariantWriterInner::VcfPlain(w) => w
+                .get_mut()
+                .write_all(format_record(header, rec)?.as_bytes()),
+            VariantWriterInner::VcfGz(w) => w
+                .get_mut()
+                .write_all(format_record(header, rec)?.as_bytes()),
+            VariantWriterInner::BcfGz(w) => w.write_variant_record(header, rec),
+            VariantWriterInner::BcfPlain(w) => w.write_variant_record(header, rec),
         }
     }
 
     pub fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::VcfPlain(w) => w.get_mut().flush(),
-            Self::VcfGz(w) => w.get_mut().flush(),
-            Self::BcfGz(w) => w.get_mut().flush(),
-            Self::BcfPlain(w) => w.get_mut().flush(),
+        match &mut self.inner {
+            VariantWriterInner::VcfPlain(w) => w.get_mut().flush(),
+            VariantWriterInner::VcfGz(w) => w.get_mut().flush(),
+            VariantWriterInner::BcfGz(w) => w.get_mut().flush(),
+            VariantWriterInner::BcfPlain(w) => w.get_mut().flush(),
         }
     }
 
-    pub fn finish(self) -> io::Result<()> {
-        match self {
-            Self::VcfPlain(w) => {
+    pub fn finish(mut self) -> io::Result<()> {
+        if !self.header_written {
+            self.write_header(&self.header.clone())?;
+        }
+        match self.inner {
+            VariantWriterInner::VcfPlain(w) => {
                 let mut inner = w.into_inner();
                 inner.flush()
             }
-            Self::VcfGz(w) => {
+            VariantWriterInner::VcfGz(w) => {
                 let bgzf_w = w.into_inner();
                 let mut inner = bgzf_w.finish()?;
                 inner.flush()
             }
-            Self::BcfGz(w) => {
+            VariantWriterInner::BcfGz(w) => {
                 let bgzf_w = w.into_inner();
                 let mut inner = bgzf_w.finish()?;
                 inner.flush()
             }
-            Self::BcfPlain(w) => {
+            VariantWriterInner::BcfPlain(w) => {
                 let mut inner = w.into_inner();
                 inner.flush()
             }
@@ -1682,4 +2087,107 @@ pub fn parse_file_format_str(s: &str) -> io::Result<vcf::header::FileFormat> {
         .parse()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     Ok(vcf::header::FileFormat::new(major, minor))
+}
+
+#[cfg(test)]
+mod vcf_regressions {
+    use super::*;
+
+    fn text_header() -> vcf::Header {
+        parse_header_str(concat!(
+            "##fileformat=VCFv4.2\n",
+            "##source=first\n",
+            "##contig=<ID=chr1>\n",
+            "##INFO=<ID=NOTE,Number=1,Type=String,Description=\"note\">\n",
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"genotype\">\n",
+            "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"depth\">\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n",
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn literal_text_roundtrip_including_trailing_missing_format() {
+        let header = text_header();
+        let line = "chr1\t200\tid%Mün\tR\tM\t50\tPASS\tNOTE=a%3Db50%Mün\tGT:DP\t0|1:.\n";
+        let rec = parse_record_line(&header, line).unwrap();
+        assert_eq!(rec.reference_bases(), "R");
+        assert_eq!(
+            rec.info().get("NOTE"),
+            Some(Some(&InfoValue::String("a%3Db50%Mün".into())))
+        );
+        assert_eq!(format_record(&header, &rec).unwrap(), line);
+    }
+
+    #[test]
+    fn duplicate_headers_and_spaced_attributes_preserve_source_order() {
+        let text = concat!(
+            "##fileformat=VCFv4.2\n##source=before\n",
+            "##INFO=<ID=X, Number=1, Type=Integer, Description=\"first\">\n",
+            "##fileDate=20261219\n",
+            "##INFO=<ID=X,Number=1,Type=String,Description=\"ignored\">\n",
+            "##contig=<ID=c,length=100,assembly=b37,md5=abc>\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        );
+        let h = parse_header_str(text).unwrap();
+        assert_eq!(h.infos()["X"].ty(), InfoType::Integer);
+        let formatted = format_header(&h).unwrap();
+        assert_eq!(formatted.matches("##INFO=").count(), 1);
+        assert!(formatted.find("##source").unwrap() < formatted.find("##INFO").unwrap());
+        assert!(formatted.find("##INFO").unwrap() < formatted.find("##fileDate").unwrap());
+        assert!(formatted.contains("assembly=b37,md5=abc"));
+        assert!(h.filters().contains_key("PASS"));
+        assert!(!formatted.contains(HEADER_ORDER));
+        let mut changed = h;
+        *changed.contigs_mut().get_mut("c").unwrap().length_mut() = Some(200);
+        assert!(format_header(&changed).unwrap().contains("length=200"));
+    }
+
+    #[test]
+    fn mixed_phasing_and_haploid_missing_match_htslib() {
+        let h = text_header();
+        for (gt, expected) in [
+            ("0|1/2", false),
+            ("0|1|2", true),
+            (".", true),
+            ("./.", false),
+        ] {
+            let rec =
+                parse_record_line(&h, &format!("chr1\t1\t.\tA\tG,T\t.\t.\t.\tGT\t{gt}\n")).unwrap();
+            let Some(Some(SampleValue::Genotype(gt))) = sample_get(&rec, 0, "GT") else {
+                panic!("missing GT")
+            };
+            assert_eq!(genotype_is_phased(gt), expected);
+        }
+    }
+
+    struct ForwardOnly(Cursor<Vec<u8>>);
+    impl Read for ForwardOnly {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    impl Seek for ForwardOnly {
+        fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    #[test]
+    fn regular_gzip_and_nonseekable_sniffing() {
+        let text = format_header(&text_header()).unwrap()
+            + "chr1\t1\t.\tR\tM\t.\t.\tNOTE=a%3Db\tGT:DP\t.:.\n";
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(text.as_bytes()).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert_eq!(sniff_variant_format(&compressed), VariantFormat::VcfGz);
+        for bytes in [text.into_bytes(), compressed] {
+            let input = SeekableInput::Custom(Box::new(ForwardOnly(Cursor::new(bytes))));
+            let (mut reader, header, _, _) = VariantReader::open(input, None).unwrap();
+            let mut rec = RecordBuf::default();
+            assert!(reader.read_record(&header, &mut rec).unwrap());
+            assert_eq!(rec.reference_bases(), "R");
+            assert!(!reader.read_record(&header, &mut rec).unwrap());
+        }
+    }
 }

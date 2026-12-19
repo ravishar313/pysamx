@@ -25,7 +25,9 @@ def reference_image() -> str:
     return str(data["image"])
 
 
-def run_in_oracle(script: str, workdir: Path) -> dict[str, Any]:
+def run_in_oracle(
+    script: str, workdir: Path, native_pysam: Path | None = None
+) -> dict[str, Any]:
     """Execute a differential probe script against real pysam inside the pinned Docker image."""
     image = reference_image()
     cmd = [
@@ -47,7 +49,28 @@ def run_in_oracle(script: str, workdir: Path) -> dict[str, Any]:
         "-c",
         script,
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    env = None
+    if native_pysam is not None:
+        env = os.environ.copy()
+        env.update(
+            PYSAMX_TARGET="pysam", PYSAMX_DATA=str(REPO_ROOT / "tests/data/small")
+        )
+        # Docker probes use fixed mount points, including literal /work paths.
+        # Resolve those paths before executing the identical probe natively.
+        script = script.replace("/repo/", REPO_ROOT.as_posix() + "/")
+        script = script.replace("/work/", workdir.as_posix() + "/")
+        cmd = [str(native_pysam), "-c", script]
+        version = subprocess.run(
+            [str(native_pysam), "-c", "import pysam; print(pysam.__version__)"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        if version != "0.24.1":
+            raise RuntimeError(f"Native oracle must be pysam 0.24.1, found {version}")
+    proc = subprocess.run(
+        cmd, cwd=workdir, env=env, capture_output=True, text=True, check=False
+    )
     if proc.returncode != 0:
         raise RuntimeError(
             f"Oracle exited {proc.returncode}:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
@@ -75,7 +98,9 @@ def run_in_pysamx(script: str, workdir: Path) -> dict[str, Any]:
     return json.loads(proc.stdout)
 
 
-def run_diff_file(case_path: Path) -> tuple[bool, str]:
+def run_diff_file(
+    case_path: Path, native_pysam: Path | None = None
+) -> tuple[bool, str]:
     """Run a differential case file exporting `PROBE_SCRIPT` or `run_probe(mod, data_dir, tmpdir)`."""
     source = case_path.read_text(encoding="utf-8")
     runner_snippet = (
@@ -92,12 +117,13 @@ def run_diff_file(case_path: Path) -> tuple[bool, str]:
         "res = run_probe(mod, data_dir, work_dir)\n"
         "print(json.dumps(res, sort_keys=True))\n"
     )
-    with tempfile.TemporaryDirectory(prefix="pysamx_oracle_") as td_oracle, tempfile.TemporaryDirectory(
-        prefix="pysamx_local_"
-    ) as td_local:
+    with (
+        tempfile.TemporaryDirectory(prefix="pysamx_oracle_") as td_oracle,
+        tempfile.TemporaryDirectory(prefix="pysamx_local_") as td_local,
+    ):
         # Ensure Docker user can write into mounted workdir
         os.chmod(td_oracle, 0o777)
-        expected = run_in_oracle(runner_snippet, Path(td_oracle))
+        expected = run_in_oracle(runner_snippet, Path(td_oracle), native_pysam)
         actual = run_in_pysamx(runner_snippet, Path(td_local))
 
     if expected == actual:
@@ -127,7 +153,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     passed = 0
     failed = 0
     for case in cases:
-        ok, msg = run_diff_file(case)
+        ok, msg = run_diff_file(case, args.native_pysam)
         print(msg)
         if ok:
             passed += 1
@@ -137,7 +163,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0 if failed == 0 else 1
 
 
-def cmd_cross_read(_args: argparse.Namespace) -> int:
+def cmd_cross_read(args: argparse.Namespace) -> int:
     """Bidirectional cross-read verification: pysamx-written BAM/SAM/CRAM/BGZ read by Docker pysam 0.24.1 and vice versa."""
     import pysamx
 
@@ -158,7 +184,9 @@ def cmd_cross_read(_args: argparse.Namespace) -> int:
             with (
                 pysamx.AlignmentFile(out_bam, "wb", header=hdr) as wb,
                 pysamx.AlignmentFile(out_sam, "w", header=hdr) as ws,
-                pysamx.AlignmentFile(out_cram, "wc", header=hdr, reference_filename=ref_fa) as wc,
+                pysamx.AlignmentFile(
+                    out_cram, "wc", header=hdr, reference_filename=ref_fa
+                ) as wc,
             ):
                 for idx, read in enumerate(src):
                     r = read.copy()
@@ -176,7 +204,9 @@ def cmd_cross_read(_args: argparse.Namespace) -> int:
                             r.mapping_quality,
                             r.cigarstring,
                             r.query_sequence,
-                            list(r.query_qualities) if r.query_qualities is not None else None,
+                            list(r.query_qualities)
+                            if r.query_qualities is not None
+                            else None,
                             r.get_tag("XI"),
                             r.get_tag("XS"),
                         ]
@@ -224,11 +254,15 @@ print(json.dumps({
     'bgz_data': bgz_data,
 }))
 """
-        oracle_res = run_in_oracle(oracle_script, td_path)
+        oracle_res = run_in_oracle(oracle_script, td_path, args.native_pysam)
         assert oracle_res["bam_match"], "pysam 0.24.1 BAM vs SAM mismatch"
         assert oracle_res["cram_match"], "pysam 0.24.1 CRAM vs BAM mismatch"
-        assert oracle_res["bam_recs"] == records_expected, "pysam 0.24.1 readback != pysamx written"
-        assert oracle_res["bgz_data"] == "line1\nline2\nline3\n", f"BGZ mismatch: {oracle_res['bgz_data']!r}"
+        assert oracle_res["bam_recs"] == records_expected, (
+            "pysam 0.24.1 readback != pysamx written"
+        )
+        assert oracle_res["bgz_data"] == "line1\nline2\nline3\n", (
+            f"BGZ mismatch: {oracle_res['bgz_data']!r}"
+        )
 
         # 3. Read real pysam-written BAM & CRAM back with pysamx
         for fname, mode, kw in [
@@ -247,12 +281,16 @@ print(json.dumps({
                             r.mapping_quality,
                             r.cigarstring,
                             r.query_sequence,
-                            list(r.query_qualities) if r.query_qualities is not None else None,
+                            list(r.query_qualities)
+                            if r.query_qualities is not None
+                            else None,
                             r.get_tag("XI"),
                             r.get_tag("XS"),
                         ]
                     )
-            assert readback == records_expected, f"pysamx readback failed for {fname.name}"
+            assert readback == records_expected, (
+                f"pysamx readback failed for {fname.name}"
+            )
 
         print(
             f"PASS cross-read: {len(records_expected)} records × (BAM, SAM, CRAM) + BGZF "
@@ -270,26 +308,50 @@ def main(argv: list[str] | None = None) -> int:
     p_info = sub.add_parser("oracle-info", help="Print pinned reference pysam version")
     p_info.set_defaults(func=cmd_oracle_info)
 
-    p_run = sub.add_parser("run", help="Run differential parity cases against Docker pysam")
+    p_run = sub.add_parser(
+        "run", help="Run differential parity cases against Docker pysam"
+    )
     p_run.add_argument("pattern", nargs="?", default=None)
+    p_run.add_argument(
+        "--native-pysam",
+        type=Path,
+        help="Python with native pysam==0.24.1 (no Docker).",
+    )
     p_run.set_defaults(func=cmd_run)
 
-    p_xread = sub.add_parser("cross-read", help="Run bidirectional cross-read against Docker pysam")
+    p_xread = sub.add_parser(
+        "cross-read", help="Run bidirectional cross-read against Docker pysam"
+    )
+    p_xread.add_argument(
+        "--native-pysam",
+        type=Path,
+        help="Python with native pysam==0.24.1 (no Docker).",
+    )
     p_xread.set_defaults(func=cmd_cross_read)
 
-    p_bench = sub.add_parser("bench", help="Run head-to-head benchmarks against Docker pysam")
+    p_bench = sub.add_parser(
+        "bench", help="Run head-to-head benchmarks against Docker pysam"
+    )
     bench.add_arguments(p_bench)
     p_bench.set_defaults(func=bench.cmd_bench)
 
-    p_up = sub.add_parser("upstream", help="Run upstream pysam v0.24.1 pytest suite via install_as_pysam()")
+    p_up = sub.add_parser(
+        "upstream",
+        help="Run upstream pysam v0.24.1 pytest suite via install_as_pysam()",
+    )
     upstream.add_arguments(p_up)
     p_up.set_defaults(func=upstream.cmd_upstream)
 
-    p_pchk = sub.add_parser("platform-check", help="Run native platform tests + cross-platform parity digests")
+    p_pchk = sub.add_parser(
+        "platform-check",
+        help="Run native platform tests + cross-platform parity digests",
+    )
     remote.add_platform_check_arguments(p_pchk)
     p_pchk.set_defaults(func=remote.cmd_platform_check)
 
-    p_rem = sub.add_parser("remote", help="Sync tree and run a command on a remote host (e.g. Windows VM)")
+    p_rem = sub.add_parser(
+        "remote", help="Sync tree and run a command on a remote host (e.g. Windows VM)"
+    )
     remote.add_remote_arguments(p_rem)
     p_rem.set_defaults(func=remote.cmd_remote)
 

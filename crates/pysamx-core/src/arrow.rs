@@ -249,9 +249,6 @@ impl Utf8Column {
 
     #[inline]
     fn push_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if let Some(v) = &mut self.validity {
-            v.push(true);
-        }
         let next_len = self.data.len().checked_add(bytes.len()).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "Arrow utf8 buffer overflow")
         })?;
@@ -260,6 +257,9 @@ impl Utf8Column {
                 io::ErrorKind::InvalidData,
                 "Arrow utf8 batch exceeds 2 GiB offset limit; reduce batch_size",
             ));
+        }
+        if let Some(v) = &mut self.validity {
+            v.push(true);
         }
         self.data.extend_from_slice(bytes);
         self.offsets.push(next_len as i32);
@@ -338,6 +338,53 @@ impl ColumnBuilder {
             ArrowColumn::Tlen => Self::Tlen(Vec::with_capacity(cap)),
             ArrowColumn::Seq => Self::Seq(Utf8Column::new(true, cap)),
             ArrowColumn::Qual => Self::Qual(Utf8Column::new(true, cap)),
+        }
+    }
+
+    fn utf8(&self) -> Option<&Utf8Column> {
+        match self {
+            Self::Qname(c)
+            | Self::Rname(c)
+            | Self::Cigar(c)
+            | Self::Rnext(c)
+            | Self::Seq(c)
+            | Self::Qual(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    fn reserve_row(&mut self, bytes: usize) -> io::Result<()> {
+        fn reserve<T>(v: &mut Vec<T>, n: usize) -> io::Result<()> {
+            v.try_reserve(n).map_err(io::Error::other)
+        }
+        fn validity(v: &mut ValidityBuilder) -> io::Result<()> {
+            reserve(&mut v.bytes, 1)
+        }
+        match self {
+            Self::Qname(c)
+            | Self::Rname(c)
+            | Self::Cigar(c)
+            | Self::Rnext(c)
+            | Self::Seq(c)
+            | Self::Qual(c) => {
+                reserve(&mut c.data, bytes)?;
+                reserve(&mut c.offsets, 1)?;
+                if let Some(v) = &mut c.validity {
+                    validity(v)?;
+                }
+                Ok(())
+            }
+            Self::Flag(v) => reserve(v, 1),
+            Self::Tid(v) => reserve(v, 1),
+            Self::Pos(v) | Self::Pnext(v) | Self::Tlen(v) => reserve(v, 1),
+            Self::Mapq(v) => reserve(v, 1),
+            Self::End {
+                validity: v,
+                values,
+            } => {
+                validity(v)?;
+                reserve(values, 1)
+            }
         }
     }
 
@@ -451,6 +498,90 @@ impl RecordBatchBuilder {
     #[inline]
     pub fn is_full(&self) -> bool {
         self.rows >= self.capacity
+            || self
+                .builders
+                .iter()
+                .any(|b| b.utf8().is_some_and(|c| c.data.len() >= 128 * 1024 * 1024))
+    }
+
+    fn row_sizes(
+        &self,
+        qname: &[u8],
+        tid: i32,
+        mtid: i32,
+        seq: usize,
+        cigar: usize,
+        qual: usize,
+    ) -> Vec<usize> {
+        let text_len = |v: &[u8]| String::from_utf8_lossy(v).len();
+        let ref_len = |id: i32| {
+            usize::try_from(id)
+                .ok()
+                .and_then(|i| self.ref_names.get(i))
+                .map_or(0, |n| text_len(n))
+        };
+        self.columns
+            .iter()
+            .map(|c| match c {
+                ArrowColumn::Qname => text_len(qname),
+                ArrowColumn::Rname => ref_len(tid),
+                ArrowColumn::Rnext => ref_len(mtid),
+                ArrowColumn::Seq => seq,
+                ArrowColumn::Cigar => cigar.saturating_mul(11),
+                ArrowColumn::Qual => qual,
+                _ => 0,
+            })
+            .collect()
+    }
+
+    fn exceeds_offsets(&self, sizes: &[usize]) -> bool {
+        self.builders.iter().zip(sizes).any(|(b, n)| {
+            b.utf8().is_some_and(|c| {
+                c.data
+                    .len()
+                    .checked_add(*n)
+                    .is_none_or(|len| len > i32::MAX as usize)
+            })
+        })
+    }
+
+    fn prepare_row(&mut self, sizes: &[usize]) -> io::Result<()> {
+        if self.exceeds_offsets(sizes) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Arrow utf8 offset limit exceeded",
+            ));
+        }
+        for (b, n) in self.builders.iter_mut().zip(sizes) {
+            b.reserve_row(*n)?;
+        }
+        self.scratch
+            .try_reserve(sizes.iter().copied().max().unwrap_or(0))
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    pub fn would_overflow_raw(&self, buf: &[u8]) -> bool {
+        let raw = RawRecord(buf);
+        self.exceeds_offsets(&self.row_sizes(
+            raw.qname(),
+            raw.tid(),
+            raw.mtid(),
+            raw.l_qseq(),
+            usize::from(u16::from_le_bytes([buf[12], buf[13]])),
+            raw.qual().len(),
+        ))
+    }
+
+    pub fn would_overflow_bam(&self, bam: &Bam) -> bool {
+        self.exceeds_offsets(&self.row_sizes(
+            bam.qname(),
+            bam.tid(),
+            bam.mtid(),
+            bam.l_qseq(),
+            bam.cigar.len(),
+            bam.qual().len(),
+        ))
     }
 
     /// Append an undecoded raw BAM record (zero `Bam` allocation).
@@ -478,6 +609,8 @@ impl RecordBatchBuilder {
             .get(seq_start..seq_start + l_qseq.div_ceil(2))
             .unwrap_or(&[]);
 
+        let sizes = self.row_sizes(raw.qname(), tid, mtid, l_qseq, n_cigar, raw.qual().len());
+        self.prepare_row(&sizes)?;
         for builder in &mut self.builders {
             match builder {
                 ColumnBuilder::Qname(c) => c.push_str_lossy(raw.qname())?,
@@ -500,7 +633,7 @@ impl RecordBatchBuilder {
                         let rlen = cigar_rlen(cigar_bytes);
                         if rlen > 0 {
                             validity.push(true);
-                            values.push(pos + rlen);
+                            values.push(pos.saturating_add(rlen));
                         } else {
                             validity.push(false);
                             values.push(0);
@@ -566,6 +699,15 @@ impl RecordBatchBuilder {
         let tlen = bam.isize();
         let l_qseq = bam.l_qseq();
 
+        let sizes = self.row_sizes(
+            bam.qname(),
+            tid,
+            mtid,
+            l_qseq,
+            bam.cigar.len(),
+            bam.qual().len(),
+        );
+        self.prepare_row(&sizes)?;
         for builder in &mut self.builders {
             match builder {
                 ColumnBuilder::Qname(c) => c.push_str_lossy(bam.qname())?,
@@ -588,7 +730,7 @@ impl RecordBatchBuilder {
                         let rlen = bam.rlen();
                         if rlen > 0 {
                             validity.push(true);
-                            values.push(pos + rlen);
+                            values.push(pos.saturating_add(rlen));
                         } else {
                             validity.push(false);
                             values.push(0);
@@ -722,7 +864,7 @@ fn encode_qual_ascii(quals: &[u8], out: &mut Vec<u8>) {
     out.clear();
     out.reserve(quals.len());
     for &q in quals {
-        out.push(q.saturating_add(33));
+        out.push(q.min(93) + 33);
     }
 }
 
@@ -735,7 +877,7 @@ struct SchemaPrivate {
     _children_ptrs: Box<[*mut ArrowSchema]>,
 }
 
-unsafe extern "C" fn release_schema(schema: *mut ArrowSchema) {
+unsafe fn release_schema_impl(schema: *mut ArrowSchema) {
     if schema.is_null() {
         return;
     }
@@ -852,7 +994,7 @@ enum ArrayOwner {
     },
 }
 
-unsafe extern "C" fn release_array(array: *mut ArrowArray) {
+unsafe fn release_array_impl(array: *mut ArrowArray) {
     if array.is_null() {
         return;
     }
@@ -1048,6 +1190,7 @@ struct StreamPrivate {
     columns: Vec<ArrowColumn>,
     producer: Box<dyn BatchProducer>,
     last_error: Option<CString>,
+    panicked: bool,
 }
 
 const ERR_IO: c_int = 5; // POSIX EIO
@@ -1067,10 +1210,7 @@ fn empty_arrow_array() -> ArrowArray {
     }
 }
 
-unsafe extern "C" fn stream_get_schema(
-    stream: *mut ArrowArrayStream,
-    out: *mut ArrowSchema,
-) -> c_int {
+unsafe fn stream_get_schema_impl(stream: *mut ArrowArrayStream, out: *mut ArrowSchema) -> c_int {
     if stream.is_null() || out.is_null() {
         return ERR_IO;
     }
@@ -1086,7 +1226,7 @@ unsafe extern "C" fn stream_get_schema(
     }
 }
 
-unsafe extern "C" fn stream_get_next(stream: *mut ArrowArrayStream, out: *mut ArrowArray) -> c_int {
+unsafe fn stream_get_next_impl(stream: *mut ArrowArrayStream, out: *mut ArrowArray) -> c_int {
     if stream.is_null() || out.is_null() {
         return ERR_IO;
     }
@@ -1097,6 +1237,10 @@ unsafe extern "C" fn stream_get_next(stream: *mut ArrowArrayStream, out: *mut Ar
             return ERR_IO;
         }
         let state = &mut *priv_ptr;
+        if state.panicked {
+            *out = empty_arrow_array();
+            return ERR_IO;
+        }
         state.last_error = None;
         match state.producer.next_batch() {
             Ok(Some(batch)) => {
@@ -1117,7 +1261,7 @@ unsafe extern "C" fn stream_get_next(stream: *mut ArrowArrayStream, out: *mut Ar
     }
 }
 
-unsafe extern "C" fn stream_get_last_error(stream: *mut ArrowArrayStream) -> *const c_char {
+unsafe fn stream_get_last_error_impl(stream: *mut ArrowArrayStream) -> *const c_char {
     if stream.is_null() {
         return ptr::null();
     }
@@ -1126,6 +1270,9 @@ unsafe extern "C" fn stream_get_last_error(stream: *mut ArrowArrayStream) -> *co
         if priv_ptr.is_null() {
             return ptr::null();
         }
+        if (*priv_ptr).panicked {
+            return c"Rust panic in Arrow stream callback".as_ptr();
+        }
         match &(*priv_ptr).last_error {
             Some(c) => c.as_ptr(),
             None => ptr::null(),
@@ -1133,7 +1280,7 @@ unsafe extern "C" fn stream_get_last_error(stream: *mut ArrowArrayStream) -> *co
     }
 }
 
-unsafe extern "C" fn stream_release(stream: *mut ArrowArrayStream) {
+unsafe fn stream_release_impl(stream: *mut ArrowArrayStream) {
     if stream.is_null() {
         return;
     }
@@ -1144,8 +1291,8 @@ unsafe extern "C" fn stream_release(stream: *mut ArrowArrayStream) {
         }
         s.release = None;
         if !s.private_data.is_null() {
-            drop(Box::from_raw(s.private_data as *mut StreamPrivate));
-            s.private_data = ptr::null_mut();
+            let private = std::mem::replace(&mut s.private_data, ptr::null_mut());
+            drop(Box::from_raw(private as *mut StreamPrivate));
         }
     }
 }
@@ -1159,6 +1306,7 @@ pub fn build_arrow_stream(
         columns,
         producer,
         last_error: None,
+        panicked: false,
     });
     ArrowArrayStream {
         get_schema: Some(stream_get_schema),
@@ -1194,6 +1342,75 @@ pub fn schema_format_str(schema: &ArrowSchema) -> Option<&str> {
     }
 }
 
+unsafe extern "C" fn release_schema(schema: *mut ArrowSchema) {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        release_schema_impl(schema)
+    }))
+    .unwrap_or(())
+}
+
+unsafe extern "C" fn release_array(array: *mut ArrowArray) {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        release_array_impl(array)
+    }))
+    .unwrap_or(())
+}
+
+unsafe extern "C" fn stream_release(stream: *mut ArrowArrayStream) {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        stream_release_impl(stream)
+    }))
+    .unwrap_or(())
+}
+
+unsafe extern "C" fn stream_get_schema(
+    stream: *mut ArrowArrayStream,
+    out: *mut ArrowSchema,
+) -> c_int {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        stream_get_schema_impl(stream, out)
+    })) {
+        Ok(code) => code,
+        Err(_) => {
+            unsafe {
+                if !out.is_null() {
+                    *out = std::mem::zeroed();
+                }
+                if !stream.is_null() && !(*stream).private_data.is_null() {
+                    (*((*stream).private_data as *mut StreamPrivate)).panicked = true;
+                }
+            }
+            ERR_IO
+        }
+    }
+}
+
+unsafe extern "C" fn stream_get_next(stream: *mut ArrowArrayStream, out: *mut ArrowArray) -> c_int {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        stream_get_next_impl(stream, out)
+    })) {
+        Ok(code) => code,
+        Err(_) => {
+            unsafe {
+                if !out.is_null() {
+                    *out = empty_arrow_array();
+                }
+                if !stream.is_null() && !(*stream).private_data.is_null() {
+                    (*((*stream).private_data as *mut StreamPrivate)).panicked = true;
+                }
+            }
+            ERR_IO
+        }
+    }
+}
+
+unsafe extern "C" fn stream_get_last_error(stream: *mut ArrowArrayStream) -> *const c_char {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        stream_get_last_error_impl(stream)
+    }))
+    .unwrap_or(c"Rust panic in Arrow stream callback".as_ptr())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1207,6 +1424,65 @@ mod tests {
             } else {
                 Ok(Some(self.0.remove(0)))
             }
+        }
+    }
+
+    #[test]
+    fn qualities_are_printable_utf8() {
+        let mut out = Vec::new();
+        encode_qual_ascii(&(0..=255).collect::<Vec<u8>>(), &mut out);
+        assert!(std::str::from_utf8(&out).is_ok());
+        assert!(out.iter().all(|b| (33..=126).contains(b)));
+        assert_eq!(out[200], b'~');
+    }
+
+    #[test]
+    fn ffi_producer_panic_returns_error_and_releases() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct Panics(Arc<AtomicUsize>);
+        impl BatchProducer for Panics {
+            fn next_batch(&mut self) -> io::Result<Option<ArrowBatch>> {
+                panic!("producer panic")
+            }
+        }
+        impl Drop for Panics {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut stream = build_arrow_stream(
+            vec![ArrowColumn::Qual],
+            Box::new(Panics(Arc::clone(&drops))),
+        );
+        unsafe {
+            let mut out = empty_arrow_array();
+            assert_eq!(stream.get_next.unwrap()(&mut stream, &mut out), ERR_IO);
+            assert!(out.release.is_none());
+            assert!(!stream.get_last_error.unwrap()(&mut stream).is_null());
+            stream.release.unwrap()(&mut stream);
+            assert!(stream.private_data.is_null());
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn offset_check_does_not_mutate_columns() {
+        let mut builder =
+            RecordBatchBuilder::new(vec![ArrowColumn::Flag, ArrowColumn::Qual], vec![], 4);
+        let before = builder.len();
+        assert!(builder.prepare_row(&[0, i32::MAX as usize + 1]).is_err());
+        assert_eq!(builder.len(), before);
+        match &builder.builders[0] {
+            ColumnBuilder::Flag(v) => assert!(v.is_empty()),
+            _ => unreachable!(),
+        }
+        match &builder.builders[1] {
+            ColumnBuilder::Qual(c) => assert_eq!(c.offsets, [0]),
+            _ => unreachable!(),
         }
     }
 

@@ -35,8 +35,10 @@ rsync -a --delete \
   --exclude=/fuzz/runs \
   --filter=':- .gitignore' \
   ./ "$HOST:$DIR/"
+GIT_SHA=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+GIT_DIRTY=$(test -n "$(git status --porcelain 2>/dev/null)" && echo 1 || echo 0)
 set +e
-ssh -o BatchMode=yes "$HOST" ". $E/env.sh && export CARGO_TARGET_DIR=$PE/target/$KEY UV_PROJECT_ENVIRONMENT=$PE/venv/$KEY VIRTUAL_ENV=$PE/venv/$KEY && export PATH=\$VIRTUAL_ENV/bin:\$PATH && cd $DIR && { $*; }"
+ssh -o BatchMode=yes "$HOST" ". $E/env.sh && export CARGO_TARGET_DIR=$PE/target/$KEY UV_PROJECT_ENVIRONMENT=$PE/venv/$KEY VIRTUAL_ENV=$PE/venv/$KEY PYSAMX_GIT_SHA=$GIT_SHA PYSAMX_GIT_DIRTY=$GIT_DIRTY && export PATH=\$VIRTUAL_ENV/bin:\$PATH && cd $DIR && { $*; }"
 rc=$?
 set -e
 if [ -z "${PYSAMX_KEY:-}" ]; then

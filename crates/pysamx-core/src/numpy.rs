@@ -18,14 +18,17 @@ pub struct U32Matrix {
 
 impl U32Matrix {
     pub fn zeros(rows: usize, cols: usize) -> Self {
+        Self::try_zeros(rows, cols).expect("U32Matrix allocation failed")
+    }
+
+    pub fn try_zeros(rows: usize, cols: usize) -> io::Result<Self> {
         let total = rows
             .checked_mul(cols)
-            .expect("U32Matrix dimensions overflow usize");
-        Self {
-            data: vec![0u32; total],
-            rows,
-            cols,
-        }
+            .ok_or_else(|| io::Error::other("U32Matrix dimensions overflow"))?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(total).map_err(io::Error::other)?;
+        data.resize(total, 0);
+        Ok(Self { data, rows, cols })
     }
 
     #[inline]
@@ -119,15 +122,24 @@ pub struct CoverageAccumulator {
 
 impl CoverageAccumulator {
     pub fn new(beg: i64, end: i64, quality_threshold: u8, flag_filter: u16) -> Self {
+        Self::try_new(beg, end, quality_threshold, flag_filter).expect("matrix allocation failed")
+    }
+
+    pub fn try_new(
+        beg: i64,
+        end: i64,
+        quality_threshold: u8,
+        flag_filter: u16,
+    ) -> io::Result<Self> {
         let win_len = (end - beg).max(0) as usize;
-        Self {
+        Ok(Self {
             beg,
             end,
             win_len,
             quality_threshold,
             flag_filter,
-            matrix: U32Matrix::zeros(4, win_len),
-        }
+            matrix: U32Matrix::try_zeros(4, win_len)?,
+        })
     }
 
     /// Accumulate directly from an undecoded raw BAM record (zero heap allocation).
@@ -247,16 +259,27 @@ impl PileupMatrixAccumulator {
         min_mapping_quality: u8,
         flag_filter: u16,
     ) -> Self {
+        Self::try_new(beg, end, min_base_quality, min_mapping_quality, flag_filter)
+            .expect("matrix allocation failed")
+    }
+
+    pub fn try_new(
+        beg: i64,
+        end: i64,
+        min_base_quality: u8,
+        min_mapping_quality: u8,
+        flag_filter: u16,
+    ) -> io::Result<Self> {
         let win_len = (end - beg).max(0) as usize;
-        Self {
+        Ok(Self {
             beg,
             end,
             win_len,
             min_base_quality,
             min_mapping_quality,
             flag_filter,
-            matrix: U32Matrix::zeros(6, win_len),
-        }
+            matrix: U32Matrix::try_zeros(6, win_len)?,
+        })
     }
 
     /// Accumulate directly from an undecoded raw BAM record without constructing pileup columns.

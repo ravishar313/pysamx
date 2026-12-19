@@ -309,31 +309,27 @@ pub(crate) fn format_aux_sam(tag: &[u8; 2], v: &[u8]) -> PyResult<String> {
     Ok(s)
 }
 
-/// Format an `f32` close to htslib's `%g` formatting (no trailing zeros).
+/// Format a float with C `%g`'s six significant digits and signed exponent.
 fn format_sam_float(v: f32) -> String {
-    if v == 0.0 {
-        return if v.is_sign_negative() {
-            "-0".to_string()
-        } else {
-            "0".to_string()
-        };
-    }
-    let abs = v.abs();
     if !v.is_finite() {
-        return format!("{v}");
+        return v.to_string().to_lowercase();
     }
-    let raw = if (1e-4..1e6).contains(&abs) {
-        format!("{v:.6}")
+    if v == 0.0 {
+        return if v.is_sign_negative() { "-0" } else { "0" }.into();
+    }
+    let scientific = format!("{v:.5e}");
+    let (mantissa, exponent) = scientific.split_once('e').expect("scientific float");
+    let exponent: i32 = exponent.parse().expect("float exponent");
+    if !(-4..6).contains(&exponent) {
+        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+        format!("{mantissa}e{exponent:+03}")
     } else {
-        format!("{v:.5e}")
-    };
-    if let Some((mant, exp)) = raw.split_once('e') {
-        let m = mant.trim_end_matches('0').trim_end_matches('.');
-        format!("{m}e{exp}")
-    } else if raw.contains('.') {
-        raw.trim_end_matches('0').trim_end_matches('.').to_string()
-    } else {
-        raw
+        let raw = format!("{v:.precision$}", precision = (5 - exponent) as usize);
+        if raw.contains('.') {
+            raw.trim_end_matches('0').trim_end_matches('.').into()
+        } else {
+            raw
+        }
     }
 }
 
@@ -700,6 +696,9 @@ pub(crate) fn get_tags(py: Python<'_>, bam: &Bam, with_value_type: bool) -> PyRe
 }
 
 pub(crate) fn set_tags(py: Python<'_>, bam: &mut Bam, tags: &Bound<'_, PyAny>) -> PyResult<()> {
+    let mut staged = bam.clone();
+    let target = bam;
+    let bam = &mut staged;
     // Clear existing aux bytes first, matching pysam's `set_tags`.
     let aux_len = bam.aux().len();
     if aux_len > 0 {
@@ -707,6 +706,7 @@ pub(crate) fn set_tags(py: Python<'_>, bam: &mut Bam, tags: &Bound<'_, PyAny>) -
         bam.data.truncate(new_len);
     }
     if tags.is_none() {
+        *target = staged;
         return Ok(());
     }
     for entry in tags.try_iter()? {
@@ -732,6 +732,7 @@ pub(crate) fn set_tags(py: Python<'_>, bam: &mut Bam, tags: &Bound<'_, PyAny>) -
         };
         set_tag(py, bam, &tag, &val, vt.as_deref(), false)?;
     }
+    *target = staged;
     Ok(())
 }
 

@@ -16,17 +16,15 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import textwrap
 import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LOCK_PATH = REPO_ROOT / "reference" / "lock.json"
 PYSAM_VERSION = "0.24.1"
-PYSAM_TARBALL_URL = (
-    f"https://github.com/pysam-developers/pysam/archive/refs/tags/v{PYSAM_VERSION}.tar.gz"
-)
+PYSAM_TARBALL_URL = f"https://github.com/pysam-developers/pysam/archive/refs/tags/v{PYSAM_VERSION}.tar.gz"
 DEFAULT_SHARED_CACHE = Path(f"/data/shared/pysamx-env/upstream-pysam-{PYSAM_VERSION}")
 
 
@@ -74,7 +72,10 @@ def _safe_extract_stripped(tar: tarfile.TarFile, dest: Path) -> None:
             if link_target.is_absolute():
                 continue
             resolved_link = (target.parent / link_target).resolve()
-            if dest_resolved not in resolved_link.parents and resolved_link != dest_resolved:
+            if (
+                dest_resolved not in resolved_link.parents
+                and resolved_link != dest_resolved
+            ):
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             if target.exists() or target.is_symlink():
@@ -94,7 +95,9 @@ def ensure_upstream_source(cache_dir: Path, skip_download: bool = False) -> Path
         )
 
     cache_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(prefix="pysam_v0241_", suffix=".tar.gz", delete=False) as tf:
+    with tempfile.NamedTemporaryFile(
+        prefix="pysam_v0241_", suffix=".tar.gz", delete=False
+    ) as tf:
         tmp_tar = Path(tf.name)
     try:
         print(f"Downloading {PYSAM_TARBALL_URL} ...", flush=True)
@@ -117,20 +120,35 @@ def build_upstream_test_data(cache_dir: Path) -> dict[str, Any]:
 
     image = reference_image()
     tests_dir = cache_dir / "tests"
-    data_subdirs = [d for d in ("pysam_data", "tabix_data", "cbcf_data") if (tests_dir / d / "Makefile").is_file()]
+    data_subdirs = [
+        d
+        for d in ("pysam_data", "tabix_data", "cbcf_data")
+        if (tests_dir / d / "Makefile").is_file()
+    ]
     if not data_subdirs:
         return {"status": "skipped", "reason": "no upstream data Makefiles found"}
 
     # Check whether the oracle image can actually run `make` (and optionally `gcc`).
     probe = subprocess.run(
-        ["docker", "run", "--rm", image, "sh", "-c", "command -v make && command -v samtools || true"],
+        [
+            "docker",
+            "run",
+            "--rm",
+            image,
+            "sh",
+            "-c",
+            "command -v make && command -v samtools || true",
+        ],
         capture_output=True,
         text=True,
         check=False,
         timeout=30,
     )
     if probe.returncode != 0 or "make" not in probe.stdout:
-        return {"status": "skipped", "reason": "make not present in pysamx-reference image"}
+        return {
+            "status": "skipped",
+            "reason": "make not present in pysamx-reference image",
+        }
 
     results: dict[str, str] = {}
     for sub in data_subdirs:
@@ -148,7 +166,9 @@ def build_upstream_test_data(cache_dir: Path) -> dict[str, Any]:
             "-k",
         ]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=120)
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, check=False, timeout=120
+            )
             results[sub] = "ok" if proc.returncode == 0 else "partial_or_skipped"
         except subprocess.TimeoutExpired:
             results[sub] = "timeout"
@@ -164,7 +184,10 @@ def _parse_pytest_counts(output: str) -> dict[str, int]:
         stripped = line.strip("= ").strip()
         if not stripped:
             continue
-        if any(tok in stripped for tok in (" passed", " failed", " error", " skipped", "no tests ran")):
+        if any(
+            tok in stripped
+            for tok in (" passed", " failed", " error", " skipped", "no tests ran")
+        ):
             for key, pat in (
                 ("passed", r"(\d+)\s+passed"),
                 ("failed", r"(\d+)\s+failed"),
@@ -179,53 +202,126 @@ def _parse_pytest_counts(output: str) -> dict[str, int]:
     return counts
 
 
-def _run_single_test_file(test_file: Path, tests_dir: Path, timeout_s: int) -> dict[str, Any]:
-    """Run one upstream pytest file in an isolated subprocess with pysamx shimmed as pysam."""
-    wrapper = textwrap.dedent(
-        f"""
-        import os, sys
-        import pysamx
-        pysamx.install_as_pysam()
-        sys.path.insert(0, {str(tests_dir)!r})
-        os.chdir({str(tests_dir)!r})
-        import pytest
-        raise SystemExit(pytest.main(["-q", "--tb=no", "--no-header", "-o", "addopts=", {str(test_file)!r}]))
-        """
-    )
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-c", wrapper],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout_s,
+def _junit_failures(path: Path) -> dict[str, list[str]]:
+    result: dict[str, list[str]] = {
+        "failed_tests": [],
+        "error_tests": [],
+        "collection_errors": [],
+    }
+    if not path.is_file():
+        return result
+    for case in ET.parse(path).iter("testcase"):
+        classname, name = case.get("classname", ""), case.get("name", "")
+        # Pytest's legacy JUnit format includes the source path and class name.
+        file = case.get("file") or classname.split(".")[0] + ".py"
+        classes = classname.split(".")[1:]
+        prop = case.find("./properties/property[@name='nodeid']")
+        nodeid = (
+            prop.get("value", name)
+            if prop is not None
+            else "::".join([file, *classes, name])
         )
-        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        counts = _parse_pytest_counts(combined)
-        status = "pass" if proc.returncode == 0 else ("skip" if proc.returncode == 5 else "fail")
-        if proc.returncode < 0:
-            status = f"signal({-proc.returncode})"
-        return {
+        if case.find("failure") is not None:
+            result["failed_tests"].append(nodeid)
+        error = case.find("error")
+        if error is not None:
+            collection = "collection" in error.get("message", "").lower()
+            if collection:
+                nodeid = file if classname else name
+                if not nodeid.endswith(".py"):
+                    # Collection JUnit names are dotted module paths, e.g.
+                    # tests.samtools_test; pytest node IDs use source paths.
+                    nodeid = nodeid.replace(".", "/") + ".py"
+            result["collection_errors" if collection else "error_tests"].append(nodeid)
+    return result
+
+
+def _run_single_test_file(
+    test_file: Path,
+    tests_dir: Path,
+    timeout_s: int,
+    audit_blocked: bool = False,
+) -> dict[str, Any]:
+    """Keep the strict run intact; optional stubs only unblock a separate audit."""
+    with tempfile.TemporaryDirectory(prefix="pysamx_upstream_") as td:
+        junit = Path(td) / "junit.xml"
+        blockers = ""
+        if audit_blocked:
+            blockers = """
+import types
+import pysam
+class _UnsupportedVCF:
+    # VariantFile tests inherit a legacy VCF fixture; permit fixture lifetime
+    # without pretending that any legacy parsing operation is supported.
+    def __init__(self, *args, **kwargs):
+        pass
+    def close(self):
+        pass
+    def __getattr__(self, name):
+        raise NotImplementedError("Legacy pysam.VCF is unsupported (audit stub)")
+pysam.VCF = _UnsupportedVCF
+bcftools = types.ModuleType("pysam.bcftools")
+def _unsupported(*args, **kwargs):
+    raise NotImplementedError("bcftools is unsupported (audit stub)")
+bcftools.__getattr__ = lambda name: _unsupported
+pysam.bcftools = bcftools
+sys.modules["pysam.bcftools"] = bcftools
+"""
+        audit_args = (
+            ["-k", "TestVCFFromVariantFile_"]
+            if audit_blocked and test_file.name != "samtools_test.py"
+            else []
+        )
+        wrapper = (
+            "import os, sys, pysamx\npysamx.install_as_pysam()\n"
+            + blockers
+            + f"\nsys.path.insert(0, {str(tests_dir)!r})\nos.chdir({str(tests_dir)!r})\n"
+            + "import pytest\n"
+            + "class CaptureNodes:\n"
+            + "    def pytest_collection_modifyitems(self, items):\n"
+            + "        for item in items: item.user_properties.append(('nodeid', item.nodeid))\n"
+            + f"raise SystemExit(pytest.main(['-q', '--tb=short', '--no-header', '-o', 'addopts=', '-o', 'junit_family=legacy', '--junitxml={junit}', {str(test_file)!r}, *{audit_args!r}], plugins=[CaptureNodes()]))\n"
+        )
+        result: dict[str, Any] = {
             "file": test_file.name,
-            "status": status,
-            "returncode": proc.returncode,
-            **counts,
+            "audit_blocked": audit_blocked,
         }
-    except subprocess.TimeoutExpired:
-        return {
-            "file": test_file.name,
-            "status": "timeout",
-            "returncode": -1,
-            "passed": 0,
-            "failed": 0,
-            "errors": 1,
-            "skipped": 0,
-        }
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", wrapper],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout_s,
+            )
+            combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            result.update(_parse_pytest_counts(combined))
+            result.update(
+                status="pass"
+                if proc.returncode == 0
+                else ("skip" if proc.returncode == 5 else "fail"),
+                returncode=proc.returncode,
+                output=combined,
+            )
+        except subprocess.TimeoutExpired as exc:
+            result.update(
+                status="timeout",
+                returncode=-1,
+                passed=0,
+                failed=0,
+                errors=1,
+                skipped=0,
+                output=str(exc),
+            )
+        result.update(_junit_failures(junit))
+        return result
 
 
 def _print_summary_table(results: list[dict[str, Any]]) -> None:
     print("\n" + "=" * 78)
-    print(f"{'Test File':<36} {'Status':<10} {'Pass':>6} {'Fail':>6} {'Err':>6} {'Skip':>6}")
+    print(
+        f"{'Test File':<36} {'Status':<10} {'Pass':>6} {'Fail':>6} {'Err':>6} {'Skip':>6}"
+    )
     print("-" * 78)
     tot_p = tot_f = tot_e = tot_s = 0
     for r in results:
@@ -243,6 +339,11 @@ def _print_summary_table(results: list[dict[str, Any]]) -> None:
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--audit-blocked",
+        action="store_true",
+        help="Separately audit files with legacy VCF/bcftools import blockers stubbed.",
+    )
     parser.add_argument(
         "--cache-dir",
         type=Path,
@@ -307,7 +408,10 @@ def run_upstream(args: argparse.Namespace) -> int:
         print(f"No matching upstream test files in {tests_dir}", file=sys.stderr)
         return 1
 
-    print(f"Running {len(test_files)} upstream pysam {PYSAM_VERSION} test files ...", flush=True)
+    print(
+        f"Running {len(test_files)} upstream pysam {PYSAM_VERSION} test files ...",
+        flush=True,
+    )
     results: list[dict[str, Any]] = []
     for tf in test_files:
         res = _run_single_test_file(tf, tests_dir, args.timeout)
@@ -318,6 +422,18 @@ def run_upstream(args: argparse.Namespace) -> int:
         )
         results.append(res)
 
+    audit_results = []
+    if args.audit_blocked:
+        for tf in test_files:
+            if (
+                tf.name == "samtools_test.py"
+                or "TestVCFFromVariantFile_" in tf.read_text(encoding="utf-8")
+            ):
+                audit_results.append(
+                    _run_single_test_file(
+                        tf, tests_dir, args.timeout, audit_blocked=True
+                    )
+                )
     _print_summary_table(results)
 
     if args.json_out:
@@ -326,6 +442,7 @@ def run_upstream(args: argparse.Namespace) -> int:
             "pysam_version": PYSAM_VERSION,
             "cache_dir": str(cache_dir),
             "results": results,
+            "audit_blocked_results": audit_results,
             "totals": {
                 "passed": sum(r["passed"] for r in results),
                 "failed": sum(r["failed"] for r in results),
@@ -337,7 +454,10 @@ def run_upstream(args: argparse.Namespace) -> int:
         print(f"Wrote {args.json_out}")
 
     # Return 0 if every executed file passed or cleanly skipped (no tests collected).
-    any_fail = any(r["failed"] > 0 or r["errors"] > 0 or r["status"] not in ("pass", "skip") for r in results)
+    any_fail = any(
+        r["failed"] > 0 or r["errors"] > 0 or r["status"] not in ("pass", "skip")
+        for r in results
+    )
     return 1 if any_fail else 0
 
 

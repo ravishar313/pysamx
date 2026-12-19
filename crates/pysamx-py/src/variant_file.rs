@@ -4,10 +4,12 @@
 //! guard mutable state behind `Mutex`, and raise `ValueError("I/O operation on closed file")`
 //! on closed handles instead of panicking.
 
-use std::collections::VecDeque;
+use pyo3::sync::MutexExt;
+use pyo3::{PyTraverseError, PyVisit};
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use noodles::vcf;
@@ -26,15 +28,15 @@ use pyo3::types::{PyAny, PyAnyMethods, PyBool, PyBytes, PyDict, PyInt, PyList, P
 
 use pysamx_core::io_bridge::SeekableInput;
 use pysamx_core::vcf::{
-    VariantFormat, VariantIndex, VariantReader, VariantWriter, build_genotype, default_header,
-    format_header, format_number_repr, format_record, format_type_str, format_value_is_single,
-    genotype_is_phased, header_add_format, header_add_line, header_add_meta, header_add_sample,
-    header_ensure_contig, header_meta_lines, header_version, info_number_is_format_only,
-    info_number_repr, info_type_str, info_value_is_single, parse_header_str, parse_mode,
-    parse_position, parse_region_str, query_indexed_file, record_alleles_variant_types,
-    record_overlaps, record_pos, record_start, record_stop, remove_info_key, sample_get,
-    sample_set, set_record_alts, set_record_filters, set_record_id, set_record_stop, subset_header,
-    subset_record_samples, sync_string_maps,
+    IndexedVariantQuery, VariantFormat, VariantIndex, VariantReader, VariantWriter, build_genotype,
+    default_header, format_header, format_number_repr, format_record, format_type_str,
+    format_value_is_single, genotype_is_phased, header_add_format, header_add_line,
+    header_add_meta, header_add_sample, header_ensure_contig, header_meta_lines, header_version,
+    info_number_is_format_only, info_number_repr, info_type_str, info_value_is_single,
+    parse_header_str, parse_mode, parse_position, parse_region_str, query_indexed_file,
+    record_alleles_variant_types, record_pos, record_start, record_stop, remember_header_line,
+    remove_info_key, sample_get, sample_set, set_record_alts, set_record_filters, set_record_id,
+    set_record_stop, subset_header, subset_record_samples, sync_string_maps,
 };
 
 use crate::shared::io_err;
@@ -48,7 +50,12 @@ fn closed_err() -> PyErr {
 
 #[inline]
 fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    Python::attach(|py| m.lock_py_attached(py).unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Release Python while Rust performs blocking I/O. File-like callbacks attach as needed.
+fn io_detached<T: Send>(f: impl FnOnce() -> io::Result<T> + Send) -> PyResult<T> {
+    Python::attach(|py| py.detach(f)).map_err(io_err)
 }
 
 // ---------------------------------------------------------------------------
@@ -56,11 +63,22 @@ fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 // ---------------------------------------------------------------------------
 
 struct PyFileReader {
-    obj: Py<PyAny>,
+    obj: Arc<Py<PyAny>>,
+    pending: Vec<u8>,
+    offset: usize,
 }
 
 impl io::Read for PyFileReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.offset < self.pending.len() {
+            let n = buf.len().min(self.pending.len() - self.offset);
+            buf[..n].copy_from_slice(&self.pending[self.offset..self.offset + n]);
+            self.offset += n;
+            return Ok(n);
+        }
         Python::attach(|py| {
             let res = self
                 .obj
@@ -79,6 +97,8 @@ impl io::Read for PyFileReader {
             };
             let n = data.len().min(buf.len());
             buf[..n].copy_from_slice(&data[..n]);
+            self.pending = data;
+            self.offset = n;
             Ok(n)
         })
     }
@@ -88,7 +108,7 @@ impl Seek for PyFileReader {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let (offset, whence): (i64, i32) = match pos {
             SeekFrom::Start(n) => (n as i64, 0),
-            SeekFrom::Current(n) => (n, 1),
+            SeekFrom::Current(n) => (n - (self.pending.len() - self.offset) as i64, 1),
             SeekFrom::End(n) => (n, 2),
         };
         Python::attach(|py| {
@@ -106,13 +126,15 @@ impl Seek for PyFileReader {
                     "negative seek position",
                 ));
             }
+            self.pending.clear();
+            self.offset = 0;
             Ok(new_pos as u64)
         })
     }
 }
 
 struct PyFileWriter {
-    obj: Py<PyAny>,
+    obj: Arc<Py<PyAny>>,
 }
 
 impl Write for PyFileWriter {
@@ -225,10 +247,11 @@ fn info_value_to_py(
             }
         }
         InfoValue::String(s) => {
-            if single {
+            let values: Vec<&str> = s.split(',').collect();
+            if single && values.len() == 1 {
                 Ok(PyString::new(py, s).into_any().unbind())
             } else {
-                Ok(PyTuple::new(py, [s.as_str()])?.into_any().unbind())
+                Ok(PyTuple::new(py, values)?.into_any().unbind())
             }
         }
         InfoValue::Array(arr) => match arr {
@@ -421,7 +444,11 @@ fn sample_value_to_py(
     header: &vcf::Header,
     key: &str,
     val: Option<&SampleValue>,
+    n_alleles: usize,
 ) -> PyResult<Py<PyAny>> {
+    if key == "GT" && matches!(val, Some(SampleValue::String(_))) {
+        return Ok(PyTuple::empty(py).into_any().unbind());
+    }
     let single = format_value_is_single(header, key).unwrap_or(true);
     let Some(v) = val else {
         // In pysam/htslib, omitted/missing array FORMAT fields return `(None,)`,
@@ -437,8 +464,10 @@ fn sample_value_to_py(
                 .as_ref()
                 .iter()
                 .map(|a| match a.position() {
-                    Some(idx) => Ok::<_, PyErr>(idx.into_pyobject(py)?.into_any().unbind()),
-                    None => Ok(py.None()),
+                    Some(idx) if idx < n_alleles => {
+                        Ok::<_, PyErr>(idx.into_pyobject(py)?.into_any().unbind())
+                    }
+                    _ => Ok(py.None()),
                 })
                 .collect::<PyResult<_>>()?;
             Ok(PyTuple::new(py, elems)?.into_any().unbind())
@@ -470,10 +499,11 @@ fn sample_value_to_py(
             if s.is_empty() || s == "." {
                 return Ok(py.None());
             }
-            if single {
+            let values: Vec<&str> = s.split(',').collect();
+            if single && values.len() == 1 {
                 Ok(PyString::new(py, s).into_any().unbind())
             } else {
-                Ok(PyTuple::new(py, [s.as_str()])?.into_any().unbind())
+                Ok(PyTuple::new(py, values)?.into_any().unbind())
             }
         }
         SampleValue::Array(arr) => match arr {
@@ -558,7 +588,18 @@ fn py_to_sample_value(
     existing_phased: bool,
 ) -> PyResult<Option<SampleValue>> {
     if obj.is_none() {
-        return Ok(None);
+        return Ok(
+            if header
+                .formats()
+                .get(key)
+                .is_some_and(|m| m.ty() == FormatType::String)
+                && key != "GT"
+            {
+                Some(SampleValue::String(String::new()))
+            } else {
+                None
+            },
+        );
     }
     if key == "GT" {
         if let Ok(s) = obj.extract::<String>() {
@@ -705,7 +746,7 @@ fn build_new_record(
     samples: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyVariantRecord> {
     let mut rec = RecordBuf::default();
-    let header_guard = lock_unpoison(&header_arc);
+    let header_guard = lock_unpoison(&header_arc).clone();
     if let Some(c) = contig {
         *rec.reference_sequence_name_mut() = c.to_owned();
     } else if let Some(first) = header_guard.contigs().keys().next() {
@@ -759,6 +800,7 @@ fn build_new_record(
         }
     }
     let n_samples = header_guard.sample_names().len();
+    *rec.samples_mut() = Samples::new(Default::default(), vec![Vec::new(); n_samples]);
     if let Some(s_obj) = samples {
         let items: Vec<Bound<'_, PyAny>> = s_obj.try_iter()?.collect::<PyResult<_>>()?;
         for (idx, item) in items.into_iter().enumerate() {
@@ -774,7 +816,9 @@ fn build_new_record(
         // Initialize empty sample rows matching header sample count.
         *rec.samples_mut() = Samples::new(Default::default(), vec![Vec::new(); n_samples]);
     }
-    drop(header_guard);
+    if rec.info().get("END").is_some() {
+        ensure_end_header(&mut lock_unpoison(&header_arc))?;
+    }
 
     Ok(PyVariantRecord {
         inner: Arc::new(Mutex::new(RecordInner {
@@ -782,6 +826,55 @@ fn build_new_record(
             record: rec,
         })),
     })
+}
+
+fn ensure_end_header(h: &mut vcf::Header) -> PyResult<()> {
+    if !h.infos().contains_key("END") {
+        header_add_line(h, "##INFO=<ID=END,Number=1,Type=Integer,Description=\"End position of the variant described in this record\">").map_err(io_err)?;
+    }
+    Ok(())
+}
+
+fn register_record_fields(h: &mut vcf::Header, rec: &RecordBuf) {
+    use vcf::header::record::value::{Map, map};
+    if !h.contigs().contains_key(rec.reference_sequence_name()) {
+        header_ensure_contig(h, rec.reference_sequence_name());
+        remember_header_line(
+            h,
+            format!("##contig=<ID={}>", rec.reference_sequence_name()),
+        );
+    }
+    for (key, _) in rec.info().as_ref().iter() {
+        if !h.infos().contains_key(key) {
+            h.infos_mut().insert(
+                key.clone(),
+                Map::<map::Info>::new(map::info::Number::Count(1), InfoType::String, "Dummy"),
+            );
+            remember_header_line(
+                h,
+                format!("##INFO=<ID={key},Number=1,Type=String,Description=\"Dummy\">"),
+            );
+        }
+    }
+    for key in rec.samples().keys().as_ref().iter() {
+        if !h.formats().contains_key(key) {
+            h.formats_mut().insert(
+                key.clone(),
+                Map::<map::Format>::new(map::format::Number::Count(1), FormatType::String, "Dummy"),
+            );
+            remember_header_line(
+                h,
+                format!("##FORMAT=<ID={key},Number=1,Type=String,Description=\"Dummy\">"),
+            );
+        }
+    }
+    for key in rec.filters().as_ref() {
+        if !h.filters().contains_key(key) {
+            h.filters_mut()
+                .insert(key.clone(), Map::<map::Filter>::new("Dummy"));
+            remember_header_line(h, format!("##FILTER=<ID={key},Description=\"Dummy\">"));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -892,8 +985,14 @@ impl PyVariantHeaderContigs {
     }
 
     fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<PyVariantHeaderContig> {
+        let name = key.extract::<String>().ok();
+        let index = if name.is_none() {
+            key.extract::<isize>().ok()
+        } else {
+            None
+        };
         let h = lock_unpoison(&self.header);
-        if let Ok(name) = key.extract::<String>() {
+        if let Some(name) = name {
             if let Some((idx, k, map)) = h.contigs().get_full(&name) {
                 return Ok(PyVariantHeaderContig {
                     name: k.clone(),
@@ -903,7 +1002,7 @@ impl PyVariantHeaderContigs {
             }
             return Err(PyKeyError::new_err(format!("contig {name:?} not found")));
         }
-        if let Ok(mut idx) = key.extract::<isize>() {
+        if let Some(mut idx) = index {
             let len = h.contigs().len() as isize;
             if idx < 0 {
                 idx += len;
@@ -1439,7 +1538,7 @@ impl PyVariantHeaderRecord {
     }
 }
 
-#[pyclass(name = "VariantHeader", module = "pysamx")]
+#[pyclass(subclass, name = "VariantHeader", module = "pysamx")]
 #[derive(Clone)]
 pub struct PyVariantHeader {
     pub(crate) inner: Arc<Mutex<vcf::Header>>,
@@ -1824,11 +1923,12 @@ impl PyVariantRecordInfo {
     }
 
     fn __setitem__(&self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut guard = lock_unpoison(&self.inner);
-        let converted = {
-            let h = lock_unpoison(&guard.header);
-            py_to_info_value(&h, key, value)?
+        let h = {
+            let guard = lock_unpoison(&self.inner);
+            lock_unpoison(&guard.header).clone()
         };
+        let converted = py_to_info_value(&h, key, value)?;
+        let mut guard = lock_unpoison(&self.inner);
         match converted {
             Some(v) => {
                 guard.record.info_mut().insert(key.to_owned(), Some(v));
@@ -1950,13 +2050,16 @@ impl PyVariantRecordSample {
         let Some(sample) = guard.record.samples().get_index(self.sample_idx) else {
             return Ok(Vec::new());
         };
+        let n_alleles = 1 + guard.record.alternate_bases().as_ref().len();
         let vals = sample.values();
         sample
             .keys()
             .as_ref()
             .iter()
             .enumerate()
-            .map(|(i, k)| sample_value_to_py(py, &h, k, vals.get(i).and_then(|o| o.as_ref())))
+            .map(|(i, k)| {
+                sample_value_to_py(py, &h, k, vals.get(i).and_then(|o| o.as_ref()), n_alleles)
+            })
             .collect()
     }
 
@@ -1966,6 +2069,7 @@ impl PyVariantRecordSample {
         let Some(sample) = guard.record.samples().get_index(self.sample_idx) else {
             return Ok(Vec::new());
         };
+        let n_alleles = 1 + guard.record.alternate_bases().as_ref().len();
         let vals = sample.values();
         sample
             .keys()
@@ -1975,7 +2079,7 @@ impl PyVariantRecordSample {
             .map(|(i, k)| {
                 Ok((
                     k.clone(),
-                    sample_value_to_py(py, &h, k, vals.get(i).and_then(|o| o.as_ref()))?,
+                    sample_value_to_py(py, &h, k, vals.get(i).and_then(|o| o.as_ref()), n_alleles)?,
                 ))
             })
             .collect()
@@ -2018,8 +2122,9 @@ impl PyVariantRecordSample {
     fn get(&self, py: Python<'_>, key: &str, default: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
         let guard = lock_unpoison(&self.inner);
         let h = lock_unpoison(&guard.header);
+        let n_alleles = 1 + guard.record.alternate_bases().as_ref().len();
         match sample_get(&guard.record, self.sample_idx, key) {
-            Some(v) => sample_value_to_py(py, &h, key, v),
+            Some(v) => sample_value_to_py(py, &h, key, v, n_alleles),
             None => Ok(default.unwrap_or_else(|| py.None())),
         }
     }
@@ -2091,83 +2196,45 @@ impl PyVariantRecordSample {
 
     #[setter]
     fn set_alleles(&self, value: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        let mut values = Vec::new();
+        if let Some(value) = value.filter(|v| !v.is_none()) {
+            for item in value.try_iter()? {
+                let item = item?;
+                if item.is_instance_of::<PyInt>() && !item.is_instance_of::<PyBool>() {
+                    return Err(PyValueError::new_err(
+                        "Use .allele_indices to set integer allele indices",
+                    ));
+                }
+                values.push(if item.is_none() {
+                    None
+                } else {
+                    Some(item.extract::<String>()?)
+                });
+            }
+        }
+        if values.len() == 1 && values[0].is_none() {
+            values.clear();
+        }
         let mut guard = lock_unpoison(&self.inner);
-        let existing_phased = match sample_get(&guard.record, self.sample_idx, "GT") {
+        let n_samples = lock_unpoison(&guard.header).sample_names().len();
+        let phased = match sample_get(&guard.record, self.sample_idx, "GT") {
             Some(Some(SampleValue::Genotype(gt))) => genotype_is_phased(gt),
             _ => false,
         };
-        let n_samples = lock_unpoison(&guard.header).sample_names().len();
-        let Some(val) = value else {
-            let empty_gt = build_genotype(&[], false);
-            sample_set(
-                &mut guard.record,
-                n_samples,
-                self.sample_idx,
-                "GT",
-                Some(SampleValue::Genotype(empty_gt)),
-            );
-            return Ok(());
-        };
-        if val.is_none() {
-            let empty_gt = build_genotype(&[], false);
-            sample_set(
-                &mut guard.record,
-                n_samples,
-                self.sample_idx,
-                "GT",
-                Some(SampleValue::Genotype(empty_gt)),
-            );
-            return Ok(());
+        let mut indices = Vec::new();
+        for value in values {
+            indices.push(match value {
+                None => None,
+                Some(s) if s == guard.record.reference_bases() => Some(0),
+                Some(s) => Some(guard.record.alternate_bases().as_ref().iter().position(|a| a.as_deref() == Some(&s)).ok_or_else(|| PyValueError::new_err("One or more of the supplied sample alleles are not defined as alleles of the corresponding VariantRecord. First set the .alleles of this record to define the alleles"))? + 1),
+            });
         }
-        let items: Vec<Bound<'_, PyAny>> = val.try_iter()?.collect::<PyResult<_>>()?;
-        if items.is_empty() || (items.len() == 1 && items[0].is_none()) {
-            let empty_gt = build_genotype(&[], false);
-            sample_set(
-                &mut guard.record,
-                n_samples,
-                self.sample_idx,
-                "GT",
-                Some(SampleValue::Genotype(empty_gt)),
-            );
-            return Ok(());
-        }
-        if items
-            .iter()
-            .any(|x| x.is_instance_of::<PyInt>() && !x.is_instance_of::<PyBool>())
-        {
-            return Err(PyValueError::new_err(
-                "Use .allele_indices to set integer allele indices",
-            ));
-        }
-        let mut indices = Vec::with_capacity(items.len());
-        {
-            let ref_base = guard.record.reference_bases();
-            let alts = guard.record.alternate_bases().as_ref();
-            for item in &items {
-                if item.is_none() {
-                    indices.push(None);
-                    continue;
-                }
-                let s: String = item.extract()?;
-                if s == ref_base {
-                    indices.push(Some(0));
-                } else if let Some(pos) = alts.iter().position(|a| a.as_deref() == Some(s.as_str()))
-                {
-                    indices.push(Some(pos + 1));
-                } else {
-                    return Err(PyValueError::new_err(
-                        "One or more of the supplied sample alleles are not defined as alleles of the corresponding VariantRecord. First set the .alleles of this record to define the alleles",
-                    ));
-                }
-            }
-        }
-        let gt = build_genotype(&indices, existing_phased);
         sample_set(
             &mut guard.record,
             n_samples,
             self.sample_idx,
             "GT",
-            Some(SampleValue::Genotype(gt)),
+            Some(SampleValue::Genotype(build_genotype(&indices, phased))),
         );
         Ok(())
     }
@@ -2175,8 +2242,9 @@ impl PyVariantRecordSample {
     fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
         let guard = lock_unpoison(&self.inner);
         let h = lock_unpoison(&guard.header);
+        let n_alleles = 1 + guard.record.alternate_bases().as_ref().len();
         match sample_get(&guard.record, self.sample_idx, key) {
-            Some(v) => sample_value_to_py(py, &h, key, v),
+            Some(v) => sample_value_to_py(py, &h, key, v, n_alleles),
             None => Err(PyKeyError::new_err(format!(
                 "FORMAT field {key:?} not found"
             ))),
@@ -2184,18 +2252,18 @@ impl PyVariantRecordSample {
     }
 
     fn __setitem__(&self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let (h, existing_phased) = {
+            let guard = lock_unpoison(&self.inner);
+            let phased = match sample_get(&guard.record, self.sample_idx, "GT") {
+                Some(Some(SampleValue::Genotype(gt))) => genotype_is_phased(gt),
+                _ => false,
+            };
+            let h = lock_unpoison(&guard.header).clone();
+            (h, phased)
+        };
+        let n_samples = h.sample_names().len();
+        let converted = py_to_sample_value(&h, key, value, existing_phased)?;
         let mut guard = lock_unpoison(&self.inner);
-        let existing_phased = match sample_get(&guard.record, self.sample_idx, "GT") {
-            Some(Some(SampleValue::Genotype(gt))) => genotype_is_phased(gt),
-            _ => false,
-        };
-        let (converted, n_samples) = {
-            let h = lock_unpoison(&guard.header);
-            (
-                py_to_sample_value(&h, key, value, existing_phased)?,
-                h.sample_names().len(),
-            )
-        };
         sample_set(
             &mut guard.record,
             n_samples,
@@ -2246,7 +2314,11 @@ impl PyVariantRecordSamples {
     fn keys(&self) -> Vec<String> {
         let guard = lock_unpoison(&self.inner);
         let h = lock_unpoison(&guard.header);
-        h.sample_names().iter().cloned().collect()
+        h.sample_names()
+            .iter()
+            .take(guard.record.samples().values().count())
+            .cloned()
+            .collect()
     }
 
     fn values(&self) -> Vec<PyVariantRecordSample> {
@@ -2254,6 +2326,7 @@ impl PyVariantRecordSamples {
         let h = lock_unpoison(&guard.header);
         h.sample_names()
             .iter()
+            .take(guard.record.samples().values().count())
             .enumerate()
             .map(|(idx, name)| PyVariantRecordSample {
                 inner: Arc::clone(&self.inner),
@@ -2268,6 +2341,7 @@ impl PyVariantRecordSamples {
         let h = lock_unpoison(&guard.header);
         h.sample_names()
             .iter()
+            .take(guard.record.samples().values().count())
             .enumerate()
             .map(|(idx, name)| {
                 (
@@ -2284,16 +2358,25 @@ impl PyVariantRecordSamples {
 
     fn __len__(&self) -> usize {
         let guard = lock_unpoison(&self.inner);
-        lock_unpoison(&guard.header).sample_names().len()
+        guard.record.samples().values().count()
     }
 
     fn __contains__(&self, key: &Bound<'_, PyAny>) -> bool {
+        let name = key.extract::<String>().ok();
+        let index = if name.is_none() {
+            key.extract::<isize>().ok()
+        } else {
+            None
+        };
         let guard = lock_unpoison(&self.inner);
         let h = lock_unpoison(&guard.header);
-        if let Ok(name) = key.extract::<String>() {
-            h.sample_names().contains(name.as_str())
-        } else if let Ok(idx) = key.extract::<isize>() {
-            let len = h.sample_names().len() as isize;
+        let n = guard.record.samples().values().count();
+        if let Some(name) = name {
+            h.sample_names()
+                .get_index_of(name.as_str())
+                .is_some_and(|i| i < n)
+        } else if let Some(idx) = index {
+            let len = n as isize;
             idx >= -len && idx < len
         } else {
             false
@@ -2301,10 +2384,21 @@ impl PyVariantRecordSamples {
     }
 
     fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<PyVariantRecordSample> {
+        let name = key.extract::<String>().ok();
+        let index = if name.is_none() {
+            key.extract::<isize>().ok()
+        } else {
+            None
+        };
         let guard = lock_unpoison(&self.inner);
         let h = lock_unpoison(&guard.header);
-        if let Ok(name) = key.extract::<String>() {
-            if let Some(idx) = h.sample_names().get_index_of(name.as_str()) {
+        let n = guard.record.samples().values().count();
+        if let Some(name) = name {
+            if let Some(idx) = h
+                .sample_names()
+                .get_index_of(name.as_str())
+                .filter(|&i| i < n)
+            {
                 return Ok(PyVariantRecordSample {
                     inner: Arc::clone(&self.inner),
                     sample_idx: idx,
@@ -2313,8 +2407,8 @@ impl PyVariantRecordSamples {
             }
             return Err(PyKeyError::new_err(format!("sample {name:?} not found")));
         }
-        if let Ok(mut idx) = key.extract::<isize>() {
-            let len = h.sample_names().len() as isize;
+        if let Some(mut idx) = index {
+            let len = n as isize;
             if idx < 0 {
                 idx += len;
             }
@@ -2357,7 +2451,7 @@ impl PyVariantRecordSamples {
     }
 }
 
-#[pyclass(name = "VariantRecord", module = "pysamx")]
+#[pyclass(subclass, name = "VariantRecord", module = "pysamx")]
 #[derive(Clone)]
 pub struct PyVariantRecord {
     pub(crate) inner: Arc<Mutex<RecordInner>>,
@@ -2459,8 +2553,13 @@ impl PyVariantRecord {
     }
 
     #[setter]
-    fn set_stop(&self, stop: i64) {
-        set_record_stop(&mut lock_unpoison(&self.inner).record, stop);
+    fn set_stop(&self, stop: i64) -> PyResult<()> {
+        let mut guard = lock_unpoison(&self.inner);
+        set_record_stop(&mut guard.record, stop);
+        if guard.record.info().get("END").is_some() {
+            ensure_end_header(&mut lock_unpoison(&guard.header))?;
+        }
+        Ok(())
     }
 
     #[getter]
@@ -2641,9 +2740,7 @@ impl PyVariantRecord {
 
     fn copy(&self) -> Self {
         let guard = lock_unpoison(&self.inner);
-        let h_clone = lock_unpoison(&guard.header).clone();
-        let r_clone = guard.record.clone();
-        Self::from_parts(Arc::new(Mutex::new(h_clone)), r_clone)
+        Self::from_parts(Arc::clone(&guard.header), guard.record.clone())
     }
 
     fn __copy__(&self) -> Self {
@@ -2720,7 +2817,11 @@ struct VariantFileState {
 
 #[pyclass(name = "VariantFileIterator", module = "pysamx")]
 pub struct PyVariantFileIterator {
-    state: Mutex<Option<VecDeque<PyVariantRecord>>>,
+    owner: Option<Py<PyVariantFile>>,
+    query: Mutex<Option<IndexedVariantQuery>>,
+    indexed: bool,
+    header: Arc<Mutex<vcf::Header>>,
+    subset: Option<Vec<usize>>,
 }
 
 #[pymethods]
@@ -2728,13 +2829,41 @@ impl PyVariantFileIterator {
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
-
-    fn __next__(&self) -> PyResult<Option<PyVariantRecord>> {
-        let mut guard = lock_unpoison(&self.state);
-        let Some(q) = guard.as_mut() else {
+    fn __next__(&self, py: Python<'_>) -> PyResult<Option<PyVariantRecord>> {
+        let Some(owner) = &self.owner else {
             return Ok(None);
         };
-        Ok(q.pop_front())
+        let file = owner.bind(py).borrow();
+        if file.closed() {
+            return Err(closed_err());
+        }
+        if !self.indexed {
+            return file.__next__();
+        }
+        let mut query = lock_unpoison(&self.query);
+        let Some(query) = query.as_mut() else {
+            return Ok(None);
+        };
+        let Some(mut rec) = io_detached(|| query.next().transpose())? else {
+            return Ok(None);
+        };
+        register_record_fields(&mut lock_unpoison(&self.header), &rec);
+        if let Some(keep) = &self.subset {
+            subset_record_samples(&mut rec, keep);
+        }
+        Ok(Some(PyVariantRecord::from_parts(
+            Arc::clone(&self.header),
+            rec,
+        )))
+    }
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Some(owner) = &self.owner {
+            visit.call(owner)?;
+        }
+        Ok(())
+    }
+    fn __clear__(&mut self) {
+        self.owner = None;
     }
 }
 
@@ -2831,8 +2960,10 @@ impl PyVariantIndex {
     }
 }
 
-#[pyclass(name = "VariantFile", module = "pysamx")]
+#[pyclass(subclass, name = "VariantFile", module = "pysamx")]
 pub struct PyVariantFile {
+    closed: AtomicBool,
+    io_object: Option<Arc<Py<PyAny>>>,
     state: Mutex<Option<VariantFileState>>,
     /// Saved read metadata for properties after close? Wait: `closed`/`is_open` work without state.
     last_filename: Option<PathBuf>,
@@ -2878,6 +3009,12 @@ impl PyVariantFile {
             && !filename.hasattr("__fspath__")?
             && (filename.hasattr("read")? || filename.hasattr("write")?);
 
+        let io_object = if is_file_like {
+            Some(Arc::new(filename.clone().unbind()))
+        } else {
+            None
+        };
+
         if parsed.is_write {
             let fmt = parsed.format.unwrap_or(VariantFormat::Vcf);
             let hdr_raw = match header {
@@ -2885,19 +3022,24 @@ impl PyVariantFile {
                 None => default_header(),
             };
             let (sink, path_opt): (Box<dyn Write + Send>, Option<PathBuf>) = if is_file_like {
-                let obj = filename.clone().unbind();
+                let obj = Arc::clone(io_object.as_ref().unwrap());
                 (Box::new(PyFileWriter { obj }), None)
             } else {
                 let p = extract_path(filename)?;
-                let f = File::create(&p).map_err(io_err)?;
-                (Box::new(f), Some(p))
+                let sink: Box<dyn Write + Send> = if p.as_os_str() == "-" {
+                    Box::new(std::io::stdout())
+                } else {
+                    Box::new(File::create(&p).map_err(io_err)?)
+                };
+                (sink, Some(p))
             };
             let is_dash = path_opt.as_deref().and_then(|p| p.to_str()) == Some("-");
             let (writer, synced_hdr) =
-                VariantWriter::open(sink, fmt, parsed.compression_level, &hdr_raw)
-                    .map_err(io_err)?;
+                io_detached(|| VariantWriter::open(sink, fmt, parsed.compression_level, &hdr_raw))?;
             let header_arc = Arc::new(Mutex::new(synced_hdr));
             return Ok(Self {
+                closed: AtomicBool::new(false),
+                io_object,
                 last_filename: path_opt.clone(),
                 last_format: fmt,
                 is_stream: is_file_like || is_dash,
@@ -2913,17 +3055,30 @@ impl PyVariantFile {
 
         // Read mode
         let (input, path_opt): (SeekableInput, Option<PathBuf>) = if is_file_like {
-            let obj = filename.clone().unbind();
-            (SeekableInput::Custom(Box::new(PyFileReader { obj })), None)
+            let obj = Arc::clone(io_object.as_ref().unwrap());
+            (
+                SeekableInput::Custom(Box::new(PyFileReader {
+                    obj,
+                    pending: Vec::new(),
+                    offset: 0,
+                })),
+                None,
+            )
         } else {
             let p = extract_path(filename)?;
-            let f = File::open(&p).map_err(io_err)?;
-            (SeekableInput::File(f), Some(p))
+            let input = if p.as_os_str() == "-" {
+                SeekableInput::Stream(samx_core::io::open_stream("/dev/stdin").map_err(io_err)?)
+            } else if p.to_str().is_some_and(samx_core::remote::is_url) {
+                SeekableInput::Stream(io_detached(|| samx_core::io::open_stream(&p))?)
+            } else {
+                SeekableInput::File(File::open(&p).map_err(io_err)?)
+            };
+            (input, Some(p))
         };
         let is_dash = path_opt.as_deref().and_then(|p| p.to_str()) == Some("-");
 
         let (reader, mut hdr, fmt, data_start) =
-            VariantReader::open(input, parsed.format).map_err(io_err)?;
+            io_detached(|| VariantReader::open(input, parsed.format))?;
         let raw_header = hdr.clone();
 
         let explicit_idx = match index_filename {
@@ -2960,6 +3115,8 @@ impl PyVariantFile {
 
         let header_arc = Arc::new(Mutex::new(hdr));
         Ok(Self {
+            closed: AtomicBool::new(false),
+            io_object,
             last_filename: path_opt.clone(),
             last_format: fmt,
             is_stream: is_file_like || is_dash,
@@ -2982,6 +3139,22 @@ impl PyVariantFile {
         })
     }
 
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Some(obj) = &self.io_object {
+            visit.call(obj.as_ref())?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        self.state
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.io_object = None;
+    }
+
     #[getter]
     fn filename(&self, py: Python<'_>) -> Option<Py<PyBytes>> {
         self.last_filename.as_ref().map(|p| path_to_pybytes(py, p))
@@ -2996,12 +3169,12 @@ impl PyVariantFile {
 
     #[getter]
     fn is_open(&self) -> bool {
-        lock_unpoison(&self.state).is_some()
+        !self.closed.load(Ordering::Acquire)
     }
 
     #[getter]
     fn closed(&self) -> bool {
-        lock_unpoison(&self.state).is_none()
+        self.closed.load(Ordering::Acquire)
     }
 
     #[getter]
@@ -3075,24 +3248,17 @@ impl PyVariantFile {
     ) -> PyResult<PyVariantRecord> {
         let guard = lock_unpoison(&self.state);
         let st = guard.as_ref().ok_or_else(closed_err)?;
+        let header = Arc::clone(&st.header);
+        drop(guard);
         build_new_record(
-            Arc::clone(&st.header),
-            contig,
-            start,
-            stop,
-            alleles,
-            id,
-            qual,
-            filter,
-            info,
-            samples,
+            header, contig, start, stop, alleles, id, qual, filter, info, samples,
         )
     }
 
     #[pyo3(signature = (contig=None, start=None, stop=None, region=None, reopen=false, end=None, reference=None))]
     #[allow(clippy::too_many_arguments)]
     fn fetch(
-        &self,
+        slf: PyRef<'_, Self>,
         contig: Option<&str>,
         start: Option<i64>,
         stop: Option<i64>,
@@ -3102,111 +3268,72 @@ impl PyVariantFile {
         reference: Option<&str>,
     ) -> PyResult<PyVariantFileIterator> {
         let _ = reopen;
-        let stop_eff = stop.or(end);
-        let contig_eff = contig.or(reference);
-
-        let mut guard = lock_unpoison(&self.state);
+        let mut guard = lock_unpoison(&slf.state);
         let st = guard.as_mut().ok_or_else(closed_err)?;
-        let header_arc = Arc::clone(&st.header);
-        let fmt = st.format;
-        let file_path = st.filename.clone();
-
-        let (reader, raw_hdr_snap, index, fetched_any, subset_indices, drop_samples) =
-            match &mut st.handle {
-                IoHandle::Reader {
-                    reader,
-                    raw_header,
-                    index,
-                    fetched_any,
-                    subset_indices,
-                    drop_samples,
-                    ..
-                } => (
-                    reader,
-                    raw_header.clone(),
-                    index,
-                    fetched_any,
-                    subset_indices.clone(),
-                    *drop_samples,
-                ),
-                IoHandle::Writer { .. } => {
-                    return Err(PyValueError::new_err(
-                        "fetch() called on VariantFile opened for writing",
-                    ));
-                }
-            };
-
-        let (q_contig, q_start, q_stop) = if let Some(reg_str) = region {
-            let (c, s, e) = parse_region_str(reg_str).map_err(io_err)?;
-            (Some(c), s, e)
-        } else {
-            (contig_eff.map(ToOwned::to_owned), start, stop_eff)
-        };
-
-        *fetched_any = true;
-        let mut records_out: VecDeque<PyVariantRecord> = VecDeque::new();
-
-        if let Some(c) = q_contig {
-            if let (Some(dp), Some(idx)) = (file_path.as_deref(), index.as_ref()) {
-                let raw = query_indexed_file(dp, fmt, &raw_hdr_snap, idx, &c, q_start, q_stop)
-                    .map_err(io_err)?;
-                for mut rec in raw {
-                    if let Some(ref keep) = subset_indices {
-                        subset_record_samples(&mut rec, keep);
-                    } else if drop_samples {
-                        subset_record_samples(&mut rec, &[]);
-                    }
-                    records_out
-                        .push_back(PyVariantRecord::from_parts(Arc::clone(&header_arc), rec));
-                }
-            } else if index.is_none() {
-                return Err(PyValueError::new_err(
-                    "fetch called on variantfile without index",
-                ));
+        let header = Arc::clone(&st.header);
+        let (contig, start, stop) = if let Some(region) = region {
+            if lock_unpoison(&header).contigs().contains_key(region) {
+                (Some(region.to_owned()), None, None)
             } else {
-                // Fallback linear scan if no filesystem path (e.g. BytesIO)
-                let qs = q_start.unwrap_or(0).max(0);
-                let mut rec = RecordBuf::default();
-                while reader
-                    .read_record(&raw_hdr_snap, &mut rec)
-                    .map_err(io_err)?
-                {
-                    if record_overlaps(&rec, &c, qs, q_stop) {
-                        let mut out_rec = rec.clone();
-                        if let Some(ref keep) = subset_indices {
-                            subset_record_samples(&mut out_rec, keep);
-                        } else if drop_samples {
-                            subset_record_samples(&mut out_rec, &[]);
-                        }
-                        records_out.push_back(PyVariantRecord::from_parts(
-                            Arc::clone(&header_arc),
-                            out_rec,
-                        ));
-                    }
-                }
+                let (c, s, e) = parse_region_str(region).map_err(io_err)?;
+                (Some(c), s, e)
             }
         } else {
-            // Sequential scan from current cursor.
-            let mut rec = RecordBuf::default();
-            while reader
-                .read_record(&raw_hdr_snap, &mut rec)
-                .map_err(io_err)?
-            {
-                let mut out_rec = rec.clone();
-                if let Some(ref keep) = subset_indices {
-                    subset_record_samples(&mut out_rec, keep);
-                } else if drop_samples {
-                    subset_record_samples(&mut out_rec, &[]);
-                }
-                records_out.push_back(PyVariantRecord::from_parts(
-                    Arc::clone(&header_arc),
-                    out_rec,
-                ));
-            }
+            (contig.or(reference).map(str::to_owned), start, stop.or(end))
+        };
+        if start.is_some_and(|s| s < 0) {
+            return Err(PyValueError::new_err("start out of range"));
         }
-
+        if stop.is_some_and(|e| e < start.unwrap_or(0)) {
+            return Err(PyValueError::new_err("stop out of range"));
+        }
+        let IoHandle::Reader {
+            reader,
+            raw_header,
+            data_start,
+            index,
+            fetched_any,
+            subset_indices,
+            drop_samples,
+            ..
+        } = &mut st.handle
+        else {
+            return Err(PyValueError::new_err(
+                "fetch() called on VariantFile opened for writing",
+            ));
+        };
+        let query = if let Some(contig) = contig {
+            if !lock_unpoison(&header).contigs().contains_key(&contig) {
+                return Err(PyValueError::new_err(format!("invalid contig `{contig}`")));
+            }
+            let index = index.as_ref().ok_or_else(|| {
+                PyValueError::new_err("fetch called on variantfile without index")
+            })?;
+            let path = st
+                .filename
+                .as_deref()
+                .ok_or_else(|| PyValueError::new_err("indexed fetch requires a path"))?;
+            Some(io_detached(|| {
+                query_indexed_file(path, st.format, raw_header, index, &contig, start, stop)
+            })?)
+        } else {
+            io_detached(|| reader.seek(*data_start))?;
+            None
+        };
+        *fetched_any = true;
+        let subset = if *drop_samples {
+            Some(Vec::new())
+        } else {
+            subset_indices.clone()
+        };
+        let indexed = query.is_some();
+        drop(guard);
         Ok(PyVariantFileIterator {
-            state: Mutex::new(Some(records_out)),
+            owner: Some(slf.into()),
+            query: Mutex::new(query),
+            indexed,
+            header,
+            subset,
         })
     }
 
@@ -3218,16 +3345,22 @@ impl PyVariantFile {
                 "write() called on VariantFile opened for reading",
             ));
         };
-        let hdr = lock_unpoison(&st.header);
-        let rec_guard = lock_unpoison(&record.inner);
-        writer.write_record(&hdr, &rec_guard.record).map_err(io_err)
+        let rec = lock_unpoison(&record.inner).record.clone();
+        let mut hdr = lock_unpoison(&st.header).clone();
+        if rec.samples().values().count() != hdr.sample_names().len() {
+            return Err(PyValueError::new_err(
+                "Invalid VariantRecord. Number of samples does not match header",
+            ));
+        }
+        sync_string_maps(&mut hdr).map_err(io_err)?;
+        io_detached(|| writer.write_record(&hdr, &rec))
     }
 
     fn tell(&self) -> PyResult<u64> {
         let mut guard = lock_unpoison(&self.state);
         let st = guard.as_mut().ok_or_else(closed_err)?;
         match &mut st.handle {
-            IoHandle::Reader { reader, .. } => reader.tell().map_err(io_err),
+            IoHandle::Reader { reader, .. } => io_detached(|| reader.tell()),
             IoHandle::Writer { .. } => Err(PyValueError::new_err(
                 "tell() is not supported in write mode",
             )),
@@ -3238,7 +3371,7 @@ impl PyVariantFile {
         let mut guard = lock_unpoison(&self.state);
         let st = guard.as_mut().ok_or_else(closed_err)?;
         match &mut st.handle {
-            IoHandle::Reader { reader, .. } => reader.seek(pos).map_err(io_err),
+            IoHandle::Reader { reader, .. } => io_detached(|| reader.seek(pos)),
             IoHandle::Writer { .. } => Err(PyValueError::new_err(
                 "seek() is not supported in write mode",
             )),
@@ -3251,7 +3384,7 @@ impl PyVariantFile {
         match &mut st.handle {
             IoHandle::Reader {
                 reader, data_start, ..
-            } => reader.seek(*data_start).map_err(io_err),
+            } => io_detached(|| reader.seek(*data_start)),
             IoHandle::Writer { .. } => Err(PyValueError::new_err(
                 "reset() is not supported in write mode",
             )),
@@ -3262,23 +3395,24 @@ impl PyVariantFile {
         let mut guard = lock_unpoison(&self.state);
         let st = guard.as_mut().ok_or_else(closed_err)?;
         if let IoHandle::Writer { writer } = &mut st.handle {
-            writer.flush().map_err(io_err)?;
+            io_detached(|| writer.flush())?;
         }
         Ok(())
     }
 
     fn close(&self) -> PyResult<()> {
         let taken = lock_unpoison(&self.state).take();
+        self.closed.store(true, Ordering::Release);
         if let Some(st) = taken
             && let IoHandle::Writer { writer } = st.handle
         {
-            writer.finish().map_err(io_err)?;
+            io_detached(|| writer.finish())?;
         }
         Ok(())
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
-        if lock_unpoison(&slf.state).is_none() {
+        if slf.closed.load(Ordering::Acquire) {
             return Err(closed_err());
         }
         Ok(slf)
@@ -3296,7 +3430,7 @@ impl PyVariantFile {
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
-        if lock_unpoison(&slf.state).is_none() {
+        if slf.closed.load(Ordering::Acquire) {
             return Err(closed_err());
         }
         Ok(slf)
@@ -3321,7 +3455,8 @@ impl PyVariantFile {
         };
         *fetched_any = true;
         let mut rec = RecordBuf::default();
-        if reader.read_record(raw_header, &mut rec).map_err(io_err)? {
+        if io_detached(|| reader.read_record(raw_header, &mut rec))? {
+            register_record_fields(&mut lock_unpoison(&header_arc), &rec);
             if let Some(keep) = subset_indices {
                 subset_record_samples(&mut rec, keep);
             } else if *drop_samples {
@@ -3356,12 +3491,12 @@ impl PyVariantFile {
 
     #[getter]
     fn is_read(&self) -> bool {
-        lock_unpoison(&self.state).is_some() && !self.is_write
+        !self.closed.load(Ordering::Acquire) && !self.is_write
     }
 
     #[getter]
     fn is_write(&self) -> bool {
-        lock_unpoison(&self.state).is_some() && self.is_write
+        !self.closed.load(Ordering::Acquire) && self.is_write
     }
 
     #[getter]

@@ -169,6 +169,7 @@ pub fn bam_to_disk_bytes(bam: &Bam) -> Vec<u8> {
             reg2bin(bam.pos(), bam.endpos())
         };
         out[10..12].copy_from_slice(&bin.to_le_bytes());
+        out[12..14].copy_from_slice(&(bam.cigar.len() as u16).to_le_bytes());
         return out;
     }
     let rebuilt = build_bam(
@@ -235,10 +236,27 @@ pub fn record_buf_to_bam(header: &Header, rec: &RecordBuf) -> io::Result<Bam> {
             "encoded BAM record shorter than block_size",
         ));
     }
-    let raw = encoded.split_off(4);
+    let mut raw = encoded.split_off(4);
+    if rec.reference_sequence_id().is_none() {
+        let flags = u16::from_le_bytes([raw[14], raw[15]]) | 4;
+        raw[14..16].copy_from_slice(&flags.to_le_bytes());
+    }
     let mut b = Bam::default();
     b.load(raw)?;
     Ok(b)
+}
+
+/// htslib discards RNAME for a SAM record with POS=0 and marks it unmapped.
+/// Keep this normalization at the SAM parse boundary: BAM can retain a placed
+/// unmapped record's reference id even when its position is absent.
+pub(crate) fn sam_record_buf_to_bam(header: &Header, rec: &RecordBuf) -> io::Result<Bam> {
+    let mut bam = record_buf_to_bam(header, rec)?;
+    if rec.alignment_start().is_none() {
+        bam.data[..4].copy_from_slice(&(-1i32).to_le_bytes());
+        let flags = bam.flag() | 4;
+        bam.data[14..16].copy_from_slice(&flags.to_le_bytes());
+    }
+    Ok(bam)
 }
 
 /// Convert a `Bam` into a `noodles::sam::alignment::RecordBuf` (for CRAM/SAM writers).

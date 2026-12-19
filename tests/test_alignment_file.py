@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import array
 import io
+from collections import Counter
 from pathlib import Path
 
 import pytest
-
 from pysamx._pysamx import AlignedSegment, AlignmentFile, AlignmentHeader
 
 DATA_DIR = Path(__file__).resolve().parent / "data" / "small"
@@ -191,14 +191,18 @@ def test_head_count_and_count_coverage() -> None:
         assert sum(sum(arr) for arr in cov_q) <= sum(sum(arr) for arr in cov)
 
 
-def test_find_introns() -> None:
-    with AlignmentFile(SORTED_BAM, "rb") as af:
+def test_find_introns(tmp_path: Path) -> None:
+    path = tmp_path / "spliced.sam"
+    path.write_text(
+        "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n"
+        "a\t0\tchr1\t11\t60\t5M10N5M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\n"
+        "b\t0\tchr1\t11\t60\t5M10N5M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\n"
+        "c\t0\tchr1\t51\t60\t3M7N7M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\n"
+    )
+    with AlignmentFile(path, "r") as af:
         introns = af.find_introns(af.fetch(until_eof=True))
-        assert isinstance(introns, dict)
-        assert all(
-            isinstance(k, tuple) and len(k) == 2 and isinstance(v, int) and v > 0
-            for k, v in introns.items()
-        )
+    assert isinstance(introns, dict)
+    assert introns == Counter({(15, 25): 2, (53, 60): 1})
 
 
 def test_tell_seek_and_reset_bam_and_sam() -> None:
@@ -207,22 +211,69 @@ def test_tell_seek_and_reset_bam_and_sam() -> None:
         first = next(af)
         after_first = af.tell()
         assert after_first > start_pos
-        _ = next(af)
+        second = next(af)
         af.seek(after_first)
         second_again = next(af)
         assert af.tell() > after_first
         af.reset()
         assert af.tell() == start_pos
         first_again = next(af)
-        assert first is not None and first_again is not None and second_again is not None
+        assert (second_again.query_name, second_again.reference_start) == (
+            second.query_name,
+            second.reference_start,
+        )
+        assert (first_again.query_name, first_again.reference_start) == (
+            first.query_name,
+            first.reference_start,
+        )
 
     with AlignmentFile(MIX_SAM, "r") as sf:
         start_pos = sf.tell()
-        _ = next(sf)
+        first_sam = next(sf)
+        after_first = sf.tell()
+        second_sam = next(sf)
+        sf.seek(after_first)
+        recovered = next(sf)
+        assert (recovered.query_name, recovered.reference_start) == (
+            second_sam.query_name,
+            second_sam.reference_start,
+        )
         assert sf.tell() > start_pos
         sf.reset()
         assert sf.tell() == start_pos
-        assert len(list(sf)) == 11
+        recovered_first = next(sf)
+        assert (recovered_first.query_name, recovered_first.reference_start) == (
+            first_sam.query_name,
+            first_sam.reference_start,
+        )
+        assert len(list(sf)) == 10
+
+
+def _record_content(read, canonical_cigar=False):
+    cigar = read.cigartuples
+    if canonical_cigar and cigar:
+        # CRAM losslessly coalesces adjacent operations of the same type.
+        merged = []
+        for op, length in cigar:
+            if merged and merged[-1][0] == op:
+                merged[-1] = (op, merged[-1][1] + length)
+            else:
+                merged.append((op, length))
+        cigar = merged
+    return (
+        read.query_name,
+        read.flag,
+        read.reference_id,
+        read.reference_start,
+        read.mapping_quality,
+        cigar,
+        read.next_reference_id,
+        read.next_reference_start,
+        read.template_length,
+        read.query_sequence,
+        list(read.query_qualities) if read.query_qualities is not None else None,
+        sorted(read.get_tags()),
+    )
 
 
 def test_bam_sam_cram_write_roundtrip(tmp_path: Path) -> None:
@@ -239,7 +290,9 @@ def test_bam_sam_cram_write_roundtrip(tmp_path: Path) -> None:
                 assert written > 0
         with AlignmentFile(out_path, "rb") as check:
             assert check.references == ("ref1", "ref2")
-            assert len(list(check)) == len(reads)
+            assert [_record_content(r) for r in check] == [
+                _record_content(r) for r in reads
+            ]
 
     # SAM write using template (and bytes path)
     sam_out = tmp_path / "out.sam"
@@ -248,7 +301,9 @@ def test_bam_sam_cram_write_roundtrip(tmp_path: Path) -> None:
             for r in reads:
                 assert out.write(r) > 0
     with AlignmentFile(sam_out, "r") as check:
-        assert len(list(check)) == len(reads)
+        assert [_record_content(r) for r in check] == [
+            _record_content(r) for r in reads
+        ]
 
     # BAM write using reference_names + reference_lengths
     ref_out = tmp_path / "refs.bam"
@@ -260,7 +315,9 @@ def test_bam_sam_cram_write_roundtrip(tmp_path: Path) -> None:
     with AlignmentFile(ref_out, "rb") as check:
         assert check.references == ("ref1", "ref2")
         assert check.lengths == (1000, 500)
-        assert len(list(check)) == len(reads)
+        assert [_record_content(r) for r in check] == [
+            _record_content(r) for r in reads
+        ]
 
     # CRAM write + read roundtrip with reference FASTA
     with AlignmentFile(CRAM_EXT, "rc", reference_filename=str(CRAM_REF)) as src:
@@ -276,7 +333,9 @@ def test_bam_sam_cram_write_roundtrip(tmp_path: Path) -> None:
         for r in cram_reads:
             assert out.write(r) > 0
     with AlignmentFile(cram_out, "rc", reference_filename=str(CRAM_REF)) as check:
-        assert len(list(check)) == len(cram_reads)
+        assert [_record_content(r, canonical_cigar=True) for r in check] == [
+            _record_content(r, canonical_cigar=True) for r in cram_reads
+        ]
 
 
 def test_bytesio_bam_and_sam_roundtrip() -> None:
@@ -297,7 +356,9 @@ def test_bytesio_bam_and_sam_roundtrip() -> None:
         assert reader.is_bam is True
         assert reader.references == ("ref1", "ref2")
         roundtrip_reads = list(reader)
-        assert len(roundtrip_reads) == len(reads)
+        assert [_record_content(r) for r in roundtrip_reads] == [
+            _record_content(r) for r in reads
+        ]
         reader.reset()
         assert len(list(reader.head(4))) == 4
         assert reader.count(until_eof=True, read_callback="nofilter") == len(reads)
@@ -310,7 +371,9 @@ def test_bytesio_bam_and_sam_roundtrip() -> None:
     sio.seek(0)
     with AlignmentFile(sio, "r") as reader:
         assert reader.is_sam is True
-        assert len(list(reader)) == len(reads)
+        assert [_record_content(r) for r in reader] == [
+            _record_content(r) for r in reads
+        ]
 
 
 def test_closed_handle_and_require_index_errors(tmp_path: Path) -> None:

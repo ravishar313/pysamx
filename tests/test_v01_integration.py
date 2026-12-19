@@ -5,11 +5,11 @@ from __future__ import annotations
 import concurrent.futures
 import pickle
 import sys
+import sysconfig
 from pathlib import Path
 
-import pytest
-
 import pysamx
+import pytest
 
 DATA = Path(__file__).parent / "data" / "small"
 
@@ -18,7 +18,9 @@ def test_top_level_exports_and_pileup_wiring() -> None:
     bam_path = DATA / "mpileup" / "small.bam"
     fa_path = DATA / "mpileup" / "mpileup.ref.fa"
     with pysamx.FastaFile(fa_path) as fa, pysamx.AlignmentFile(bam_path, "rb") as bam:
-        cols = list(bam.pileup("17", 20, 30, truncate=True, stepper="samtools", fastafile=fa))
+        cols = list(
+            bam.pileup("17", 20, 30, truncate=True, stepper="samtools", fastafile=fa)
+        )
         assert len(cols) > 0
         for col in cols:
             assert 20 <= col.reference_pos < 30
@@ -69,8 +71,9 @@ def test_multithreaded_concurrent_reads_and_free_threading() -> None:
     assert results[0][0] > 0 and results[0][1] > 0
 
     is_gil_enabled = getattr(sys, "_is_gil_enabled", None)
-    if is_gil_enabled is not None and not is_gil_enabled():
-        assert sys._is_gil_enabled() is False  # type: ignore[attr-defined]
+    if sysconfig.get_config_var("Py_GIL_DISABLED") == 1:
+        assert is_gil_enabled is not None
+        assert is_gil_enabled() is False
 
 
 def test_segfault_triggers_raise_clean_exceptions(tmp_path: Path) -> None:

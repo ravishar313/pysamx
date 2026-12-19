@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, Weak};
 use noodles::csi::BinningIndex;
 use pyo3::exceptions::{PyFileNotFoundError, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::MutexExt;
 use pyo3::types::{PyList, PyString};
 use samx_core::faidx::Faidx;
 use samx_core::faidx::index::Format as FaFormat;
@@ -47,7 +48,7 @@ struct SendRawBamQuery(RawBamQuery);
 unsafe impl Send for SendRawBamQuery {}
 
 /// A single read aligned to a pileup column (`pysam.PileupRead`).
-#[pyclass(name = "PileupRead", module = "pysamx")]
+#[pyclass(subclass, name = "PileupRead", module = "pysamx")]
 #[derive(Clone)]
 pub struct PyPileupRead {
     bam: Arc<Bam>,
@@ -289,7 +290,7 @@ enum ColStorage {
 }
 
 /// A column of reads covering a single reference coordinate (`pysam.PileupColumn`).
-#[pyclass(name = "PileupColumn", module = "pysamx")]
+#[pyclass(subclass, name = "PileupColumn", module = "pysamx")]
 pub struct PyPileupColumn {
     tid: i32,
     reference_name: Arc<str>,
@@ -310,39 +311,41 @@ impl PyPileupColumn {
         on_live: impl FnOnce(&mut PileupState) -> R,
         on_owned: impl FnOnce(&[ColEntry]) -> R,
     ) -> PyResult<R> {
-        let linked = {
+        Python::attach(|py| {
+            let linked = {
+                let guard = self
+                    .storage
+                    .lock_py_attached(py)
+                    .map_err(|_| PyRuntimeError::new_err("pileup column lock poisoned"))?;
+                match &*guard {
+                    ColStorage::Owned(entries) => return Ok(on_owned(entries)),
+                    ColStorage::Linked { state, epoch } => (state.upgrade(), *epoch),
+                }
+            };
+
+            if let (Some(state_arc), epoch) = linked {
+                let mut state_guard = state_arc
+                    .lock_py_attached(py)
+                    .map_err(|_| PyRuntimeError::new_err("pileup iterator lock poisoned"))?;
+                if let Some(state) = state_guard.as_mut() {
+                    if state.epoch == epoch {
+                        return Ok(on_live(state));
+                    }
+                    if state.prev_col.as_ref().is_some_and(|p| p.epoch == epoch) {
+                        state.materialize_prev_col();
+                    }
+                }
+            }
+
             let guard = self
                 .storage
-                .lock()
+                .lock_py_attached(py)
                 .map_err(|_| PyRuntimeError::new_err("pileup column lock poisoned"))?;
             match &*guard {
-                ColStorage::Owned(entries) => return Ok(on_owned(entries)),
-                ColStorage::Linked { state, epoch } => (state.upgrade(), *epoch),
+                ColStorage::Owned(entries) => Ok(on_owned(entries)),
+                ColStorage::Linked { .. } => Ok(on_owned(&[])),
             }
-        };
-
-        if let (Some(state_arc), epoch) = linked {
-            let mut state_guard = state_arc
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("pileup iterator lock poisoned"))?;
-            if let Some(state) = state_guard.as_mut() {
-                if state.epoch == epoch {
-                    return Ok(on_live(state));
-                }
-                if state.prev_col.as_ref().is_some_and(|p| p.epoch == epoch) {
-                    state.materialize_prev_col();
-                }
-            }
-        }
-
-        let guard = self
-            .storage
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("pileup column lock poisoned"))?;
-        match &*guard {
-            ColStorage::Owned(entries) => Ok(on_owned(entries)),
-            ColStorage::Linked { .. } => Ok(on_owned(&[])),
-        }
+        })
     }
 }
 
@@ -1133,12 +1136,8 @@ impl PyIteratorColumn {
     }
 
     fn __next__(&self, py: Python<'_>) -> PyResult<Option<PyPileupColumn>> {
-        let step = || {
+        let step = |mut guard: std::sync::MutexGuard<'_, Option<PileupState>>| {
             let weak = Arc::downgrade(&self.state);
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("pileup iterator lock poisoned"))?;
             let Some(state) = guard.as_mut() else {
                 return Ok(None);
             };
@@ -1149,9 +1148,19 @@ impl PyIteratorColumn {
             Ok(next)
         };
         if self.release_gil {
-            py.detach(step)
+            py.detach(|| {
+                let guard = self
+                    .state
+                    .lock()
+                    .map_err(|_| PyRuntimeError::new_err("pileup iterator lock poisoned"))?;
+                step(guard)
+            })
         } else {
-            step()
+            let guard = self
+                .state
+                .lock_py_attached(py)
+                .map_err(|_| PyRuntimeError::new_err("pileup iterator lock poisoned"))?;
+            step(guard)
         }
     }
 

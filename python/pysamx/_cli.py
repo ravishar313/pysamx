@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 
 class SamtoolsError(RuntimeError):
@@ -147,16 +147,28 @@ def _run_samtools(
     return text
 
 
-def _make_command(py_name: str, cli_name: str) -> Callable[..., Any]:
-    def _cmd(
+class PysamDispatcher:
+    """Callable samtools dispatcher compatible with pysam.utils imports."""
+
+    def __init__(self, collection: str, dispatch: str, parsers: Any = None) -> None:
+        self.collection = collection
+        self.dispatch = dispatch
+        self.parsers = parsers
+
+    def __call__(
+        self,
         *args: Any,
         catch_stdout: bool = True,
         save_stdout: str | os.PathLike[str] | None = None,
         split_lines: bool = False,
         raw: bool = False,
     ) -> str | bytes | list[str] | None:
+        if self.collection != "samtools":
+            raise NotImplementedError(
+                f"{self.collection} commands are not implemented by samx"
+            )
         return _run_samtools(
-            cli_name,
+            self.dispatch,
             args,
             catch_stdout=catch_stdout,
             save_stdout=save_stdout,
@@ -164,10 +176,21 @@ def _make_command(py_name: str, cli_name: str) -> Callable[..., Any]:
             raw=raw,
         )
 
-    _cmd.__name__ = py_name
-    _cmd.__qualname__ = py_name
-    _cmd.__doc__ = f"Run `samtools {cli_name}` via `samx`."
-    return _cmd
+    def usage(self) -> str:
+        """Return command help, accepting the non-zero exit used by samtools."""
+        proc = subprocess.run(
+            [find_samx_binary(), self.dispatch, "--help"],
+            capture_output=True,
+            check=False,
+        )
+        return (proc.stdout + proc.stderr).decode("utf-8", errors="replace")
+
+
+class _SamtoolsCommand(PysamDispatcher):
+    def __init__(self, py_name: str, cli_name: str) -> None:
+        super().__init__("samtools", cli_name)
+        self.__name__ = py_name
+        self.__doc__ = f"Run samtools {cli_name} using samx."
 
 
 _COMMAND_MAP: dict[str, str] = {
@@ -217,11 +240,101 @@ _COMMAND_MAP: dict[str, str] = {
     "flag": "flag",
 }
 
-SAMTOOLS_COMMANDS: dict[str, Callable[..., Any]] = {
-    py_name: _make_command(py_name, cli_name)
+SAMTOOLS_COMMANDS: dict[str, _SamtoolsCommand] = {
+    py_name: _SamtoolsCommand(py_name, cli_name)
     for py_name, cli_name in _COMMAND_MAP.items()
 }
 
-globals().update(SAMTOOLS_COMMANDS)
+view = SAMTOOLS_COMMANDS["view"]
+sort = SAMTOOLS_COMMANDS["sort"]
+index = SAMTOOLS_COMMANDS["index"]
+flagstat = SAMTOOLS_COMMANDS["flagstat"]
+idxstats = SAMTOOLS_COMMANDS["idxstats"]
+stats = SAMTOOLS_COMMANDS["stats"]
+depth = SAMTOOLS_COMMANDS["depth"]
+coverage = SAMTOOLS_COMMANDS["coverage"]
+faidx = SAMTOOLS_COMMANDS["faidx"]
+fqidx = SAMTOOLS_COMMANDS["fqidx"]
+dict = SAMTOOLS_COMMANDS["dict"]
+merge = SAMTOOLS_COMMANDS["merge"]
+fixmate = SAMTOOLS_COMMANDS["fixmate"]
+markdup = SAMTOOLS_COMMANDS["markdup"]
+mpileup = SAMTOOLS_COMMANDS["mpileup"]
+bedcov = SAMTOOLS_COMMANDS["bedcov"]
+calmd = SAMTOOLS_COMMANDS["calmd"]
+cat = SAMTOOLS_COMMANDS["cat"]
+collate = SAMTOOLS_COMMANDS["collate"]
+consensus = SAMTOOLS_COMMANDS["consensus"]
+fastq = SAMTOOLS_COMMANDS["fastq"]
+fasta = SAMTOOLS_COMMANDS["fasta"]
+head = SAMTOOLS_COMMANDS["head"]
+quickcheck = SAMTOOLS_COMMANDS["quickcheck"]
+reheader = SAMTOOLS_COMMANDS["reheader"]
+split = SAMTOOLS_COMMANDS["split"]
+addreplacerg = SAMTOOLS_COMMANDS["addreplacerg"]
+ampliconclip = SAMTOOLS_COMMANDS["ampliconclip"]
+ampliconstats = SAMTOOLS_COMMANDS["ampliconstats"]
+checksum = SAMTOOLS_COMMANDS["checksum"]
+cram_size = SAMTOOLS_COMMANDS["cram_size"]
+depad = SAMTOOLS_COMMANDS["depad"]
+flags = SAMTOOLS_COMMANDS["flags"]
+import_ = SAMTOOLS_COMMANDS["import_"]
+phase = SAMTOOLS_COMMANDS["phase"]
+reference = SAMTOOLS_COMMANDS["reference"]
+reset = SAMTOOLS_COMMANDS["reset"]
+samples = SAMTOOLS_COMMANDS["samples"]
+targetcut = SAMTOOLS_COMMANDS["targetcut"]
+tview = SAMTOOLS_COMMANDS["tview"]
+bam2fq = SAMTOOLS_COMMANDS["bam2fq"]
+fillmd = SAMTOOLS_COMMANDS["fillmd"]
+flag = SAMTOOLS_COMMANDS["flag"]
 
-__all__ = ["SamtoolsError", "find_samx_binary", "SAMTOOLS_COMMANDS", *SAMTOOLS_COMMANDS.keys()]
+__all__ = [
+    "PysamDispatcher",
+    "SamtoolsError",
+    "find_samx_binary",
+    "SAMTOOLS_COMMANDS",
+    "view",
+    "sort",
+    "index",
+    "flagstat",
+    "idxstats",
+    "stats",
+    "depth",
+    "coverage",
+    "faidx",
+    "fqidx",
+    "dict",
+    "merge",
+    "fixmate",
+    "markdup",
+    "mpileup",
+    "bedcov",
+    "calmd",
+    "cat",
+    "collate",
+    "consensus",
+    "fastq",
+    "fasta",
+    "head",
+    "quickcheck",
+    "reheader",
+    "split",
+    "addreplacerg",
+    "ampliconclip",
+    "ampliconstats",
+    "checksum",
+    "cram_size",
+    "depad",
+    "flags",
+    "import_",
+    "phase",
+    "reference",
+    "reset",
+    "samples",
+    "targetcut",
+    "tview",
+    "bam2fq",
+    "fillmd",
+    "flag",
+]

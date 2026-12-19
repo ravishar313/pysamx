@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use flate2::read::MultiGzDecoder;
+use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyFileNotFoundError, PyOSError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -79,7 +80,7 @@ fn split_header(line: &[u8]) -> (String, Option<String>) {
         i += 1;
     }
     let name = String::from_utf8_lossy(&line[..i]).into_owned();
-    while i < line.len() && line[i].is_ascii_whitespace() {
+    if i < line.len() {
         i += 1;
     }
     let comment = if i < line.len() {
@@ -121,7 +122,7 @@ impl FastxReader {
         })
     }
 
-    fn next_record(&mut self) -> PyResult<Option<PyFastqProxy>> {
+    fn next_record(&mut self) -> PyResult<Option<FastqState>> {
         // Obtain header line (skipping leading empty lines).
         let header = loop {
             if let Some(p) = self.pending.take() {
@@ -162,7 +163,7 @@ impl FastxReader {
                 {
                     break;
                 }
-                if self.buf.first() == Some(&b'>') {
+                if matches!(self.buf.first(), Some(b'>' | b'@')) {
                     self.pending = Some(self.buf.clone());
                     break;
                 }
@@ -170,7 +171,7 @@ impl FastxReader {
                     seq.extend_from_slice(&self.buf);
                 }
             }
-            Ok(Some(PyFastqProxy {
+            Ok(Some(FastqState {
                 name,
                 sequence: String::from_utf8_lossy(&seq).into_owned(),
                 comment,
@@ -214,7 +215,7 @@ impl FastxReader {
                     seq.len()
                 )));
             }
-            Ok(Some(PyFastqProxy {
+            Ok(Some(FastqState {
                 name,
                 sequence: String::from_utf8_lossy(&seq).into_owned(),
                 comment,
@@ -287,9 +288,8 @@ fn validate_set_sequence(
     Ok((seq, quality))
 }
 
-#[pyclass(name = "FastqProxy", module = "pysamx")]
 #[derive(Clone, Debug)]
-pub struct PyFastqProxy {
+struct FastqState {
     name: String,
     sequence: String,
     comment: Option<String>,
@@ -297,13 +297,26 @@ pub struct PyFastqProxy {
     is_fastq: bool,
 }
 
+#[pyclass(name = "FastqProxy", module = "pysamx", frozen)]
+#[derive(Debug)]
+pub struct PyFastqProxy {
+    inner: Mutex<FastqState>,
+}
+
+impl Clone for PyFastqProxy {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Mutex::new(self.snapshot()),
+        }
+    }
+}
+
 impl PyFastqProxy {
-    fn overwrite_from(&mut self, other: PyFastqProxy) {
-        self.name = other.name;
-        self.sequence = other.sequence;
-        self.comment = other.comment;
-        self.quality = other.quality;
-        self.is_fastq = other.is_fastq;
+    fn snapshot(&self) -> FastqState {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+    fn overwrite_from(&self, other: FastqState) {
+        *self.inner.lock().unwrap_or_else(|p| p.into_inner()) = other;
     }
 }
 
@@ -319,11 +332,13 @@ impl PyFastqProxy {
     #[staticmethod]
     fn _from_state(state: (String, String, Option<String>, Option<String>, bool)) -> Self {
         Self {
-            name: state.0,
-            sequence: state.1,
-            comment: state.2,
-            quality: state.3,
-            is_fastq: state.4,
+            inner: Mutex::new(FastqState {
+                name: state.0,
+                sequence: state.1,
+                comment: state.2,
+                quality: state.3,
+                is_fastq: state.4,
+            }),
         }
     }
 
@@ -332,85 +347,78 @@ impl PyFastqProxy {
     }
 
     fn __getstate__(&self) -> (String, String, Option<String>, Option<String>, bool) {
-        (
-            self.name.clone(),
-            self.sequence.clone(),
-            self.comment.clone(),
-            self.quality.clone(),
-            self.is_fastq,
-        )
+        let s = self.snapshot();
+        (s.name, s.sequence, s.comment, s.quality, s.is_fastq)
     }
 
-    fn __setstate__(&mut self, state: (String, String, Option<String>, Option<String>, bool)) {
-        self.name = state.0;
-        self.sequence = state.1;
-        self.comment = state.2;
-        self.quality = state.3;
-        self.is_fastq = state.4;
+    fn __setstate__(&self, state: (String, String, Option<String>, Option<String>, bool)) {
+        self.overwrite_from(FastqState {
+            name: state.0,
+            sequence: state.1,
+            comment: state.2,
+            quality: state.3,
+            is_fastq: state.4,
+        });
     }
 
     fn __reduce__(slf: Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<pyo3::types::PyTuple>> {
-        let state = slf.borrow().__getstate__();
+        let state = slf.get().__getstate__();
         let ctor = slf.get_type().getattr("_from_state")?;
         Ok((ctor, (state,)).into_pyobject(py)?.unbind())
     }
 
     #[getter]
-    fn name(&self) -> &str {
-        &self.name
+    fn name(&self) -> String {
+        self.snapshot().name
     }
-
     #[getter]
-    fn sequence(&self) -> &str {
-        &self.sequence
+    fn sequence(&self) -> String {
+        self.snapshot().sequence
     }
-
     #[getter]
-    fn comment(&self) -> Option<&str> {
-        self.comment.as_deref()
+    fn comment(&self) -> Option<String> {
+        self.snapshot().comment
     }
-
     #[getter]
-    fn quality(&self) -> Option<&str> {
-        self.quality.as_deref()
+    fn quality(&self) -> Option<String> {
+        self.snapshot().quality
     }
 
-    fn set_name(&mut self, name: Option<String>) -> PyResult<()> {
-        let Some(name) = name else {
-            return Err(PyValueError::new_err("name cannot be None"));
-        };
-        self.name = name;
+    fn set_name(&self, name: Option<String>) -> PyResult<()> {
+        let name = name.ok_or_else(|| PyValueError::new_err("name cannot be None"))?;
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).name = name;
         Ok(())
     }
 
     #[pyo3(signature = (sequence, quality=None))]
-    fn set_sequence(&mut self, sequence: Option<String>, quality: Option<String>) -> PyResult<()> {
-        let (seq, qual) = validate_set_sequence(sequence, quality)?;
-        self.is_fastq = qual.is_some();
-        self.sequence = seq;
-        self.quality = qual;
+    fn set_sequence(&self, sequence: Option<String>, quality: Option<String>) -> PyResult<()> {
+        let (sequence, quality) = validate_set_sequence(sequence, quality)?;
+        let mut s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        s.is_fastq = quality.is_some();
+        s.sequence = sequence;
+        s.quality = quality;
         Ok(())
     }
 
-    fn set_comment(&mut self, comment: Option<String>) {
-        self.comment = comment;
+    fn set_comment(&self, comment: Option<String>) {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).comment = comment;
     }
 
     #[pyo3(signature = (offset=33))]
     fn get_quality_array(&self, py: Python<'_>, offset: i32) -> PyResult<Option<Py<PyAny>>> {
-        quality_array_from_opt(py, self.quality.as_deref(), offset)
+        quality_array_from_opt(py, self.snapshot().quality.as_deref(), offset)
     }
 
     fn __str__(&self) -> String {
+        let s = self.snapshot();
         format_fastx_record(
-            &self.name,
-            &self.sequence,
-            self.comment.as_deref(),
-            self.quality.as_deref(),
-            self.is_fastq,
+            &s.name,
+            &s.sequence,
+            s.comment.as_deref(),
+            s.quality.as_deref(),
+            s.is_fastq,
         )
     }
-
     fn __repr__(&self) -> String {
         self.__str__()
     }
@@ -560,7 +568,7 @@ impl PyFastxRecord {
     }
 }
 
-#[pyclass(name = "FastxFile", module = "pysamx")]
+#[pyclass(name = "FastxFile", module = "pysamx", subclass)]
 pub struct PyFastxFile {
     filename: String,
     persist: bool,
@@ -570,6 +578,23 @@ pub struct PyFastxFile {
 
 #[pymethods]
 impl PyFastxFile {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        let guard = self.current_proxy.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(proxy) = &*guard {
+            visit.call(proxy)?;
+        }
+        Ok(())
+    }
+    fn __clear__(&self) {
+        let old = {
+            self.current_proxy
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+        };
+        drop(old);
+    }
+
     #[new]
     #[pyo3(signature = (filename, persist=true))]
     fn new(filename: &Bound<'_, PyAny>, persist: bool) -> PyResult<Self> {
@@ -650,17 +675,27 @@ impl PyFastxFile {
             return Ok(None);
         };
         if self.persist {
-            return Ok(Some(Py::new(py, rec)?));
+            return Ok(Some(Py::new(
+                py,
+                PyFastqProxy {
+                    inner: Mutex::new(rec),
+                },
+            )?));
         }
         let mut pguard = self
             .current_proxy
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(ref existing) = *pguard {
-            existing.bind(py).borrow_mut().overwrite_from(rec);
+            existing.get().overwrite_from(rec);
             Ok(Some(existing.clone_ref(py)))
         } else {
-            let proxy = Py::new(py, rec)?;
+            let proxy = Py::new(
+                py,
+                PyFastqProxy {
+                    inner: Mutex::new(rec),
+                },
+            )?;
             *pguard = Some(proxy.clone_ref(py));
             Ok(Some(proxy))
         }

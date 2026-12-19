@@ -141,11 +141,21 @@ pub fn sniff_reader<R: Read + Seek>(r: &mut R) -> io::Result<StreamFormat> {
     Ok(fmt)
 }
 
+/// Immutable, cheaply cloned bytes backing independent cursors.
+#[derive(Clone, Debug)]
+pub struct SharedBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
 /// Thread-safe in-memory buffer shared across handles/iterators (backs `io.BytesIO` fast paths
 /// and `multiple_iterators=True` snapshots).
 #[derive(Clone, Debug, Default)]
 pub struct SharedBuffer {
-    inner: Arc<Mutex<Cursor<Vec<u8>>>>,
+    inner: Arc<Mutex<(Arc<Vec<u8>>, u64)>>,
 }
 
 impl SharedBuffer {
@@ -155,45 +165,50 @@ impl SharedBuffer {
 
     pub fn from_vec(bytes: Vec<u8>) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(Cursor::new(bytes))),
+            inner: Arc::new(Mutex::new((Arc::new(bytes), 0))),
         }
     }
 
     pub fn from_vec_at(bytes: Vec<u8>, pos: u64) -> Self {
-        let mut cur = Cursor::new(bytes);
-        cur.set_position(pos);
         Self {
-            inner: Arc::new(Mutex::new(cur)),
+            inner: Arc::new(Mutex::new((Arc::new(bytes), pos))),
         }
     }
 
-    /// Return a new independent cursor viewing the same immutable bytes (cloned snapshot if
-    /// mutated later).
+    /// Independent immutable view; writing the shared buffer uses copy-on-write.
+    pub fn shared_cursor(&self, pos: u64) -> Cursor<SharedBytes> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cur = Cursor::new(SharedBytes(Arc::clone(&guard.0)));
+        cur.set_position(pos);
+        cur
+    }
+
+    /// Legacy owned snapshot. Use `shared_cursor` to avoid copying the buffer.
     pub fn independent_cursor(&self, pos: u64) -> Cursor<Vec<u8>> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cur = Cursor::new(guard.get_ref().clone());
+        let mut cur = Cursor::new(guard.0.as_ref().clone());
         cur.set_position(pos);
         cur
     }
 
     pub fn snapshot(&self) -> Vec<u8> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get_ref().clone()
+        guard.0.as_ref().clone()
     }
 
     pub fn position(&self) -> u64 {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.position()
+        guard.1
     }
 
     pub fn set_position(&self, pos: u64) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.set_position(pos);
+        guard.1 = pos;
     }
 
     pub fn len(&self) -> usize {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get_ref().len()
+        guard.0.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -204,14 +219,31 @@ impl SharedBuffer {
 impl Read for SharedBuffer {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.read(buf)
+        let start = usize::try_from(guard.1)
+            .unwrap_or(usize::MAX)
+            .min(guard.0.len());
+        let n = buf.len().min(guard.0.len() - start);
+        buf[..n].copy_from_slice(&guard.0[start..start + n]);
+        guard.1 += n as u64;
+        Ok(n)
     }
 }
 
 impl Write for SharedBuffer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.write(buf)
+        let start =
+            usize::try_from(guard.1).map_err(|_| io::Error::other("buffer position overflow"))?;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or_else(|| io::Error::other("buffer size overflow"))?;
+        let data = Arc::make_mut(&mut guard.0);
+        if end > data.len() {
+            data.resize(end, 0);
+        }
+        data[start..end].copy_from_slice(buf);
+        guard.1 = end as u64;
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -222,7 +254,14 @@ impl Write for SharedBuffer {
 impl Seek for SharedBuffer {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.seek(pos)
+        let next = match pos {
+            SeekFrom::Start(n) => i128::from(n),
+            SeekFrom::Current(n) => i128::from(guard.1) + i128::from(n),
+            SeekFrom::End(n) => guard.0.len() as i128 + i128::from(n),
+        };
+        guard.1 = u64::try_from(next)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid buffer seek"))?;
+        Ok(guard.1)
     }
 }
 
@@ -418,6 +457,23 @@ mod tests {
         let mut tail = String::new();
         buf.read_to_string(&mut tail).unwrap();
         assert_eq!(tail, "world");
+    }
+
+    #[test]
+    fn shared_cursors_share_bytes_and_preserve_snapshots_on_write() {
+        let mut buffer = SharedBuffer::from_vec(b"original".to_vec());
+        let mut first = buffer.shared_cursor(0);
+        let second = buffer.shared_cursor(3);
+        assert_eq!(
+            first.get_ref().as_ref().as_ptr(),
+            second.get_ref().as_ref().as_ptr()
+        );
+        buffer.write_all(b"changed!").unwrap();
+        let mut original = String::new();
+        first.read_to_string(&mut original).unwrap();
+        assert_eq!(original, "original");
+        assert_eq!(buffer.snapshot(), b"changed!");
+        assert_eq!(second.position(), 3);
     }
 
     #[test]

@@ -15,9 +15,8 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 import pyarrow as pa
-import pytest
-
 import pysamx
+import pytest
 from pysamx import _pysamx
 
 DATA = Path(__file__).parent / "data" / "small"
@@ -99,7 +98,11 @@ def _manual_pileup_matrix(
                         if start <= rp < stop:
                             qp = qpos + k
                             if min_base_quality > 0:
-                                if quals is None or qp >= len(quals) or quals[qp] < min_base_quality:
+                                if (
+                                    quals is None
+                                    or qp >= len(quals)
+                                    or quals[qp] < min_base_quality
+                                ):
                                     continue
                             ch = seq[qp].upper() if qp < len(seq) else "N"
                             row = base_map.get(ch, 4)
@@ -169,7 +172,9 @@ def test_arrow_matches_alignment_file_pyarrow_and_polars(fixture: Path):
 
     # Polars from_arrow consumer (returns Series[struct] in Polars 2.x for generic PyCapsule streams)
     polars_obj = pl.from_arrow(_pysamx.fetch_arrow_file(fixture, batch_size=5))
-    df_from_arrow = polars_obj.struct.unnest() if isinstance(polars_obj, pl.Series) else polars_obj
+    df_from_arrow = (
+        polars_obj.struct.unnest() if isinstance(polars_obj, pl.Series) else polars_obj
+    )
     assert df_from_arrow.equals(df)
 
 
@@ -205,7 +210,9 @@ def test_arrow_column_subset_and_filters():
 def test_arrow_stream_edge_cases():
     contig, _ = _first_contig(SORTED_BAM)
     # Empty interval yields 0 rows with valid schema
-    tbl = pa.table(_pysamx.fetch_arrow_file(SORTED_BAM, contig=contig, start=10, stop=10))
+    tbl = pa.table(
+        _pysamx.fetch_arrow_file(SORTED_BAM, contig=contig, start=10, stop=10)
+    )
     assert tbl.num_rows == 0
     assert len(tbl.column_names) == 13
 
@@ -249,8 +256,12 @@ def test_count_coverage_numpy_exact(fixture: Path):
 
     for qthresh in (0, 15, 30):
         with pysamx.AlignmentFile(str(fixture), "r") as af:
-            a, c, g, t = af.count_coverage(contig, start, stop, quality_threshold=qthresh)
-        expected = np.stack([np.asarray(x, dtype=np.uint32) for x in (a, c, g, t)], axis=0)
+            a, c, g, t = af.count_coverage(
+                contig, start, stop, quality_threshold=qthresh
+            )
+        expected = np.stack(
+            [np.asarray(x, dtype=np.uint32) for x in (a, c, g, t)], axis=0
+        )
 
         got = _pysamx.count_coverage_numpy_file(
             fixture,
@@ -305,7 +316,9 @@ def test_numpy_region_syntax_and_zero_copy_lifetime():
     contig, length = _first_contig(SMALL_BAM)
     stop = min(length, 100)
     region = f"{contig}:1-{stop}"
-    cov = _pysamx.count_coverage_numpy_file(SMALL_BAM, region=region, quality_threshold=0)
+    cov = _pysamx.count_coverage_numpy_file(
+        SMALL_BAM, region=region, quality_threshold=0
+    )
     plp = _pysamx.pileup_numpy_file(SMALL_BAM, region=region, min_base_quality=0)
     assert cov.shape == (4, stop)
     assert plp.shape == (6, stop)
@@ -318,7 +331,9 @@ def test_numpy_region_syntax_and_zero_copy_lifetime():
     np.testing.assert_array_equal(cov, snapshot)
 
     # Empty interval
-    empty_cov = _pysamx.count_coverage_numpy_file(SMALL_BAM, contig=contig, start=5, stop=5)
+    empty_cov = _pysamx.count_coverage_numpy_file(
+        SMALL_BAM, contig=contig, start=5, stop=5
+    )
     assert empty_cov.shape == (4, 0)
     assert empty_cov.dtype == np.uint32
 
@@ -360,7 +375,9 @@ def test_fetch_filtered_matches_python(fixture: Path):
             require_flags=req,
             threads=2,
         )
-        actual = [(r.query_name, r.flag, r.reference_start, r.mapping_quality) for r in got]
+        actual = [
+            (r.query_name, r.flag, r.reference_start, r.mapping_quality) for r in got
+        ]
         assert actual == expected
 
 
@@ -388,7 +405,9 @@ def test_fetch_filtered_region_and_expr():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("fixture", [SMALL_BAM, MPILEUP3_BAM, SORTED_BAM, EMBED2_CRAM], ids=lambda p: p.name)
+@pytest.mark.parametrize(
+    "fixture", [SMALL_BAM, MPILEUP3_BAM, SORTED_BAM, EMBED2_CRAM], ids=lambda p: p.name
+)
 def test_fetch_regions_deduplicates_overlaps(fixture: Path, tmp_path: Path):
     contig, length = _first_contig(fixture)
     mid = max(1, min(length, 1000) // 2)
@@ -436,7 +455,9 @@ def test_fetch_regions_deduplicates_overlaps(fixture: Path, tmp_path: Path):
     assert keys_bed == expected_keys
 
     # Combined with pushed-down filter
-    got_bed_filt = _pysamx.fetch_regions_file(fixture, str(bed), min_mapq=20, exclude_flags=0x4)
+    got_bed_filt = _pysamx.fetch_regions_file(
+        fixture, str(bed), min_mapq=20, exclude_flags=0x4
+    )
     expected_filt = [
         (r.query_name, r.flag, r.reference_id, r.reference_start, r.cigarstring)
         for r in expected_union
@@ -459,11 +480,17 @@ def test_concurrent_fastpaths_thread_safe():
 
     def worker(i: int):
         df = pl.DataFrame(
-            _pysamx.fetch_arrow_file(SORTED_BAM, contig=contig, start=0, stop=stop, batch_size=4)
+            _pysamx.fetch_arrow_file(
+                SORTED_BAM, contig=contig, start=0, stop=stop, batch_size=4
+            )
         )
-        cov = _pysamx.count_coverage_numpy_file(SORTED_BAM, contig=contig, start=0, stop=stop)
+        cov = _pysamx.count_coverage_numpy_file(
+            SORTED_BAM, contig=contig, start=0, stop=stop
+        )
         plp = _pysamx.pileup_numpy_file(SORTED_BAM, contig=contig, start=0, stop=stop)
-        filt = _pysamx.fetch_filtered_file(SORTED_BAM, contig=contig, start=0, stop=stop, min_mapq=20)
+        filt = _pysamx.fetch_filtered_file(
+            SORTED_BAM, contig=contig, start=0, stop=stop, min_mapq=20
+        )
         regs = _pysamx.fetch_regions_file(
             SORTED_BAM,
             [(contig, 0, stop // 2 + 100), (contig, max(0, stop // 2 - 100), stop)],
@@ -474,3 +501,44 @@ def test_concurrent_fastpaths_thread_safe():
         results = list(ex.map(worker, range(12)))
 
     assert len(set(results)) == 1
+
+
+@pytest.mark.parametrize("fixture", ALL_FIXTURES, ids=lambda p: p.name)
+def test_fastpaths_against_native_pysam(fixture: Path):
+    """Compare to an independent implementation whenever the oracle is installed."""
+    oracle = pytest.importorskip("pysam")
+    if oracle.AlignmentFile is pysamx.AlignmentFile:
+        pytest.skip("pysam is currently shimmed; independent oracle unavailable")
+    contig, length = _first_contig(fixture)
+    stop = min(length, 2000)
+    with oracle.AlignmentFile(str(fixture), "r", threads=1) as af:
+        expected = af.count_coverage(contig, 0, stop, quality_threshold=15)
+    got = pysamx.count_coverage_numpy_file(fixture, contig=contig, start=0, stop=stop)
+    np.testing.assert_array_equal(got, np.asarray(expected, dtype=np.uint32))
+    with oracle.AlignmentFile(str(fixture), "r", threads=1) as af:
+        expected_reads = [
+            r for r in af if r.mapping_quality >= 20 and not r.flag & 0x704
+        ]
+    got_reads = pysamx.fetch_filtered_file(fixture, min_mapq=20, exclude_flags=0x704)
+    key = lambda r: (
+        r.reference_id,
+        r.reference_start,
+        r.flag,
+        r.query_name,
+        r.cigarstring,
+    )
+    assert [key(r) for r in got_reads] == [key(r) for r in expected_reads]
+    regions = [(contig, 0, stop), (contig, stop // 2, stop)]
+    with oracle.AlignmentFile(str(fixture), "r", threads=1) as af:
+        seen = {}
+        for c, start, end in regions:
+            for r in af.fetch(c, start, end):
+                seen.setdefault(
+                    (r.reference_id, r.reference_start, r.flag, r.query_name), r
+                )
+    expected_union = sorted(
+        seen.values(), key=lambda r: (r.reference_id, r.reference_start)
+    )
+    assert [key(r) for r in pysamx.fetch_regions_file(fixture, regions, threads=1)] == [
+        key(r) for r in expected_union
+    ]

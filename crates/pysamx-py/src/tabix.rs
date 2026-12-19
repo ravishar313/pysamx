@@ -6,11 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pyo3::basic::CompareOp;
+use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{
     PyAttributeError, PyIndexError, PyKeyError, PyNotImplementedError, PyOSError, PyTypeError,
     PyValueError,
 };
 use pyo3::prelude::*;
+use pyo3::sync::MutexExt;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PySlice, PyString, PyTuple};
 use pysamx_core::tabix::{self, TabixHandle, TabixIndexOptions, TabixRecordIter};
 
@@ -375,7 +377,7 @@ impl PyTupleProxy {
         py: Python<'py>,
         index: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let fields = self.lock_fields();
+        let fields = self.lock_fields().clone();
         slice_raw_fields(py, &fields, &self.encoding, index)
     }
 
@@ -388,7 +390,7 @@ impl PyTupleProxy {
     }
 
     fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let fields = self.lock_fields();
+        let fields = self.lock_fields().clone();
         fields_to_iter(py, &fields, &self.encoding)
     }
 
@@ -398,7 +400,7 @@ impl PyTupleProxy {
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let fields = self.lock_fields();
+        let fields = self.lock_fields().clone();
         let list = PyList::empty(py);
         for f in fields.iter() {
             list.append(opt_field_to_py(py, f, &self.encoding)?)?;
@@ -418,7 +420,7 @@ impl PyTupleProxy {
     }
 
     fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, Py<PyTuple>)> {
-        let fields = self.lock_fields();
+        let fields = self.lock_fields().clone();
         let state = fields_to_state_list(py, &fields)?;
         let args = (state, self.encoding.as_str()).into_pyobject(py)?.unbind();
         Ok((py.get_type::<Self>().into_any().unbind(), args))
@@ -468,7 +470,7 @@ impl PyBedProxy {
     }
 
     fn get_req_str(&self, py: Python<'_>, idx: usize, name: &str) -> PyResult<String> {
-        let fields = self.lock_fields();
+        let fields = self.lock_fields().clone();
         let Some(entry) = fields.get(idx) else {
             return Err(PyKeyError::new_err(name.to_owned()));
         };
@@ -479,7 +481,7 @@ impl PyBedProxy {
     }
 
     fn get_req_int(&self, idx: usize, name: &str) -> PyResult<i64> {
-        let fields = self.lock_fields();
+        let fields = self.lock_fields().clone();
         let Some(entry) = fields.get(idx) else {
             return Err(PyKeyError::new_err(name.to_owned()));
         };
@@ -491,7 +493,7 @@ impl PyBedProxy {
     }
 
     fn get_req_float(&self, idx: usize, name: &str) -> PyResult<f64> {
-        let fields = self.lock_fields();
+        let fields = self.lock_fields().clone();
         let Some(entry) = fields.get(idx) else {
             return Err(PyKeyError::new_err(name.to_owned()));
         };
@@ -646,7 +648,7 @@ impl PyBedProxy {
         py: Python<'py>,
         index: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let fields = self.lock_fields();
+        let fields = self.lock_fields().clone();
         slice_raw_fields(py, &fields, &self.encoding, index)
     }
 
@@ -659,7 +661,7 @@ impl PyBedProxy {
     }
 
     fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let fields = self.lock_fields();
+        let fields = self.lock_fields().clone();
         fields_to_iter(py, &fields, &self.encoding)
     }
 
@@ -684,7 +686,7 @@ impl PyBedProxy {
     }
 
     fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, Py<PyTuple>)> {
-        let fields = self.lock_fields();
+        let fields = self.lock_fields().clone();
         let state = fields_to_state_list(py, &fields)?;
         let args = (state, self.encoding.as_str()).into_pyobject(py)?.unbind();
         Ok((py.get_type::<Self>().into_any().unbind(), args))
@@ -720,18 +722,34 @@ fn parse_numeric_or_str<'py>(py: Python<'py>, v: &str) -> PyResult<Bound<'py, Py
     Ok(v.into_pyobject(py)?.into_any())
 }
 
+fn split_attributes(attrs: &str) -> Vec<&str> {
+    let mut quoted = false;
+    let mut escaped = false;
+    attrs
+        .split(|ch| {
+            if escaped {
+                escaped = false;
+                return false;
+            }
+            if ch == '\\' && quoted {
+                escaped = true;
+                return false;
+            }
+            if ch == '"' {
+                quoted = !quoted;
+            }
+            ch == ';' && !quoted
+        })
+        .collect()
+}
+
 fn parse_gtf_attr_dict<'py>(py: Python<'py>, attrs: &str) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
     let trimmed = attrs.trim();
     if trimmed.is_empty() || trimmed == "." {
         return Ok(dict);
     }
-    // Split on "; " first to preserve semicolons inside quoted values (matches pysam 0.24.1).
-    let chunks: Vec<&str> = if trimmed.contains("; ") {
-        trimmed.split("; ").collect()
-    } else {
-        trimmed.split(';').collect()
-    };
+    let chunks = split_attributes(trimmed);
     for raw in chunks {
         let mut entry = raw.trim();
         if entry.ends_with(';') {
@@ -759,7 +777,7 @@ fn parse_gff3_attr_dict<'py>(py: Python<'py>, attrs: &str) -> PyResult<Bound<'py
     if trimmed.is_empty() || trimmed == "." {
         return Ok(dict);
     }
-    for entry in trimmed.split(';') {
+    for entry in split_attributes(trimmed) {
         let entry = entry.trim();
         if entry.is_empty() {
             continue;
@@ -773,9 +791,15 @@ fn parse_gff3_attr_dict<'py>(py: Python<'py>, attrs: &str) -> PyResult<Bound<'py
 }
 
 fn format_attr_dict(py: Python<'_>, dict: &Py<PyDict>, is_gff3: bool) -> PyResult<String> {
-    let bound = dict.bind(py);
+    let bound = dict.bind(py).copy()?;
     let mut parts = Vec::with_capacity(bound.len());
-    for (k, v) in bound.iter() {
+    for (k, v) in bound
+        .iter()
+        .map(|(k, v)| (k.unbind(), v.unbind()))
+        .collect::<Vec<_>>()
+    {
+        let k = k.bind(py);
+        let v = v.bind(py);
         let ks = k.str()?.extract::<String>()?;
         if is_gff3 {
             let vs = v.str()?.extract::<String>()?;
@@ -978,6 +1002,21 @@ impl GffInner {
         is_gff3: bool,
         encoding: &str,
     ) -> PyResult<()> {
+        let idx = match key {
+            "contig" => Some(0),
+            "source" => Some(1),
+            "feature" => Some(2),
+            "start" => Some(3),
+            "end" => Some(4),
+            "score" => Some(5),
+            "strand" => Some(6),
+            "frame" => Some(7),
+            "attributes" => Some(8),
+            _ => None,
+        };
+        if idx.is_some_and(|i| i >= self.fields.len()) {
+            return Err(PyIndexError::new_err("list index out of range"));
+        }
         match key {
             "contig" => {
                 self.fields[0] = Some(encode_dot_or_value(value, encoding)?);
@@ -993,7 +1032,12 @@ impl GffInner {
                     self.fields[3] = Some(b".".to_vec());
                 } else {
                     let v = value.extract::<i64>()?;
-                    self.fields[3] = Some((v + 1).to_string().into_bytes());
+                    self.fields[3] = Some(
+                        v.checked_add(1)
+                            .ok_or_else(|| PyValueError::new_err("coordinate overflow"))?
+                            .to_string()
+                            .into_bytes(),
+                    );
                 }
             }
             "end" => {
@@ -1036,17 +1080,6 @@ impl GffInner {
             return bound.get_item(&k)?.ok_or_else(|| PyKeyError::new_err(k));
         }
         slice_raw_fields(py, &self.fields, encoding, key)
-    }
-
-    fn setitem(&mut self, index: isize, value: &Bound<'_, PyAny>, encoding: &str) -> PyResult<()> {
-        let val = encode_value(value, encoding)?;
-        let i = norm_index(index, self.fields.len())?;
-        self.fields[i] = val;
-        if i == 8 {
-            self.attr_dict = None;
-            self.attr_dict_dirty = false;
-        }
-        Ok(())
     }
 
     fn getattr<'py>(
@@ -1107,6 +1140,102 @@ impl GffInner {
     }
 }
 
+fn gff_snapshot(inner: &Mutex<GffInner>, py: Python<'_>) -> GffInner {
+    let guard = inner
+        .lock_py_attached(py)
+        .unwrap_or_else(|p| p.into_inner());
+    GffInner {
+        fields: guard.fields.clone(),
+        attr_dict: guard.attr_dict.as_ref().map(|d| d.clone_ref(py)),
+        attr_dict_dirty: guard.attr_dict_dirty,
+    }
+}
+
+// Snapshot in address order and release each lock before Python comparison/formatting.
+fn gff_pair(a: &Mutex<GffInner>, b: &Mutex<GffInner>, py: Python<'_>) -> (GffInner, GffInner) {
+    if std::ptr::from_ref(a).addr() < std::ptr::from_ref(b).addr() {
+        (gff_snapshot(a, py), gff_snapshot(b, py))
+    } else {
+        let second = gff_snapshot(b, py);
+        (gff_snapshot(a, py), second)
+    }
+}
+
+fn gff_dict(
+    inner: &Mutex<GffInner>,
+    py: Python<'_>,
+    is_gff3: bool,
+    encoding: &str,
+) -> PyResult<Py<PyDict>> {
+    loop {
+        let mut snapshot = gff_snapshot(inner, py);
+        let dict = snapshot.ensure_attr_dict(py, is_gff3, encoding)?;
+        let mut guard = inner
+            .lock_py_attached(py)
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(d) = &guard.attr_dict {
+            return Ok(d.clone_ref(py));
+        }
+        if guard.fields != snapshot.fields {
+            continue;
+        }
+        guard.attr_dict = Some(dict.clone_ref(py));
+        return Ok(dict);
+    }
+}
+
+fn gff_setattr(
+    inner: &Mutex<GffInner>,
+    py: Python<'_>,
+    key: &str,
+    value: &Bound<'_, PyAny>,
+    is_gff3: bool,
+    encoding: &str,
+) -> PyResult<()> {
+    let idx = [
+        "contig",
+        "source",
+        "feature",
+        "start",
+        "end",
+        "score",
+        "strand",
+        "frame",
+        "attributes",
+    ]
+    .iter()
+    .position(|k| *k == key);
+    if let Some(idx) = idx {
+        let mut snapshot = gff_snapshot(inner, py);
+        snapshot.setattr(py, key, value, is_gff3, encoding)?;
+        let old_dict = {
+            let mut guard = inner
+                .lock_py_attached(py)
+                .unwrap_or_else(|p| p.into_inner());
+            let target = guard
+                .fields
+                .get_mut(idx)
+                .ok_or_else(|| PyIndexError::new_err("list index out of range"))?;
+            *target = snapshot.fields[idx].take();
+            if idx == 8 {
+                guard.attr_dict_dirty = false;
+                guard.attr_dict.take()
+            } else {
+                None
+            }
+        };
+        drop(old_dict);
+    } else {
+        let dict = gff_dict(inner, py, is_gff3, encoding)?;
+        dict.bind(py).set_item(key, value)?;
+        inner
+            .lock_py_attached(py)
+            .unwrap_or_else(|p| p.into_inner())
+            .attr_dict_dirty = true;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // GTFProxy
 // ---------------------------------------------------------------------------
@@ -1134,6 +1263,25 @@ impl PyGTFProxy {
 
 #[pymethods]
 impl PyGTFProxy {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(d) = &guard.attr_dict {
+            visit.call(d)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&self) {
+        let old = {
+            self.inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .attr_dict
+                .take()
+        };
+        drop(old);
+    }
+
     #[new]
     #[pyo3(signature = (data=None, encoding="ascii"))]
     fn new(data: Option<&Bound<'_, PyAny>>, encoding: &str) -> PyResult<Self> {
@@ -1149,15 +1297,15 @@ impl PyGTFProxy {
 
     #[getter]
     fn contig(&self, py: Python<'_>) -> PyResult<String> {
-        self.lock_inner().get_str_field(py, 0, &self.encoding)
+        gff_snapshot(&self.inner, py).get_str_field(py, 0, &self.encoding)
     }
     #[getter]
     fn source<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.lock_inner().get_dot_or_str(py, 1, &self.encoding)
+        gff_snapshot(&self.inner, py).get_dot_or_str(py, 1, &self.encoding)
     }
     #[getter]
     fn feature<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.lock_inner().get_dot_or_str(py, 2, &self.encoding)
+        gff_snapshot(&self.inner, py).get_dot_or_str(py, 2, &self.encoding)
     }
     #[getter]
     fn start(&self) -> PyResult<i64> {
@@ -1169,45 +1317,41 @@ impl PyGTFProxy {
     }
     #[getter]
     fn score<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.lock_inner().get_score(py, &self.encoding)
+        gff_snapshot(&self.inner, py).get_score(py, &self.encoding)
     }
     #[getter]
     fn strand<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.lock_inner().get_dot_or_str(py, 6, &self.encoding)
+        gff_snapshot(&self.inner, py).get_dot_or_str(py, 6, &self.encoding)
     }
     #[getter]
     fn frame<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.lock_inner().get_frame(py, &self.encoding)
+        gff_snapshot(&self.inner, py).get_frame(py, &self.encoding)
     }
     #[getter]
     fn attributes(&self, py: Python<'_>) -> PyResult<String> {
-        self.lock_inner()
-            .serialized_attributes(py, false, &self.encoding)
+        gff_snapshot(&self.inner, py).serialized_attributes(py, false, &self.encoding)
     }
 
     fn __getattr__<'py>(&self, py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyAny>> {
-        self.lock_inner().getattr(py, key, false, &self.encoding)
+        gff_snapshot(&self.inner, py).getattr(py, key, false, &self.encoding)
     }
 
     fn __setattr__(&self, py: Python<'_>, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.lock_inner()
-            .setattr(py, key, value, false, &self.encoding)
+        gff_setattr(&self.inner, py, key, value, false, &self.encoding)
     }
 
     #[pyo3(name = "setAttribute")]
     fn set_attribute(&self, py: Python<'_>, name: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut inner = self.lock_inner();
-        let d = inner.ensure_attr_dict(py, false, &self.encoding)?;
+        let d = gff_dict(&self.inner, py, false, &self.encoding)?;
         d.bind(py).set_item(name, value)?;
-        inner.attr_dict_dirty = true;
+        self.lock_inner().attr_dict_dirty = true;
         Ok(())
     }
 
     #[pyo3(name = "asDict")]
     fn as_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        let mut inner = self.lock_inner();
-        let d = inner.ensure_attr_dict(py, false, &self.encoding)?;
-        inner.attr_dict_dirty = true;
+        let d = gff_dict(&self.inner, py, false, &self.encoding)?;
+        self.lock_inner().attr_dict_dirty = true;
         Ok(d)
     }
 
@@ -1225,10 +1369,17 @@ impl PyGTFProxy {
     fn from_dict(&self, py: Python<'_>, d: &Bound<'_, PyDict>) -> PyResult<()> {
         let owned = d.copy()?.unbind();
         let s = format_attr_dict(py, &owned, false)?;
-        let mut inner = self.lock_inner();
-        inner.fields[8] = encode_value(s.into_pyobject(py)?.as_any(), &self.encoding)?;
-        inner.attr_dict = None;
-        inner.attr_dict_dirty = false;
+        let value = encode_value(s.into_pyobject(py)?.as_any(), &self.encoding)?;
+        let old = {
+            let mut inner = self.lock_inner();
+            *inner
+                .fields
+                .get_mut(8)
+                .ok_or_else(|| PyIndexError::new_err("list index out of range"))? = value;
+            inner.attr_dict_dirty = false;
+            inner.attr_dict.take()
+        };
+        drop(old);
         Ok(())
     }
 
@@ -1239,8 +1390,7 @@ impl PyGTFProxy {
     }
 
     fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let mut inner = self.lock_inner();
-        let d = inner.ensure_attr_dict(py, false, &self.encoding)?;
+        let d = gff_dict(&self.inner, py, false, &self.encoding)?;
         let keys = d.bind(py).call_method0("keys")?;
         Ok(keys)
     }
@@ -1254,26 +1404,38 @@ impl PyGTFProxy {
         py: Python<'py>,
         key: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.lock_inner().getitem(py, key, false, &self.encoding)
+        gff_snapshot(&self.inner, py).getitem(py, key, false, &self.encoding)
     }
 
     fn __setitem__(&self, index: isize, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.lock_inner().setitem(index, value, &self.encoding)
+        let value = encode_value(value, &self.encoding)?;
+        let old = {
+            let mut inner = self.lock_inner();
+            let i = norm_index(index, inner.fields.len())?;
+            inner.fields[i] = value;
+            if i == 8 {
+                inner.attr_dict_dirty = false;
+                inner.attr_dict.take()
+            } else {
+                None
+            }
+        };
+        drop(old);
+        Ok(())
     }
 
     fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let inner = self.lock_inner();
+        let inner = gff_snapshot(&self.inner, py);
         fields_to_iter(py, &inner.fields, &self.encoding)
     }
 
     fn __contains__(&self, py: Python<'_>, key: &str) -> PyResult<bool> {
-        let mut inner = self.lock_inner();
-        let d = inner.ensure_attr_dict(py, false, &self.encoding)?;
+        let d = gff_dict(&self.inner, py, false, &self.encoding)?;
         d.bind(py).contains(key)
     }
 
     fn __str__(&self, py: Python<'_>) -> PyResult<String> {
-        self.lock_inner().to_raw_string(py, false, &self.encoding)
+        gff_snapshot(&self.inner, py).to_raw_string(py, false, &self.encoding)
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
@@ -1281,9 +1443,7 @@ impl PyGTFProxy {
     }
 
     fn __copy__(&self, py: Python<'_>) -> PyResult<Self> {
-        let fields = self
-            .lock_inner()
-            .snapshot_fields(py, false, &self.encoding)?;
+        let fields = gff_snapshot(&self.inner, py).snapshot_fields(py, false, &self.encoding)?;
         Ok(Self {
             encoding: self.encoding.clone(),
             inner: Mutex::new(GffInner::from_fields(fields)),
@@ -1295,9 +1455,7 @@ impl PyGTFProxy {
     }
 
     fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, Py<PyTuple>)> {
-        let fields = self
-            .lock_inner()
-            .snapshot_fields(py, false, &self.encoding)?;
+        let fields = gff_snapshot(&self.inner, py).snapshot_fields(py, false, &self.encoding)?;
         let state = fields_to_state_list(py, &fields)?;
         let args = (state, self.encoding.as_str()).into_pyobject(py)?.unbind();
         Ok((py.get_type::<Self>().into_any().unbind(), args))
@@ -1321,8 +1479,7 @@ impl PyGTFProxy {
                 )),
             };
         }
-        let a = self.lock_inner();
-        let b = other_proxy.get().lock_inner();
+        let (a, b) = gff_pair(&self.inner, &other_proxy.get().inner, py);
         a.compare_gff(
             &b,
             py,
@@ -1361,6 +1518,25 @@ impl PyGFF3Proxy {
 
 #[pymethods]
 impl PyGFF3Proxy {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(d) = &guard.attr_dict {
+            visit.call(d)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&self) {
+        let old = {
+            self.inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .attr_dict
+                .take()
+        };
+        drop(old);
+    }
+
     #[new]
     #[pyo3(signature = (data=None, encoding="ascii"))]
     fn new(data: Option<&Bound<'_, PyAny>>, encoding: &str) -> PyResult<Self> {
@@ -1376,15 +1552,15 @@ impl PyGFF3Proxy {
 
     #[getter]
     fn contig(&self, py: Python<'_>) -> PyResult<String> {
-        self.lock_inner().get_str_field(py, 0, &self.encoding)
+        gff_snapshot(&self.inner, py).get_str_field(py, 0, &self.encoding)
     }
     #[getter]
     fn source<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.lock_inner().get_dot_or_str(py, 1, &self.encoding)
+        gff_snapshot(&self.inner, py).get_dot_or_str(py, 1, &self.encoding)
     }
     #[getter]
     fn feature<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.lock_inner().get_dot_or_str(py, 2, &self.encoding)
+        gff_snapshot(&self.inner, py).get_dot_or_str(py, 2, &self.encoding)
     }
     #[getter]
     fn start(&self) -> PyResult<i64> {
@@ -1396,45 +1572,41 @@ impl PyGFF3Proxy {
     }
     #[getter]
     fn score<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.lock_inner().get_score(py, &self.encoding)
+        gff_snapshot(&self.inner, py).get_score(py, &self.encoding)
     }
     #[getter]
     fn strand<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.lock_inner().get_dot_or_str(py, 6, &self.encoding)
+        gff_snapshot(&self.inner, py).get_dot_or_str(py, 6, &self.encoding)
     }
     #[getter]
     fn frame<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.lock_inner().get_frame(py, &self.encoding)
+        gff_snapshot(&self.inner, py).get_frame(py, &self.encoding)
     }
     #[getter]
     fn attributes(&self, py: Python<'_>) -> PyResult<String> {
-        self.lock_inner()
-            .serialized_attributes(py, true, &self.encoding)
+        gff_snapshot(&self.inner, py).serialized_attributes(py, true, &self.encoding)
     }
 
     fn __getattr__<'py>(&self, py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyAny>> {
-        self.lock_inner().getattr(py, key, true, &self.encoding)
+        gff_snapshot(&self.inner, py).getattr(py, key, true, &self.encoding)
     }
 
     fn __setattr__(&self, py: Python<'_>, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.lock_inner()
-            .setattr(py, key, value, true, &self.encoding)
+        gff_setattr(&self.inner, py, key, value, true, &self.encoding)
     }
 
     #[pyo3(name = "setAttribute")]
     fn set_attribute(&self, py: Python<'_>, name: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut inner = self.lock_inner();
-        let d = inner.ensure_attr_dict(py, true, &self.encoding)?;
+        let d = gff_dict(&self.inner, py, true, &self.encoding)?;
         d.bind(py).set_item(name, value)?;
-        inner.attr_dict_dirty = true;
+        self.lock_inner().attr_dict_dirty = true;
         Ok(())
     }
 
     #[pyo3(name = "asDict")]
     fn as_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        let mut inner = self.lock_inner();
-        let d = inner.ensure_attr_dict(py, true, &self.encoding)?;
-        inner.attr_dict_dirty = true;
+        let d = gff_dict(&self.inner, py, true, &self.encoding)?;
+        self.lock_inner().attr_dict_dirty = true;
         Ok(d)
     }
 
@@ -1447,10 +1619,17 @@ impl PyGFF3Proxy {
     fn from_dict(&self, py: Python<'_>, d: &Bound<'_, PyDict>) -> PyResult<()> {
         let owned = d.copy()?.unbind();
         let s = format_attr_dict(py, &owned, true)?;
-        let mut inner = self.lock_inner();
-        inner.fields[8] = encode_value(s.into_pyobject(py)?.as_any(), &self.encoding)?;
-        inner.attr_dict = None;
-        inner.attr_dict_dirty = false;
+        let value = encode_value(s.into_pyobject(py)?.as_any(), &self.encoding)?;
+        let old = {
+            let mut inner = self.lock_inner();
+            *inner
+                .fields
+                .get_mut(8)
+                .ok_or_else(|| PyIndexError::new_err("list index out of range"))? = value;
+            inner.attr_dict_dirty = false;
+            inner.attr_dict.take()
+        };
+        drop(old);
         Ok(())
     }
 
@@ -1461,8 +1640,7 @@ impl PyGFF3Proxy {
     }
 
     fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let mut inner = self.lock_inner();
-        let d = inner.ensure_attr_dict(py, true, &self.encoding)?;
+        let d = gff_dict(&self.inner, py, true, &self.encoding)?;
         let keys = d.bind(py).call_method0("keys")?;
         Ok(keys)
     }
@@ -1476,26 +1654,38 @@ impl PyGFF3Proxy {
         py: Python<'py>,
         key: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.lock_inner().getitem(py, key, true, &self.encoding)
+        gff_snapshot(&self.inner, py).getitem(py, key, true, &self.encoding)
     }
 
     fn __setitem__(&self, index: isize, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.lock_inner().setitem(index, value, &self.encoding)
+        let value = encode_value(value, &self.encoding)?;
+        let old = {
+            let mut inner = self.lock_inner();
+            let i = norm_index(index, inner.fields.len())?;
+            inner.fields[i] = value;
+            if i == 8 {
+                inner.attr_dict_dirty = false;
+                inner.attr_dict.take()
+            } else {
+                None
+            }
+        };
+        drop(old);
+        Ok(())
     }
 
     fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let inner = self.lock_inner();
+        let inner = gff_snapshot(&self.inner, py);
         fields_to_iter(py, &inner.fields, &self.encoding)
     }
 
     fn __contains__(&self, py: Python<'_>, key: &str) -> PyResult<bool> {
-        let mut inner = self.lock_inner();
-        let d = inner.ensure_attr_dict(py, true, &self.encoding)?;
+        let d = gff_dict(&self.inner, py, true, &self.encoding)?;
         d.bind(py).contains(key)
     }
 
     fn __str__(&self, py: Python<'_>) -> PyResult<String> {
-        self.lock_inner().to_raw_string(py, true, &self.encoding)
+        gff_snapshot(&self.inner, py).to_raw_string(py, true, &self.encoding)
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
@@ -1503,9 +1693,7 @@ impl PyGFF3Proxy {
     }
 
     fn __copy__(&self, py: Python<'_>) -> PyResult<Self> {
-        let fields = self
-            .lock_inner()
-            .snapshot_fields(py, true, &self.encoding)?;
+        let fields = gff_snapshot(&self.inner, py).snapshot_fields(py, true, &self.encoding)?;
         Ok(Self {
             encoding: self.encoding.clone(),
             inner: Mutex::new(GffInner::from_fields(fields)),
@@ -1517,9 +1705,7 @@ impl PyGFF3Proxy {
     }
 
     fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, Py<PyTuple>)> {
-        let fields = self
-            .lock_inner()
-            .snapshot_fields(py, true, &self.encoding)?;
+        let fields = gff_snapshot(&self.inner, py).snapshot_fields(py, true, &self.encoding)?;
         let state = fields_to_state_list(py, &fields)?;
         let args = (state, self.encoding.as_str()).into_pyobject(py)?.unbind();
         Ok((py.get_type::<Self>().into_any().unbind(), args))
@@ -1543,8 +1729,7 @@ impl PyGFF3Proxy {
                 )),
             };
         }
-        let a = self.lock_inner();
-        let b = other_proxy.get().lock_inner();
+        let (a, b) = gff_pair(&self.inner, &other_proxy.get().inner, py);
         a.compare_gff(
             &b,
             py,
@@ -1588,7 +1773,7 @@ impl PyVCFProxy {
     }
 
     fn get_str_field(&self, py: Python<'_>, idx: usize) -> PyResult<String> {
-        let fields = self.lock_fields();
+        let fields = self.lock_fields().clone();
         match fields.get(idx) {
             Some(Some(b)) => decode_bytes(b, &self.encoding, py),
             _ => Ok(String::new()),
@@ -1632,7 +1817,7 @@ impl PyVCFProxy {
 
     #[getter]
     fn pos(&self) -> PyResult<i64> {
-        let fields = self.lock_fields();
+        let fields = self.lock_fields().clone();
         let b = fields.get(1).and_then(|o| o.as_deref()).unwrap_or(b"");
         let s = std::str::from_utf8(b)
             .map_err(|e| PyValueError::new_err(format!("invalid VCF pos: {e}")))?;
@@ -1647,7 +1832,13 @@ impl PyVCFProxy {
         if fields.len() <= 1 {
             return Err(PyIndexError::new_err("list index out of range"));
         }
-        fields[1] = Some((value + 1).to_string().into_bytes());
+        fields[1] = Some(
+            value
+                .checked_add(1)
+                .ok_or_else(|| PyValueError::new_err("coordinate overflow"))?
+                .to_string()
+                .into_bytes(),
+        );
         Ok(())
     }
 
@@ -1707,7 +1898,7 @@ impl PyVCFProxy {
 
     #[getter]
     fn format(&self, py: Python<'_>) -> PyResult<Option<String>> {
-        let fields = self.lock_fields();
+        let fields = self.lock_fields().clone();
         match fields.get(8) {
             Some(Some(b)) => Ok(Some(decode_bytes(b, &self.encoding, py)?)),
             Some(None) => Ok(Some(String::new())),
@@ -1728,7 +1919,7 @@ impl PyVCFProxy {
         py: Python<'py>,
         index: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let fields = self.lock_fields();
+        let fields = self.lock_fields().clone();
         let samples = if fields.len() > 9 { &fields[9..] } else { &[] };
         slice_raw_fields(py, samples, &self.encoding, index)
     }
@@ -1743,7 +1934,7 @@ impl PyVCFProxy {
     }
 
     fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let fields = self.lock_fields();
+        let fields = self.lock_fields().clone();
         let samples = if fields.len() > 9 { &fields[9..] } else { &[] };
         fields_to_iter(py, samples, &self.encoding)
     }
@@ -1769,7 +1960,7 @@ impl PyVCFProxy {
     }
 
     fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, Py<PyTuple>)> {
-        let fields = self.lock_fields();
+        let fields = self.lock_fields().clone();
         let state = fields_to_state_list(py, &fields)?;
         let args = (state, self.encoding.as_str()).into_pyobject(py)?.unbind();
         Ok((py.get_type::<Self>().into_any().unbind(), args))
@@ -1847,7 +2038,7 @@ impl PyTabixIterator {
     }
 }
 
-#[pyclass(name = "TabixFile", module = "pysamx")]
+#[pyclass(name = "TabixFile", module = "pysamx", subclass)]
 pub struct PyTabixFile {
     filename: String,
     encoding: String,
@@ -2132,11 +2323,14 @@ fn tabix_index(
         keep_original,
         csi,
     };
-    tabix::tabix_index(Path::new(&path_str), &opts).map_err(|e| match e.kind() {
-        std::io::ErrorKind::AlreadyExists => PyOSError::new_err(e.to_string()),
-        std::io::ErrorKind::InvalidInput => PyValueError::new_err(e.to_string()),
-        _ => io_err(e),
-    })
+    filename
+        .py()
+        .detach(|| tabix::tabix_index(Path::new(&path_str), &opts))
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => PyOSError::new_err(e.to_string()),
+            std::io::ErrorKind::InvalidInput => PyValueError::new_err(e.to_string()),
+            _ => io_err(e),
+        })
 }
 
 #[pyfunction]
