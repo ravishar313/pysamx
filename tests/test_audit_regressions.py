@@ -1299,11 +1299,12 @@ def test_r7_bcf_zero_length_format_and_cell_cap_rejected(tmp_path: Path) -> None
         list(pysamx.VariantFile(bcf_p))
     assert (time.perf_counter() - t0) < 3.0
 
-    # Also test under-cell-cap zero-length FORMAT payload (10 samples x 2 fields = 20 cells)
+    # Under-cell-cap invalid non-string / type-0 empty FORMAT payload and duplicate FORMAT key must fail.
     h_small = (
         "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n"
-        '##FORMAT=<ID=F0,Number=1,Type=String,Description="f0">\n'
-        '##FORMAT=<ID=F1,Number=1,Type=String,Description="f1">\n'
+        '##FORMAT=<ID=F0,Number=1,Type=Integer,Description="f0">\n'
+        '##FORMAT=<ID=FT,Number=1,Type=String,Description="ft">\n'
+        '##FORMAT=<ID=SV,Number=.,Type=String,Description="sv">\n'
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t"
         + "\t".join(f"S{i}" for i in range(10))
         + "\n\x00"
@@ -1312,17 +1313,67 @@ def test_r7_bcf_zero_length_format_and_cell_cap_rejected(tmp_path: Path) -> None
         struct.pack("<iiiIHHI", 0, 0, 1, 0x7F800001, 0, 1, (2 << 24) | 10)
         + b"\x07\x17A\x00"
     )
-    indiv_small = b"\x11\x01\x07\x11\x02\x07"
-    small_p = tmp_path / "zero_fmt_small.bcf"
-    small_p.write_bytes(
+    # 1) Empty int8 (0x01) + empty type-0 (0x00) rejected
+    for bad_indiv in (b"\x11\x01\x01\x11\x02\x07", b"\x11\x01\x00\x11\x02\x07"):
+        small_p = tmp_path / f"bad_empty_{bad_indiv[2]}.bcf"
+        small_p.write_bytes(
+            b"BCF\x02\x02"
+            + struct.pack("<I", len(h_small))
+            + h_small
+            + struct.pack("<II", len(shared_small), len(bad_indiv))
+            + shared_small
+            + bad_indiv
+        )
+        with pytest.raises(ValueError):
+            list(pysamx.VariantFile(small_p))
+
+    # 2) Duplicate FORMAT key (F0 repeated twice) rejected instead of misattributing values
+    dup_indiv = b"\x11\x01\x11" + bytes([1] * 10) + b"\x11\x01\x11" + bytes([2] * 10)
+    dup_p = tmp_path / "dup_fmt.bcf"
+    dup_p.write_bytes(
         b"BCF\x02\x02"
         + struct.pack("<I", len(h_small))
         + h_small
-        + struct.pack("<II", len(shared_small), len(indiv_small))
+        + struct.pack("<II", len(shared_small), len(dup_indiv))
         + shared_small
-        + indiv_small
+        + dup_indiv
     )
     with pytest.raises(ValueError):
-        list(pysamx.VariantFile(small_p))
+        list(pysamx.VariantFile(dup_p))
+
+    # 3) Valid htslib-style trailing-dropped string FORMAT (type 7 length 0) & self ("",) roundtrip MUST pass
+    legit_indiv = b"\x11\x02\x07\x11\x03\x07"
+    legit_p = tmp_path / "legit_type7_zero.bcf"
+    legit_p.write_bytes(
+        b"BCF\x02\x02"
+        + struct.pack("<I", len(h_small))
+        + h_small
+        + struct.pack("<II", len(shared_small), len(legit_indiv))
+        + shared_small
+        + legit_indiv
+    )
+    with pysamx.VariantFile(legit_p) as vf:
+        recs = list(vf)
+        assert len(recs) == 1
+        assert list(recs[0].format.keys()) == ["FT", "SV"]
+        assert recs[0].samples["S0"]["FT"] is None
+        assert recs[0].samples["S0"]["SV"] == (None,)
+
+    # Self-roundtrip of sample["SV"] = ("",) written to BCF and read back
+    vh = pysamx.VariantHeader()
+    vh.contigs.add("chr1", length=1000)
+    vh.formats.add("GT", 1, "String", "Genotype")
+    vh.formats.add("SV", ".", "String", "String array")
+    vh.add_sample("S1")
+    self_bcf = tmp_path / "self_empty_str_array.bcf"
+    with pysamx.VariantFile(self_bcf, "wb", header=vh) as w:
+        r = w.new_record(contig="chr1", start=1, stop=2, alleles=("A", "C"))
+        r.samples[0]["GT"] = (0, 1)
+        r.samples[0]["SV"] = ("",)
+        w.write(r)
+    with pysamx.VariantFile(self_bcf) as vf:
+        recs = list(vf)
+        assert len(recs) == 1
+        assert recs[0].samples["S1"]["GT"] == (0, 1)
 
 

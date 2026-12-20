@@ -2293,6 +2293,7 @@ fn decode_bcf_record(
         ));
     }
     {
+        let mut seen_keys = std::collections::HashSet::with_capacity(n_fmt);
         let mut check_off = 0usize;
         for _ in 0..n_fmt {
             let key_idx = bcf_typed_int_index(indiv, &mut check_off)?;
@@ -2302,14 +2303,28 @@ fn decode_bcf_record(
                     "invalid BCF FORMAT key id",
                 ));
             }
-            let (_ty, width, stride) = bcf_typed_header_and_len(indiv, &mut check_off)?;
+            if !seen_keys.insert(key_idx) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate BCF FORMAT key",
+                ));
+            }
+            let (ty, width, stride) = bcf_typed_header_and_len(indiv, &mut check_off)?;
+            if ty == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid BCF FORMAT type",
+                ));
+            }
             let payload_len = stride
                 .checked_mul(width)
                 .and_then(|v| v.checked_mul(n_sample))
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid BCF FORMAT length")
                 })?;
-            if payload_len == 0 && n_sample > 0 {
+            // Type 7 (string/char) with length 0 is valid in htslib/BCF2 (e.g. trailing dropped
+            // string FORMAT fields or all-empty string arrays); reject empty non-string payloads.
+            if payload_len == 0 && n_sample > 0 && ty != 7 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid empty BCF FORMAT payload",
@@ -3843,8 +3858,7 @@ mod vcf_regressions {
             assert!(res.is_err(), "expected error for fake l_text={fake_len}");
         }
 
-        // Zero-length FORMAT payload with n_sample > 0 must be rejected before allocation.
-        let mut zero_fmt = valid[..rec_off].to_vec();
+        // Invalid empty non-string / type-0 FORMAT payloads with n_sample > 0 must be rejected.
         let l_shared = u32::from_le_bytes([
             valid[rec_off],
             valid[rec_off + 1],
@@ -3852,17 +3866,19 @@ mod vcf_regressions {
             valid[rec_off + 3],
         ]) as usize;
         let shared_slice = &valid[rec_off + 8..rec_off + 8 + l_shared];
-        let bad_indiv = [0x11u8, 0x01u8, 0x07u8];
-        zero_fmt.extend_from_slice(&(l_shared as u32).to_le_bytes());
-        zero_fmt.extend_from_slice(&(bad_indiv.len() as u32).to_le_bytes());
-        zero_fmt.extend_from_slice(shared_slice);
-        zero_fmt.extend_from_slice(&bad_indiv);
-        let (mut rz, rhz, _, _) = VariantReader::open(
-            SeekableInput::Custom(Box::new(Cursor::new(zero_fmt))),
-            Some(VariantFormat::BcfUncompressed),
-        )?;
-        let mut outz = RecordBuf::default();
-        assert!(rz.read_record(&rhz, &mut outz).is_err());
+        for bad_indiv in [[0x11u8, 0x01u8, 0x00u8], [0x11u8, 0x01u8, 0x01u8]] {
+            let mut zero_fmt = valid[..rec_off].to_vec();
+            zero_fmt.extend_from_slice(&(l_shared as u32).to_le_bytes());
+            zero_fmt.extend_from_slice(&(bad_indiv.len() as u32).to_le_bytes());
+            zero_fmt.extend_from_slice(shared_slice);
+            zero_fmt.extend_from_slice(&bad_indiv);
+            let (mut rz, rhz, _, _) = VariantReader::open(
+                SeekableInput::Custom(Box::new(Cursor::new(zero_fmt))),
+                Some(VariantFormat::BcfUncompressed),
+            )?;
+            let mut outz = RecordBuf::default();
+            assert!(rz.read_record(&rhz, &mut outz).is_err());
+        }
         Ok(())
     }
 }
