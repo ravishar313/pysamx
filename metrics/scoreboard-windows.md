@@ -1,8 +1,8 @@
 # pysamx vs pysam 0.24.1 Scoreboard
 
-- **Git:** `327cdd6` (dirty=False)
+- **Git:** `fc3d956` (dirty=False)
 - **pysam HAVE_LIBDEFLATE:** `None`
-- **Generated (UTC):** 2026-12-19T23:52:25.877393+00:00
+- **Generated (UTC):** 2026-12-20T13:12:15.254185+00:00
 - **Dataset tier:** `large` (`C:\large`)
 - **Mode:** full (warmup=1, runs=3)
 - **CPU pinning:** `none` (taskset=False)
@@ -15,46 +15,46 @@
 
 | Benchmark | Threads | pysam median (IQR) | pysamx median (IQR) | Speedup | pysam RSS (MiB) | pysamx RSS (MiB) |
 |---|---:|---:|---:|---:|---:|---:|
-| `bam_scan_bare` | threads=1 | — | 1.621 s (10.3 ms) | — | — | 23.9 |
-| `bam_scan_bare` | default (pysamx 4t vs pysam 1t) | — | 758.3 ms (12.9 ms) | — | — | 29.9 |
-| `bam_scan_fields` | threads=1 | — | 3.243 s (12.2 ms) | — | — | 23.6 |
-| `bam_scan_fields` | default (pysamx 4t vs pysam 1t) | — | 2.337 s (28.0 ms) | — | — | 30.0 |
-| `bam_scan_full` | threads=1 | — | 2.230 s (3.6 ms) | — | — | 24.0 |
-| `bam_scan_full` | default (pysamx 4t vs pysam 1t) | — | 1.996 s (12.9 ms) | — | — | 30.2 |
-| `tabix_fetch_100win` | threads=1 | — | 145.7 ms (0.1 ms) | — | — | 21.1 |
-| `tabix_fetch_100win` | default (pysamx 4t vs pysam 1t) | — | 145.1 ms (0.1 ms) | — | — | 21.1 |
-| `vcf_scan` | threads=1 | — | 152.2 ms (0.6 ms) | — | — | 21.7 |
-| `vcf_scan` | default (pysamx 4t vs pysam 1t) | — | 152.3 ms (1.1 ms) | — | — | 21.7 |
-| `bcf_scan` | threads=1 | — | 180.2 ms (0.4 ms) | — | — | 21.4 |
-| `bcf_scan` | default (pysamx 4t vs pysam 1t) | — | 339.9 ms (1.1 ms) | — | — | 21.4 |
-| `bam_scan_tags` | threads=1 | — | 2.104 s (3.4 ms) | — | — | 23.9 |
-| `bam_scan_tags` | default (pysamx 4t vs pysam 1t) | — | 1.256 s (21.6 ms) | — | — | 30.4 |
-| `bam_fetch_100win` | threads=1 | — | 3.407 s (36.8 ms) | — | — | 24.9 |
-| `bam_fetch_100win` | default (pysamx 4t vs pysam 1t) | — | 1.994 s (43.6 ms) | — | — | 36.8 |
-| `bam_write_500k` | threads=1 | — | 4.906 s (7.0 ms) | — | — | 24.0 |
-| `bam_write_500k` | default (pysamx 4t vs pysam 1t) | — | 1.987 s (10.0 ms) | — | — | 31.5 |
-| `cram_scan_500k` | threads=1 | — | 1.026 s (59.1 ms) | — | — | 44.7 |
-| `cram_scan_500k` | default (pysamx 4t vs pysam 1t) | — | 1.019 s (58.0 ms) | — | — | 43.9 |
-| `pileup_10kb_nobaq` | threads=1 | — | 18.9 ms (1.4 ms) | — | — | 24.3 |
-| `pileup_10kb_nobaq` | default (pysamx 4t vs pysam 1t) | — | 23.4 ms (0.2 ms) | — | — | 31.2 |
-| `pileup_10kb_baq` | threads=1 | — | 116.2 ms (0.7 ms) | — | — | 87.4 |
-| `pileup_10kb_baq` | default (pysamx 4t vs pysam 1t) | — | 121.1 ms (0.9 ms) | — | — | 93.7 |
-| `count_coverage_100kb` | threads=1 | — | 42.5 ms (1.2 ms) | — | — | 27.5 |
-| `count_coverage_100kb` | default (pysamx 4t vs pysam 1t) | — | 45.0 ms (0.2 ms) | — | — | 38.6 |
-| `faidx_10k_windows` | threads=1 | — | 129.0 ms (0.7 ms) | — | — | 24.0 |
-| `faidx_10k_windows` | default (pysamx 4t vs pysam 1t) | — | 133.9 ms (2.8 ms) | — | — | 23.8 |
-| `fastx_500k_gz` | threads=1 | — | 811.3 ms (2.9 ms) | — | — | 20.7 |
-| `fastx_500k_gz` | default (pysamx 4t vs pysam 1t) | — | 813.2 ms (1.3 ms) | — | — | 20.9 |
-| `cli_flagstat_2m` | threads=1 | — | 857.3 ms (236.4 ms) | — | — | 41.5 |
-| `cli_flagstat_2m` | default (pysamx 4t vs pysam 1t) | — | 314.0 ms (36.2 ms) | — | — | 38.4 |
-| `import_time` | default (pysamx 4t vs pysam 1t) | — | 57.8 ms (1.8 ms) | — | — | 17.0 |
+| `bam_scan_bare` | threads=1 | — | 1.601 s (12.0 ms) | — | — | 23.6 |
+| `bam_scan_bare` | default (pysamx 4t vs pysam 1t) | — | 781.9 ms (17.1 ms) | — | — | 30.1 |
+| `bam_scan_fields` | threads=1 | — | 3.204 s (12.0 ms) | — | — | 24.0 |
+| `bam_scan_fields` | default (pysamx 4t vs pysam 1t) | — | 2.397 s (36.0 ms) | — | — | 30.2 |
+| `bam_scan_full` | threads=1 | — | 2.220 s (19.7 ms) | — | — | 23.7 |
+| `bam_scan_full` | default (pysamx 4t vs pysam 1t) | — | 2.013 s (10.6 ms) | — | — | 30.1 |
+| `tabix_fetch_100win` | threads=1 | — | 181.0 ms (1.8 ms) | — | — | 21.2 |
+| `tabix_fetch_100win` | default (pysamx 4t vs pysam 1t) | — | 147.0 ms (0.2 ms) | — | — | 21.0 |
+| `vcf_scan` | threads=1 | — | 153.2 ms (1.0 ms) | — | — | 21.6 |
+| `vcf_scan` | default (pysamx 4t vs pysam 1t) | — | 154.9 ms (1.3 ms) | — | — | 21.7 |
+| `bcf_scan` | threads=1 | — | 177.6 ms (0.6 ms) | — | — | 21.5 |
+| `bcf_scan` | default (pysamx 4t vs pysam 1t) | — | 178.1 ms (1.0 ms) | — | — | 21.6 |
+| `bam_scan_tags` | threads=1 | — | 2.113 s (13.6 ms) | — | — | 23.8 |
+| `bam_scan_tags` | default (pysamx 4t vs pysam 1t) | — | 1.291 s (25.9 ms) | — | — | 30.1 |
+| `bam_fetch_100win` | threads=1 | — | 3.413 s (6.6 ms) | — | — | 24.4 |
+| `bam_fetch_100win` | default (pysamx 4t vs pysam 1t) | — | 2.108 s (11.0 ms) | — | — | 36.9 |
+| `bam_write_500k` | threads=1 | — | 4.933 s (29.7 ms) | — | — | 23.9 |
+| `bam_write_500k` | default (pysamx 4t vs pysam 1t) | — | 2.000 s (19.9 ms) | — | — | 31.8 |
+| `cram_scan_500k` | threads=1 | — | 1.069 s (50.1 ms) | — | — | 44.0 |
+| `cram_scan_500k` | default (pysamx 4t vs pysam 1t) | — | 1.085 s (57.1 ms) | — | — | 43.6 |
+| `pileup_10kb_nobaq` | threads=1 | — | 18.1 ms (0.2 ms) | — | — | 24.6 |
+| `pileup_10kb_nobaq` | default (pysamx 4t vs pysam 1t) | — | 23.0 ms (0.6 ms) | — | — | 30.8 |
+| `pileup_10kb_baq` | threads=1 | — | 118.0 ms (1.0 ms) | — | — | 87.1 |
+| `pileup_10kb_baq` | default (pysamx 4t vs pysam 1t) | — | 123.1 ms (0.7 ms) | — | — | 93.7 |
+| `count_coverage_100kb` | threads=1 | — | 46.7 ms (1.9 ms) | — | — | 27.4 |
+| `count_coverage_100kb` | default (pysamx 4t vs pysam 1t) | — | 44.4 ms (0.6 ms) | — | — | 38.9 |
+| `faidx_10k_windows` | threads=1 | — | 137.6 ms (2.9 ms) | — | — | 24.1 |
+| `faidx_10k_windows` | default (pysamx 4t vs pysam 1t) | — | 135.5 ms (1.6 ms) | — | — | 23.8 |
+| `fastx_500k_gz` | threads=1 | — | 860.0 ms (2.0 ms) | — | — | 20.8 |
+| `fastx_500k_gz` | default (pysamx 4t vs pysam 1t) | — | 848.8 ms (5.2 ms) | — | — | 20.7 |
+| `cli_flagstat_2m` | threads=1 | — | 880.6 ms (61.4 ms) | — | — | 41.6 |
+| `cli_flagstat_2m` | default (pysamx 4t vs pysam 1t) | — | 321.5 ms (29.7 ms) | — | — | 38.0 |
+| `import_time` | default (pysamx 4t vs pysam 1t) | — | 57.1 ms (0.2 ms) | — | — | 16.7 |
 
 ## Track B — Fast Paths & Free-threaded 3.14t Scaling
 
 | Benchmark | Status | Baseline median | Fast-path median | Speedup / Detail |
 |---|---|---:|---:|---|
-| `filtered_scan` | ok | 1.797 s | 1.709 s | **1.05×** |
-| `bam_to_polars` | ok | 32.1 ms | 23.0 ms | **1.40×** |
-| `coverage_numpy` | ok | 41.6 ms | 26.8 ms | **1.55×** |
-| `multi_region_bed (500 regions, threads=1)` | ok | 1.187 s | 24.5 ms | **48.47×** |
-| `ft314_scaling` | ok (gil=False) | — | — | 1t=0.247s (1.0×), 2t=0.129s (1.91×), 4t=0.083s (2.99×), 8t=0.075s (3.28×) |
+| `filtered_scan` | ok | 1.843 s | 1.723 s | **1.07×** |
+| `bam_to_polars` | ok | 33.6 ms | 25.0 ms | **1.35×** |
+| `coverage_numpy` | ok | 43.0 ms | 27.9 ms | **1.54×** |
+| `multi_region_bed (500 regions, threads=1)` | ok | 1.181 s | 24.8 ms | **47.55×** |
+| `ft314_scaling` | ok (gil=False) | — | — | 1t=0.244s (1.0×), 2t=0.133s (1.84×), 4t=0.079s (3.11×), 8t=0.074s (3.28×) |
