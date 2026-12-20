@@ -1,6 +1,6 @@
 {
   "arch": "x86_64",
-  "bench_summary": "scan=533ms (5.17\u00d7), cov=34.0ms (9.43\u00d7)",
+  "bench_summary": "scan=577ms (4.78\u00d7), cov=33.6ms (9.48\u00d7)",
   "cargo_test_ok": true,
   "digests": {
     "large/chr20_2M_bam": "2013896:26348531ecfa024c",
@@ -29,5 +29,5 @@
   "pytest_ok": true,
   "pytest_passed": 130,
   "python": "3.12.16",
-  "timestamp_utc": "2026-12-20T00:35:20.172081+00:00"
+  "timestamp_utc": "2026-12-20T13:44:16.793225+00:00"
 }
