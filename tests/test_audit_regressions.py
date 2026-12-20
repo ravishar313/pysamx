@@ -1234,8 +1234,14 @@ def test_r6_variant_filter_add_semantics(tmp_path: Path) -> None:
             r_pass.filter.add("nope")
         with pytest.raises(KeyError):
             r_pass.filter.add("")
+        with pytest.raises(KeyError):
+            r_pass.filter.add(b"\xff\xfe")
         with pytest.raises(TypeError):
             r_pass.filter.add(123)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            r_pass.filter.add(bytearray(b"LowQual"))  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            r_pass.filter.add([76, 111])  # type: ignore[arg-type]
 
         out_bcf = tmp_path / "filt_out.bcf"
         with pysamx.VariantFile(out_bcf, "wb", header=vf.header) as w:
@@ -1256,4 +1262,67 @@ def test_r6_corrupt_fai_negative_length_no_panic(tmp_path: Path) -> None:
         assert f.fetch("chr1") == ""
         assert f.fetch("chr1", 0, 4) == ""
         assert f.fetch(region="chr1:1-4") == ""
+
+
+def test_r7_bcf_zero_length_format_and_cell_cap_rejected(tmp_path: Path) -> None:
+    """Zero-length BCF FORMAT payloads and >16M sample*format matrices must fail before allocation."""
+    import gzip
+    import struct
+    import time
+
+    n_samples = 100_000
+    n_fmt = 200  # 20M cells > 16M cap
+    fmt_lines = "".join(
+        f'##FORMAT=<ID=F{i},Number=1,Type=String,Description="f{i}">\n' for i in range(n_fmt)
+    )
+    sample_cols = "\t".join(f"S{i}" for i in range(n_samples))
+    hdr_bytes = (
+        f"##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n{fmt_lines}"
+        f"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_cols}\n\x00"
+    ).encode()
+    n_fmt_sample = (n_fmt << 24) | n_samples
+    shared = (
+        struct.pack("<iiiIHHI", 0, 0, 1, 0x7F800001, 0, 1, n_fmt_sample)
+        + b"\x07"  # ID "."
+        + b"\x17A"  # REF "A"
+        + b"\x00"  # FILTER empty
+    )
+    # 200 zero-length string FORMAT fields (key_idx 1..200)
+    indiv = b"".join(struct.pack("<BHB", 0x12, i + 1, 0x07) for i in range(n_fmt))
+    bcf_p = tmp_path / "zero_fmt_200x100k.bcf"
+    with gzip.open(bcf_p, "wb", compresslevel=1) as gz:
+        gz.write(b"BCF\x02\x02" + struct.pack("<I", len(hdr_bytes)) + hdr_bytes)
+        gz.write(struct.pack("<II", len(shared), len(indiv)) + shared + indiv)
+
+    t0 = time.perf_counter()
+    with pytest.raises(ValueError):
+        list(pysamx.VariantFile(bcf_p))
+    assert (time.perf_counter() - t0) < 3.0
+
+    # Also test under-cell-cap zero-length FORMAT payload (10 samples x 2 fields = 20 cells)
+    h_small = (
+        "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n"
+        '##FORMAT=<ID=F0,Number=1,Type=String,Description="f0">\n'
+        '##FORMAT=<ID=F1,Number=1,Type=String,Description="f1">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t"
+        + "\t".join(f"S{i}" for i in range(10))
+        + "\n\x00"
+    ).encode()
+    shared_small = (
+        struct.pack("<iiiIHHI", 0, 0, 1, 0x7F800001, 0, 1, (2 << 24) | 10)
+        + b"\x07\x17A\x00"
+    )
+    indiv_small = b"\x11\x01\x07\x11\x02\x07"
+    small_p = tmp_path / "zero_fmt_small.bcf"
+    small_p.write_bytes(
+        b"BCF\x02\x02"
+        + struct.pack("<I", len(h_small))
+        + h_small
+        + struct.pack("<II", len(shared_small), len(indiv_small))
+        + shared_small
+        + indiv_small
+    )
+    with pytest.raises(ValueError):
+        list(pysamx.VariantFile(small_p))
+
 

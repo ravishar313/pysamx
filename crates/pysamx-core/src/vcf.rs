@@ -2261,6 +2261,7 @@ fn decode_bcf_record(
         }
         rec.info_mut().insert(key.to_owned(), value);
     }
+    const MAX_BCF_SAMPLE_CELLS: usize = 16 * 1024 * 1024;
     let samples = raw.samples()?;
     let indiv = samples.as_ref();
     let n_fmt = samples.format_count();
@@ -2280,10 +2281,27 @@ fn decode_bcf_record(
             "invalid BCF FORMAT count",
         ));
     }
+    if n_sample
+        .checked_mul(n_fmt)
+        .is_none_or(|cells| cells > MAX_BCF_SAMPLE_CELLS)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "BCF record sample-format matrix ({n_sample} x {n_fmt}) exceeds cell limit ({MAX_BCF_SAMPLE_CELLS})"
+            ),
+        ));
+    }
     {
         let mut check_off = 0usize;
         for _ in 0..n_fmt {
-            let _key_idx = bcf_typed_int_index(indiv, &mut check_off)?;
+            let key_idx = bcf_typed_int_index(indiv, &mut check_off)?;
+            if header.string_maps().strings().get_index(key_idx).is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid BCF FORMAT key id",
+                ));
+            }
             let (_ty, width, stride) = bcf_typed_header_and_len(indiv, &mut check_off)?;
             let payload_len = stride
                 .checked_mul(width)
@@ -2291,6 +2309,12 @@ fn decode_bcf_record(
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid BCF FORMAT length")
                 })?;
+            if payload_len == 0 && n_sample > 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid empty BCF FORMAT payload",
+                ));
+            }
             let payload_end = check_off.checked_add(payload_len).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid BCF FORMAT length")
             })?;
@@ -3818,6 +3842,27 @@ mod vcf_regressions {
             );
             assert!(res.is_err(), "expected error for fake l_text={fake_len}");
         }
+
+        // Zero-length FORMAT payload with n_sample > 0 must be rejected before allocation.
+        let mut zero_fmt = valid[..rec_off].to_vec();
+        let l_shared = u32::from_le_bytes([
+            valid[rec_off],
+            valid[rec_off + 1],
+            valid[rec_off + 2],
+            valid[rec_off + 3],
+        ]) as usize;
+        let shared_slice = &valid[rec_off + 8..rec_off + 8 + l_shared];
+        let bad_indiv = [0x11u8, 0x01u8, 0x07u8];
+        zero_fmt.extend_from_slice(&(l_shared as u32).to_le_bytes());
+        zero_fmt.extend_from_slice(&(bad_indiv.len() as u32).to_le_bytes());
+        zero_fmt.extend_from_slice(shared_slice);
+        zero_fmt.extend_from_slice(&bad_indiv);
+        let (mut rz, rhz, _, _) = VariantReader::open(
+            SeekableInput::Custom(Box::new(Cursor::new(zero_fmt))),
+            Some(VariantFormat::BcfUncompressed),
+        )?;
+        let mut outz = RecordBuf::default();
+        assert!(rz.read_record(&rhz, &mut outz).is_err());
         Ok(())
     }
 }

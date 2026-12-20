@@ -2239,11 +2239,18 @@ impl PyVariantRecordFilter {
     }
 
     fn add(&self, name: &Bound<'_, PyAny>) -> PyResult<()> {
-        let s: String = if let Ok(st) = name.extract::<String>() {
-            st
-        } else if let Ok(b) = name.extract::<Vec<u8>>() {
-            String::from_utf8(b)
-                .map_err(|_| PyValueError::new_err("filter name must be valid UTF-8"))?
+        let s: String = if let Ok(st) = name.cast::<PyString>() {
+            st.to_str()?.to_owned()
+        } else if let Ok(b) = name.cast::<PyBytes>() {
+            match std::str::from_utf8(b.as_bytes()) {
+                Ok(v) => v.to_owned(),
+                Err(_) => {
+                    return Err(PyKeyError::new_err(format!(
+                        "Invalid filter: {:?}",
+                        b.as_bytes()
+                    )));
+                }
+            }
         } else {
             return Err(PyTypeError::new_err(
                 "Argument must be string, bytes or unicode.",
