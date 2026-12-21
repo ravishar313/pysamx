@@ -2,6 +2,18 @@
 
 **A fast, memory-safe Rust/PyO3 replacement for `pysam` — built on [`samx-core`](https://github.com/ravishar313/samx) and `noodles`, supporting Windows, macOS, Linux, and free-threaded Python (`3.14t`).**
 
+## Install
+
+**PyPI (Windows, macOS & Linux — 35 prebuilt wheels for CPython `3.9–3.14` + `3.14t`, no compiler needed):**
+```sh
+pip install pysamx
+# or
+uv add pysamx
+```
+Installing from PyPI automatically pulls `samx>=0.3.0` for `pysam.<samtools_cmd>()` CLI wrappers. Prebuilt wheels cover Linux `manylinux_2_28` (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and native Windows (`x64`), plus an `sdist` source tarball on [PyPI](https://pypi.org/project/pysamx/) and [GitHub Releases](https://github.com/ravishar313/pysamx/releases).
+
+**Bioconda (in review — all CI checks passing):** [bioconda/bioconda-recipes#73773](https://github.com/bioconda/bioconda-recipes/pull/73773) (`linux-64`, `linux-aarch64`, `osx-64`, `osx-arm64`, with BioContainers generated automatically on merge).
+
 ## Highlights
 
 - **Zero system `libhts` / `htslib` dependency:** Compiled via Rust and PyO3 `0.30.1` (`gil_used = false`) on `samx-core` and `noodles` (Cargo dependencies include C-sys crates `libdeflate-sys` and `ring` built automatically via `cc` at wheel build time — no system `htslib`, `libcurl`, or WSL required).
@@ -118,7 +130,7 @@ Verified natively from the same clean build (**`e44daed`**, `dirty=False`) on **
 - **Bidirectional cross-read vs `pysam 0.24.1`:** 100% pass in **both directions** (`pysamx -> pysam` and `pysam -> pysamx`) across BAM, SAM, CRAM, BGZF, Tabix (`.tbi`/`.csi`), VCF.gz (`.tbi`), and BCF (`.csi`), including indexed fetch for Tabix/VCF/BCF indexes (BAM `.bai`/`.crai` indexing is delegated to `samx` CLI), verified on Linux (Docker) and macOS (native).
 - **Free-threaded `CPython 3.14t` (`_is_gil_enabled() == False`):** Passed natively on Linux (`3.14.10t`, 91 passed, 1 skipped), Windows 11 (`3.14.10t`, 89 passed, 3 skipped), and macOS `arm64` (`3.14.5t`, 89 passed, 3 skipped) — including all audit regressions — with `3.09–3.40×` multi-thread scaling across all three OSes.
 - **Upstream `pysam 0.24.1` pytest suite (via `pysamx.install_as_pysam()`):** **906 passed, 11 failed, 94 errors, 5 skipped** in the strict unmodified run ([`metrics/upstream_pysam_0_24_1.json`](metrics/upstream_pysam_0_24_1.json) with exact `git_sha`/`git_dirty`/`timestamp_utc` and JUnit test IDs for every failure/error) — **100%** on `AlignedSegment_test.py` (182/182), `AlignmentFileHeader_test.py` (41/41), `VariantFile_test.py` (63/63), `VariantRecord_test.py` (12/12), `faidx_test.py` (43/43), `tabixproxies_test.py` (46/46), and `test_samtools_python.py` (4/4); `StreamFiledescriptors_test.py` (1 passed, 1 skipped); `AlignmentFile_test.py` (363/368 — the 5 failures are `StringIO` exception type, BGZF compressed-block byte-length equality in `testBAMWholeFile`, and 3 remote-I/O tests: local HTTP `samtools view`, plus external S3 and GCS); `AlignmentFilePileup_test.py` (30/32 — remaining 2 test pysam's post-iteration `ValueError`); `compile_test.py` (0/3, 2 skipped — Cython C-ABI out of scope); `tabix_test.py` (121 passed, 1 failed, 92 setup errors from omitted legacy `pysam.VCF`); `samtools_test.py` and `typechecking_test.py` (1 collection error each from omitted `pysam.bcftools`). Separately, running `--audit-blocked` ([`metrics/upstream_pysam_0_24_1_audit_blocked.json`](metrics/upstream_pysam_0_24_1_audit_blocked.json)) with temporary stubs for the omitted legacy `pysam.VCF` and `pysam.bcftools` import blockers achieves **46/46 (100%)** on `TestVCFFromVariantFile` and **10/13** on `samtools_test.py` (see [`KNOWN_DIFFERENCES.md`](KNOWN_DIFFERENCES.md)).
-- **Licensing & CI workflows (configured, pre-push):** Dual-licensed `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`), automated [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) (`scripts/third_party_notices.py --check`) and `licenses/*` bundled into wheels via PEP 639 `license-files`, GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), building inside an explicit `.venv` with `samx==0.3.0` on Linux, macOS, Windows, and `3.14t`, plus `stubtest` and native `pysam==0.24.1` differential/cross-read gates), and multi-platform PyPI wheel workflow ([`.github/workflows/pypi.yml`](.github/workflows/pypi.yml); depends on `samx>=0.3.0`, which publishes binary wheels for `x86_64`/`aarch64` Linux glibc, macOS, and Windows `x64`). These workflows have not yet executed on GitHub Actions because the repository is local/pre-push.
+- **Licensing & CI workflows:** Dual-licensed `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`), automated [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) (`scripts/third_party_notices.py --check`) and `licenses/*` bundled into wheels via PEP 639 `license-files`, GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), 4/4 jobs passing on Linux, free-threaded `3.14t`, macOS, and Windows including `stubtest` and native `pysam==0.24.1` differential/cross-read gates), and multi-platform PyPI wheel workflow ([`.github/workflows/pypi.yml`](.github/workflows/pypi.yml), 18/18 jobs passing and publishing 35 wheels + `sdist` to PyPI).
 
 ## Build & Verify (Dev via `helium`, Windows VM, and macOS)
 
