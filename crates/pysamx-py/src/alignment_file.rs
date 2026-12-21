@@ -71,9 +71,26 @@ fn extract_coord(obj: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<Option<
     if obj.is_none() {
         return Ok(None);
     }
-    let val: i128 = obj
-        .extract()
-        .map_err(|_| PyValueError::new_err(format!("{name} out of range")))?;
+    let val: i128 = if let Ok(v) = obj.extract::<i128>() {
+        v
+    } else if obj.is_instance_of::<pyo3::types::PyInt>() {
+        return Err(PyValueError::new_err(format!("{name} out of range")));
+    } else if let Ok(f) = obj.extract::<f64>() {
+        if f.is_nan() {
+            return Err(PyValueError::new_err("cannot convert float NaN to integer"));
+        }
+        if !f.is_finite() {
+            return Err(pyo3::exceptions::PyOverflowError::new_err(
+                "cannot convert float infinity to integer",
+            ));
+        }
+        if f < f64::from(i32::MIN) || f > f64::from(i32::MAX) {
+            return Err(PyValueError::new_err(format!("{name} ({f}) out of range")));
+        }
+        f.trunc() as i128
+    } else {
+        return Err(PyTypeError::new_err("an integer is required"));
+    };
     if val < i64::from(i32::MIN) as i128 || val > i64::from(i32::MAX) as i128 {
         return Err(PyValueError::new_err(format!(
             "{name} ({val}) out of range"
@@ -2381,6 +2398,7 @@ impl PyAlignmentFile {
         ignore_truncation = false,
         compression_level = None,
         filename = None,
+        format_options = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -2407,8 +2425,21 @@ impl PyAlignmentFile {
         ignore_truncation: bool,
         compression_level: Option<i32>,
         filename: Option<&Bound<'_, PyAny>>,
+        format_options: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let _ = duplicate_filehandle;
+        if let Some(opts) = format_options.filter(|o| !o.is_none()) {
+            for item in opts.try_iter()? {
+                let item = item?;
+                if !item.is_instance_of::<pyo3::types::PyString>()
+                    && !item.is_instance_of::<PyBytes>()
+                {
+                    return Err(PyTypeError::new_err(
+                        "format_options items must be str or bytes",
+                    ));
+                }
+            }
+        }
         let reference_names = reference_names
             .filter(|o| !o.is_none())
             .or_else(|| referencenames.filter(|o| !o.is_none()));
@@ -3258,6 +3289,10 @@ impl PyAlignmentFile {
     }
 
     /// Direct `(6, length)` `np.uint32` pileup matrix (rows: A, C, G, T, N, DEL) scanned in Rust.
+    ///
+    /// Uses a direct CIGAR walk (matching `count_coverage` semantics plus `N` and `DEL` rows):
+    /// overlapping read pairs are not deduplicated and `min_base_quality` filters aligned bases
+    /// only (deletions have no base quality and are not filtered by neighboring base qualities).
     #[pyo3(signature = (
         contig = None,
         start = None,

@@ -421,3 +421,25 @@ def test_big_cigar_bam_reads_cleanly() -> None:
     with AlignmentFile(BIG_CIGAR_BAM, "rb") as af:
         reads = list(af)
     assert len(reads) > 0
+
+
+def test_format_options_kwarg_accepted() -> None:
+    # Matches deepTools bamHandler.openBam(format_options=[b"required_fields=0x1FF"]),
+    # float fetch coordinates, and infer_query_length(always=...).
+    with AlignmentFile(
+        SORTED_BAM, "rb", format_options=[b"required_fields=0x1FF"]
+    ) as af:
+        reads = list(af.fetch(af.references[0], 0.0, 1000.0))
+        assert len(reads) > 0
+        assert reads[0].infer_query_length(always=False) == reads[0].infer_query_length()
+        assert reads[0].infer_query_length(always=True) == reads[0].infer_read_length()
+        with pytest.raises(ValueError):
+            af.fetch(af.references[0], float("nan"), 100)  # type: ignore[arg-type]
+        with pytest.raises(OverflowError):
+            af.fetch(af.references[0], float("inf"), 100)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            af.fetch(af.references[0], "bad", 100)  # type: ignore[arg-type]
+    with AlignmentFile(SORTED_BAM, "rb", format_options=None) as af:
+        assert len(list(af)) > 0
+    with pytest.raises(TypeError):
+        AlignmentFile(SORTED_BAM, "rb", format_options=[123])  # type: ignore[list-item]

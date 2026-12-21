@@ -50,6 +50,7 @@ def install_as_pysam(compat_version: bool = False) -> None:
         __version__="0.24.1" if compat_version else pysamx.__version__,
         __samtools_version__=pysamx.__samtools_version__,
         __htslib_version__=pysamx.__htslib_version__,
+        __file__=pysamx.__file__,
         __path__=[],
         __all__=list(pysamx.__all__),
     )

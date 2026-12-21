@@ -34,6 +34,7 @@ def test_install_as_pysam_shim() -> None:
 
         assert pysam.AlignmentFile is pysamx.AlignmentFile
         assert pysam.__version__ == pysamx.__version__
+        assert pysam.__file__ == pysamx.__file__
         for name in (
             "libcbgzf",
             "version",

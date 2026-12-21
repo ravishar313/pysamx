@@ -1099,7 +1099,11 @@ impl PyAlignedSegment {
         )
     }
 
-    fn infer_query_length(&self) -> Option<usize> {
+    #[pyo3(signature = (always = false))]
+    fn infer_query_length(&self, always: bool) -> Option<usize> {
+        if always {
+            return self.infer_read_length();
+        }
         if self.bam.cigar.is_empty() {
             return None;
         }
@@ -1635,7 +1639,7 @@ impl PyAlignedSegment {
 
     #[getter]
     fn inferred_length(&self) -> Option<usize> {
-        self.infer_query_length()
+        self.infer_query_length(false)
     }
 
     #[getter]
