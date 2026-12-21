@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,15 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LOCK_PATH = REPO_ROOT / "reference" / "lock.json"
+
+
+def _rewrite_mount_paths(script: str, workdir: Path) -> str:
+    """Rewrite Docker /repo/ and /work/ prefixes in one pass so neither can match inside the other."""
+    roots = {
+        "/repo/": REPO_ROOT.as_posix() + "/",
+        "/work/": workdir.as_posix() + "/",
+    }
+    return re.sub(r"/(?:repo|work)/", lambda m: roots[m.group(0)], script)
 
 
 def reference_image() -> str:
@@ -66,9 +76,8 @@ def run_in_oracle(
         if upstream.is_dir():
             env["PYSAMX_UPSTREAM_VCF"] = str(upstream)
         # Docker probes use fixed mount points, including literal /work paths.
-        # Resolve those paths before executing the identical probe natively.
-        script = script.replace("/repo/", REPO_ROOT.as_posix() + "/")
-        script = script.replace("/work/", workdir.as_posix() + "/")
+        # Resolve those paths in a single pass so paths like /home/runner/work/... are not rewritten twice.
+        script = _rewrite_mount_paths(script, workdir)
         cmd = [str(native_pysam), "-c", script]
         version = subprocess.run(
             [str(native_pysam), "-c", "import pysam; print(pysam.__version__)"],
@@ -301,8 +310,7 @@ print(json.dumps(result, sort_keys=True))
             probe = f"ACTION={action!r}\nPREFIX={prefix!r}\n" + script
             if target == "pysam":
                 return run_in_oracle(probe, workdir, args.native_pysam)
-            probe = probe.replace("/repo/", REPO_ROOT.as_posix() + "/")
-            probe = probe.replace("/work/", workdir.as_posix() + "/")
+            probe = _rewrite_mount_paths(probe, workdir)
             return run_in_pysamx(probe, workdir)
 
         for writer, reader in (("pysamx", "pysam"), ("pysam", "pysamx")):

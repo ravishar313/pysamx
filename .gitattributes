@@ -1,0 +1,13 @@
+* text=auto eol=lf
+# Test fixtures (FASTA + .fai byte offsets, CRLF fixtures, etc.) must keep exact bytes on all OSes.
+tests/data/** -text
+*.bam binary
+*.cram binary
+*.bai binary
+*.csi binary
+*.crai binary
+*.bcf binary
+*.tbi binary
+*.gz binary
+*.bgz binary
+*.gzi binary
