@@ -524,3 +524,126 @@ print(json.dumps({'vcfgz': vcfgz, 'bcf': bcf}))
         assert [r.pos for r in bf.fetch(region="chr1:400-600")] == [500]
         assert [r.pos for r in bf.fetch("chr2")] == [50]
         assert [r.pos for r in bf.fetch("chr2", 52, 53)] == [50]  # overlaps via END=53
+
+
+def test_lazy_record_read_mutate_undeclared_and_concurrent(tmp_path: Path):
+    """Verify lazy VCF/BCF reads, lazy-to-materialized mutations, undeclared headers, and concurrency."""
+    import threading
+
+    vcf_path = _write_vcf(tmp_path)
+    with VariantFile(vcf_path, "r") as src:
+        hdr = src.header.copy()
+        orig = list(src)
+
+    paths = [vcf_path]
+    for ext, wmode in [(".vcf.gz", "wz"), (".bcf", "wb"), (".uncomp.bcf", "wbu")]:
+        out_p = tmp_path / f"lazy{ext}"
+        with VariantFile(out_p, wmode, header=hdr) as w:
+            for r in orig:
+                w.write(r)
+        paths.append(out_p)
+
+    # 1. Lazy field reads -> copy -> mutate -> verify original stays intact across all 4 encodings.
+    for p in paths:
+        with VariantFile(p, "r") as vf:
+            r0 = next(vf)
+            # Read lazily before any mutation/materialization
+            assert (r0.chrom, r0.pos, r0.start, r0.stop, r0.rlen, r0.rid) == (
+                "chr1",
+                10,
+                9,
+                10,
+                1,
+                0,
+            )
+            assert r0.id == "rs1"
+            assert r0.ref == "A"
+            assert r0.alts == ("G", "T")
+            assert r0.alleles == ("A", "G", "T")
+            assert r0.alleles_variant_types == ("REF", "SNP", "SNP")
+            assert r0.info["DP"] == 50
+            assert r0.info["DB"] is True
+            assert r0.samples[0]["GT"] == (0, 1)
+            assert r0.samples[0].phased is True
+            assert r0.samples[0].alleles == ("A", "G")
+            assert r0.samples[1]["GT"] == (None, 1)
+            assert r0.samples[1].phased is False
+            assert r0.samples["S3"]["DP"] == 15
+
+            # Lazy copy -> mutate triggers materialization on copy only
+            c = r0.copy()
+            c.pos = 999
+            c.info["DP"] = 777
+            c.samples["S1"]["GT"] = (1, 1)
+            c.filter.add("LowQual")
+            assert c.pos == 999
+            assert c.info["DP"] == 777
+            assert c.samples["S1"]["GT"] == (1, 1)
+            assert list(c.filter.keys()) == ["LowQual"]
+            assert r0.pos == 10
+            assert r0.info["DP"] == 50
+            assert r0.samples["S1"]["GT"] == (0, 1)
+            assert list(r0.filter.keys()) == ["PASS"]
+
+            # 2. Concurrent readers + writer/materializer on the same lazy VariantRecord (3.12 + 3.14t)
+            r_shared = next(vf)
+            errors: list[BaseException] = []
+            barrier = threading.Barrier(4)
+
+            def _reader() -> None:
+                try:
+                    barrier.wait()
+                    for _ in range(200):
+                        assert r_shared.chrom == "chr1"
+                        assert r_shared.pos in (20, 21)
+                        assert r_shared.info["DP"] == 10
+                        assert r_shared.samples[0]["GT"] == (0, 0)
+                        assert r_shared.samples[2].phased is True
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            def _mutator() -> None:
+                try:
+                    barrier.wait()
+                    for k in range(50):
+                        r_shared.pos = 21 if (k % 2 == 0) else 20
+                        _ = str(r_shared)
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_reader) for _ in range(3)]
+            threads.append(threading.Thread(target=_mutator))
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+                assert not t.is_alive()
+            assert not errors
+
+    # 3. Undeclared contig, FILTER, INFO, FORMAT auto-register immediately on next(vf).
+    undecl = tmp_path / "undecl.vcf"
+    undecl.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n"
+        "chrNew\t10\t.\tA\tG\t.\tMyFilt\tMYINFO=42\tGT:MYFMT\t0/1:99\n",
+        encoding="utf-8",
+    )
+    with VariantFile(undecl, "r") as vf:
+        r = next(vf)
+        assert "chrNew" in vf.header.contigs
+        assert "MyFilt" in vf.header.filters
+        assert "MYINFO" in vf.header.info
+        assert "GT" in vf.header.formats
+        assert "MYFMT" in vf.header.formats
+        assert r.info["MYINFO"] == "42"
+        assert r.samples[0]["MYFMT"] == "99"
+
+    # 4. drop_samples=True stays lazy and exposes 0 samples and empty FORMAT.
+    for p in paths:
+        with VariantFile(p, "r", drop_samples=True) as vf:
+            rec = next(vf)
+            assert len(rec.samples) == 0
+            assert list(rec.samples.keys()) == []
+            assert list(rec.format.keys()) == []
+            assert rec.info["DP"] == 50
+            assert "\tGT" not in str(rec)

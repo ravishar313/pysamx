@@ -28,7 +28,8 @@ use pyo3::types::{PyAny, PyAnyMethods, PyBool, PyBytes, PyDict, PyInt, PyList, P
 
 use pysamx_core::io_bridge::SeekableInput;
 use pysamx_core::vcf::{
-    IndexedVariantQuery, VariantFormat, VariantIndex, VariantReader, VariantWriter, build_genotype,
+    BcfHeaderCache, IndexedVariantQuery, RawBcfRecord, RawVariantRecord, RawVcfRecord, SmallGt,
+    VariantFormat, VariantIndex, VariantReader, VariantWriter, build_genotype,
     decode_vcf_bytes_lossless, default_header, encode_vcf_bytes_lossless, format_header,
     format_number_repr, format_record, format_type_str, format_value_is_single, genotype_is_phased,
     header_add_format, header_add_line, header_add_meta, header_add_sample, header_ensure_contig,
@@ -36,8 +37,8 @@ use pysamx_core::vcf::{
     info_value_is_single, parse_header_str, parse_mode, parse_position, parse_region_str,
     query_indexed_file, record_alleles_variant_types, record_pos, record_start, record_stop,
     remember_header_line, remove_info_key, sample_get, sample_set, set_record_alts,
-    set_record_filters, set_record_id, set_record_stop, subset_header, subset_record_samples,
-    sync_string_maps,
+    set_record_filters, set_record_id, set_record_stop, strip_header_internal_caches,
+    subset_header, sync_string_maps,
 };
 
 use crate::shared::{
@@ -55,6 +56,80 @@ fn closed_err() -> PyErr {
 #[inline]
 fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     Python::attach(|py| m.lock_py_attached(py).unwrap_or_else(|e| e.into_inner()))
+}
+
+#[inline]
+fn lock_py<'a, T>(m: &'a Mutex<T>, py: Python<'_>) -> MutexGuard<'a, T> {
+    m.lock_py_attached(py).unwrap_or_else(|e| e.into_inner())
+}
+
+/// Decode raw (non-BYTE_ESC) file bytes directly to a Python `str`, raising
+/// `UnicodeDecodeError` if the slice contains invalid UTF-8 bytes.
+#[inline]
+fn raw_bytes_to_pystr<'py>(py: Python<'py>, bytes: &[u8]) -> PyResult<Bound<'py, PyString>> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Ok(PyString::new(py, s)),
+        Err(err) => Err(PyUnicodeDecodeError::new_utf8(py, bytes, err)?.into()),
+    }
+}
+
+#[inline]
+fn allele_opt_to_py(py: Python<'_>, pos: Option<usize>, n_alleles: usize) -> PyResult<Py<PyAny>> {
+    match pos {
+        Some(idx) if idx < n_alleles => Ok(idx.into_pyobject(py)?.into_any().unbind()),
+        _ => Ok(py.None()),
+    }
+}
+
+/// Convert a zero-alloc `SmallGt` directly into a Python tuple of `int | None`.
+#[inline]
+fn small_gt_to_py(py: Python<'_>, gt: &SmallGt, n_alleles: usize) -> PyResult<Py<PyAny>> {
+    let slice = gt.as_slice();
+    match slice.len() {
+        0 => Ok(PyTuple::empty(py).into_any().unbind()),
+        1 => Ok(
+            PyTuple::new(py, [allele_opt_to_py(py, slice[0], n_alleles)?])?
+                .into_any()
+                .unbind(),
+        ),
+        2 => Ok(PyTuple::new(
+            py,
+            [
+                allele_opt_to_py(py, slice[0], n_alleles)?,
+                allele_opt_to_py(py, slice[1], n_alleles)?,
+            ],
+        )?
+        .into_any()
+        .unbind()),
+        3 => Ok(PyTuple::new(
+            py,
+            [
+                allele_opt_to_py(py, slice[0], n_alleles)?,
+                allele_opt_to_py(py, slice[1], n_alleles)?,
+                allele_opt_to_py(py, slice[2], n_alleles)?,
+            ],
+        )?
+        .into_any()
+        .unbind()),
+        4 => Ok(PyTuple::new(
+            py,
+            [
+                allele_opt_to_py(py, slice[0], n_alleles)?,
+                allele_opt_to_py(py, slice[1], n_alleles)?,
+                allele_opt_to_py(py, slice[2], n_alleles)?,
+                allele_opt_to_py(py, slice[3], n_alleles)?,
+            ],
+        )?
+        .into_any()
+        .unbind()),
+        _ => {
+            let elems: Vec<Py<PyAny>> = slice
+                .iter()
+                .map(|&a| allele_opt_to_py(py, a, n_alleles))
+                .collect::<PyResult<_>>()?;
+            Ok(PyTuple::new(py, elems)?.into_any().unbind())
+        }
+    }
 }
 
 /// Release Python while Rust performs blocking I/O. File-like callbacks attach as needed.
@@ -909,7 +984,7 @@ fn build_new_record(
     Ok(PyVariantRecord {
         inner: Arc::new(Mutex::new(RecordInner {
             header: header_arc,
-            record: rec,
+            storage: RecordStorage::Decoded(Box::new(rec)),
         })),
     })
 }
@@ -921,44 +996,194 @@ fn ensure_end_header(h: &mut vcf::Header) -> PyResult<()> {
     Ok(())
 }
 
-fn register_record_fields(h: &mut vcf::Header, rec: &RecordBuf) {
+#[derive(Default)]
+struct RawFieldCache {
+    last_chrom: Vec<u8>,
+    last_filter: Vec<u8>,
+    last_format: Vec<u8>,
+}
+
+fn ensure_dummy_contig(h: &mut vcf::Header, name: &str) {
+    if !h.contigs().contains_key(name) {
+        header_ensure_contig(h, name);
+        remember_header_line(h, format!("##contig=<ID={name}>"));
+    }
+}
+
+fn ensure_dummy_info(h: &mut vcf::Header, key: &str) {
     use vcf::header::record::value::{Map, map};
-    if !h.contigs().contains_key(rec.reference_sequence_name()) {
-        header_ensure_contig(h, rec.reference_sequence_name());
+    if !h.infos().contains_key(key) {
+        h.infos_mut().insert(
+            key.to_owned(),
+            Map::<map::Info>::new(map::info::Number::Count(1), InfoType::String, "Dummy"),
+        );
         remember_header_line(
             h,
-            format!("##contig=<ID={}>", rec.reference_sequence_name()),
+            format!("##INFO=<ID={key},Number=1,Type=String,Description=\"Dummy\">"),
         );
     }
-    for (key, _) in rec.info().as_ref().iter() {
-        if !h.infos().contains_key(key) {
-            h.infos_mut().insert(
-                key.clone(),
-                Map::<map::Info>::new(map::info::Number::Count(1), InfoType::String, "Dummy"),
-            );
-            remember_header_line(
-                h,
-                format!("##INFO=<ID={key},Number=1,Type=String,Description=\"Dummy\">"),
-            );
-        }
+}
+
+fn ensure_dummy_format(h: &mut vcf::Header, key: &str) {
+    use vcf::header::record::value::{Map, map};
+    if !h.formats().contains_key(key) {
+        h.formats_mut().insert(
+            key.to_owned(),
+            Map::<map::Format>::new(map::format::Number::Count(1), FormatType::String, "Dummy"),
+        );
+        remember_header_line(
+            h,
+            format!("##FORMAT=<ID={key},Number=1,Type=String,Description=\"Dummy\">"),
+        );
     }
-    for key in rec.samples().keys().as_ref().iter() {
-        if !h.formats().contains_key(key) {
-            h.formats_mut().insert(
-                key.clone(),
-                Map::<map::Format>::new(map::format::Number::Count(1), FormatType::String, "Dummy"),
-            );
-            remember_header_line(
-                h,
-                format!("##FORMAT=<ID={key},Number=1,Type=String,Description=\"Dummy\">"),
-            );
-        }
+}
+
+fn ensure_dummy_filter(h: &mut vcf::Header, key: &str) {
+    use vcf::header::record::value::{Map, map};
+    if !h.filters().contains_key(key) {
+        h.filters_mut()
+            .insert(key.to_owned(), Map::<map::Filter>::new("Dummy"));
+        remember_header_line(h, format!("##FILTER=<ID={key},Description=\"Dummy\">"));
     }
-    for key in rec.filters().as_ref() {
-        if !h.filters().contains_key(key) {
-            h.filters_mut()
-                .insert(key.clone(), Map::<map::Filter>::new("Dummy"));
-            remember_header_line(h, format!("##FILTER=<ID={key},Description=\"Dummy\">"));
+}
+
+/// Fast zero-lock registration check for lazy records: only locks `header_arc` when a record
+/// actually introduces a contig/FILTER/INFO/FORMAT key absent from the file's header.
+fn register_raw_record_fields(
+    py: Python<'_>,
+    header_arc: &Mutex<vcf::Header>,
+    raw: &RawVariantRecord,
+    cache: Option<&mut RawFieldCache>,
+) {
+    match raw {
+        RawVariantRecord::Bcf(bcf) => {
+            if !bcf.has_undeclared {
+                return;
+            }
+            let mut h = lock_py(header_arc, py);
+            ensure_dummy_contig(&mut h, bcf.chrom());
+            for key in bcf.filter_keys() {
+                ensure_dummy_filter(&mut h, key);
+            }
+            for key in bcf.info_keys() {
+                ensure_dummy_info(&mut h, key);
+            }
+            for key in bcf.format_keys() {
+                ensure_dummy_format(&mut h, key);
+            }
+        }
+        RawVariantRecord::Vcf(vcf) => {
+            let raw_h = &vcf.raw_header;
+            let mut h_guard: Option<MutexGuard<'_, vcf::Header>> = None;
+            let mut cache = cache;
+
+            // 1. Contig check (cached across consecutive records on same chromosome)
+            let chrom_b = vcf.chrom_bytes();
+            let chrom_same = cache
+                .as_deref()
+                .is_some_and(|c| c.last_chrom.as_slice() == chrom_b);
+            if !chrom_same {
+                let chrom_s = if vcf.is_clean_utf8 {
+                    std::borrow::Cow::Borrowed(std::str::from_utf8(chrom_b).expect("utf8"))
+                } else {
+                    decode_vcf_bytes_lossless(chrom_b)
+                };
+                if !raw_h.contigs().contains_key(chrom_s.as_ref()) {
+                    let h = h_guard.get_or_insert_with(|| lock_py(header_arc, py));
+                    ensure_dummy_contig(h, chrom_s.as_ref());
+                }
+                if let Some(c) = cache.as_deref_mut() {
+                    c.last_chrom.clear();
+                    c.last_chrom.extend_from_slice(chrom_b);
+                }
+            }
+
+            // 2. Filter check (skip '.' and 'PASS' and identical consecutive FILTER column)
+            let flt_b = vcf.filter_bytes();
+            if !flt_b.is_empty() && flt_b != b"." && flt_b != b"PASS" {
+                let flt_same = cache
+                    .as_deref()
+                    .is_some_and(|c| c.last_filter.as_slice() == flt_b);
+                if !flt_same {
+                    for part in flt_b.split(|&b| b == b';') {
+                        if part.is_empty() || part == b"." || part == b"PASS" {
+                            continue;
+                        }
+                        let ks = if vcf.is_clean_utf8 {
+                            std::borrow::Cow::Borrowed(std::str::from_utf8(part).expect("utf8"))
+                        } else {
+                            decode_vcf_bytes_lossless(part)
+                        };
+                        if !raw_h.filters().contains_key(ks.as_ref()) {
+                            let h = h_guard.get_or_insert_with(|| lock_py(header_arc, py));
+                            ensure_dummy_filter(h, ks.as_ref());
+                        }
+                    }
+                    if let Some(c) = cache.as_deref_mut() {
+                        c.last_filter.clear();
+                        c.last_filter.extend_from_slice(flt_b);
+                    }
+                }
+            }
+
+            // 3. FORMAT keys check (skip identical consecutive FORMAT column)
+            if let Some(fmt_b) = vcf.format_bytes()
+                && !fmt_b.is_empty()
+                && fmt_b != b"."
+            {
+                let fmt_same = cache
+                    .as_deref()
+                    .is_some_and(|c| c.last_format.as_slice() == fmt_b);
+                if !fmt_same {
+                    for part in fmt_b.split(|&b| b == b':') {
+                        if part.is_empty() {
+                            continue;
+                        }
+                        let ks = if vcf.is_clean_utf8 {
+                            std::borrow::Cow::Borrowed(std::str::from_utf8(part).expect("utf8"))
+                        } else {
+                            decode_vcf_bytes_lossless(part)
+                        };
+                        if !raw_h.formats().contains_key(ks.as_ref()) {
+                            let h = h_guard.get_or_insert_with(|| lock_py(header_arc, py));
+                            ensure_dummy_format(h, ks.as_ref());
+                        }
+                    }
+                    if let Some(c) = cache {
+                        c.last_format.clear();
+                        c.last_format.extend_from_slice(fmt_b);
+                    }
+                }
+            }
+
+            // 4. INFO keys check (scan only key names before '=', zero value parsing)
+            let info_b = vcf.info_bytes();
+            if !info_b.is_empty() && info_b != b"." {
+                let mut pos = 0usize;
+                while pos < info_b.len() {
+                    let tok_end = match memchr::memchr(b';', &info_b[pos..]) {
+                        Some(rel) => pos + rel,
+                        None => info_b.len(),
+                    };
+                    let tok = &info_b[pos..tok_end];
+                    if !tok.is_empty() {
+                        let kb = match memchr::memchr(b'=', tok) {
+                            Some(eq) => &tok[..eq],
+                            None => tok,
+                        };
+                        let ks = if vcf.is_clean_utf8 {
+                            std::borrow::Cow::Borrowed(std::str::from_utf8(kb).expect("utf8"))
+                        } else {
+                            decode_vcf_bytes_lossless(kb)
+                        };
+                        if !raw_h.infos().contains_key(ks.as_ref()) {
+                            let h = h_guard.get_or_insert_with(|| lock_py(header_arc, py));
+                            ensure_dummy_info(h, ks.as_ref());
+                        }
+                    }
+                    pos = tok_end + 1;
+                }
+            }
         }
     }
 }
@@ -2176,9 +2401,79 @@ impl PyVariantHeader {
 // VariantRecord & sub-views
 // ---------------------------------------------------------------------------
 
+pub(crate) enum RecordStorage {
+    Decoded(Box<RecordBuf>),
+    RawBcf(RawBcfRecord),
+    RawVcf(RawVcfRecord),
+}
+
 pub(crate) struct RecordInner {
     pub(crate) header: Arc<Mutex<vcf::Header>>,
-    pub(crate) record: RecordBuf,
+    pub(crate) storage: RecordStorage,
+}
+
+impl RecordInner {
+    fn materialize(&mut self) -> PyResult<&mut RecordBuf> {
+        match &self.storage {
+            RecordStorage::Decoded(_) => {}
+            RecordStorage::RawBcf(raw) => {
+                let rec = raw.materialize().map_err(io_err)?;
+                self.storage = RecordStorage::Decoded(Box::new(rec));
+            }
+            RecordStorage::RawVcf(raw) => {
+                let rec = raw.materialize().map_err(io_err)?;
+                self.storage = RecordStorage::Decoded(Box::new(rec));
+            }
+        }
+        match &mut self.storage {
+            RecordStorage::Decoded(rec) => Ok(rec),
+            _ => unreachable!(),
+        }
+    }
+
+    fn filter_keys(&self) -> Vec<String> {
+        match &self.storage {
+            RecordStorage::Decoded(rec) => rec.filters().as_ref().iter().cloned().collect(),
+            RecordStorage::RawBcf(raw) => {
+                raw.filter_keys().into_iter().map(str::to_owned).collect()
+            }
+            RecordStorage::RawVcf(raw) => raw
+                .filter_keys()
+                .into_iter()
+                .map(|b| decode_vcf_bytes_lossless(b).into_owned())
+                .collect(),
+        }
+    }
+
+    fn format_keys(&self) -> Vec<String> {
+        match &self.storage {
+            RecordStorage::Decoded(rec) => rec.samples().keys().as_ref().iter().cloned().collect(),
+            RecordStorage::RawBcf(raw) => {
+                raw.format_keys().into_iter().map(str::to_owned).collect()
+            }
+            RecordStorage::RawVcf(raw) => raw
+                .format_keys()
+                .into_iter()
+                .map(|b| decode_vcf_bytes_lossless(b).into_owned())
+                .collect(),
+        }
+    }
+
+    fn has_format_key(&self, key: &str) -> bool {
+        match &self.storage {
+            RecordStorage::Decoded(rec) => rec.samples().keys().as_ref().contains(key),
+            RecordStorage::RawBcf(raw) => raw.has_format_key(key),
+            RecordStorage::RawVcf(raw) => raw.has_format_key(key),
+        }
+    }
+
+    fn sample_count(&self) -> usize {
+        match &self.storage {
+            RecordStorage::Decoded(rec) => rec.samples().values().count(),
+            RecordStorage::RawBcf(raw) => raw.sample_count(),
+            RecordStorage::RawVcf(raw) => raw.sample_count(),
+        }
+    }
 }
 
 #[pyclass(name = "VariantRecordFilter", module = "pysamx")]
@@ -2189,56 +2484,53 @@ pub struct PyVariantRecordFilter {
 #[pymethods]
 impl PyVariantRecordFilter {
     fn itervalues(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        Ok(PyList::new(py, self.values()?)?
+        Ok(PyList::new(py, self.values(py)?)?
             .call_method0("__iter__")?
             .unbind())
     }
 
     fn iteritems(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        Ok(PyList::new(py, self.items()?)?
+        Ok(PyList::new(py, self.items(py)?)?
             .call_method0("__iter__")?
             .unbind())
     }
 
     fn iterkeys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        Ok(PyList::new(py, self.keys())?
+        Ok(PyList::new(py, self.keys(py))?
             .call_method0("__iter__")?
             .unbind())
     }
 
-    fn items(&self) -> PyResult<Vec<(String, PyVariantHeaderFilter)>> {
-        let guard = lock_unpoison(&self.inner);
-        let header = lock_unpoison(&guard.header);
-        let view = PyVariantHeaderFilters {
-            header: Arc::clone(&guard.header),
+    fn items(&self, py: Python<'_>) -> PyResult<Vec<(String, PyVariantHeaderFilter)>> {
+        let (header_arc, names) = {
+            let guard = lock_py(&self.inner, py);
+            (Arc::clone(&guard.header), guard.filter_keys())
         };
-        let names: Vec<String> = guard.record.filters().as_ref().iter().cloned().collect();
-        drop(header);
+        let view = PyVariantHeaderFilters { header: header_arc };
         names
             .into_iter()
             .map(|key| Ok((key.clone(), view.__getitem__(&key)?)))
             .collect()
     }
 
-    fn values(&self) -> PyResult<Vec<PyVariantHeaderFilter>> {
-        Ok(self.items()?.into_iter().map(|(_, v)| v).collect())
+    fn values(&self, py: Python<'_>) -> PyResult<Vec<PyVariantHeaderFilter>> {
+        Ok(self.items(py)?.into_iter().map(|(_, v)| v).collect())
     }
 
     #[pyo3(signature = (key, default=None))]
     fn get(&self, py: Python<'_>, key: &str, default: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
-        if !self.__contains__(key) {
+        if !self.__contains__(py, key) {
             return Ok(default.unwrap_or_else(|| py.None()));
         }
-        let header = Arc::clone(&lock_unpoison(&self.inner).header);
+        let header = Arc::clone(&lock_py(&self.inner, py).header);
         Ok(Py::new(py, PyVariantHeaderFilters { header }.__getitem__(key)?)?.into_any())
     }
 
-    fn keys(&self) -> Vec<String> {
-        let guard = lock_unpoison(&self.inner);
-        guard.record.filters().as_ref().iter().cloned().collect()
+    fn keys(&self, py: Python<'_>) -> Vec<String> {
+        lock_py(&self.inner, py).filter_keys()
     }
 
-    fn add(&self, name: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn add(&self, py: Python<'_>, name: &Bound<'_, PyAny>) -> PyResult<()> {
         let s: String = if let Ok(st) = name.cast::<PyString>() {
             st.to_str()?.to_owned()
         } else if let Ok(b) = name.cast::<PyBytes>() {
@@ -2257,42 +2549,52 @@ impl PyVariantRecordFilter {
             ));
         };
         if s == "." || s == "PASS" {
-            let mut guard = lock_unpoison(&self.inner);
-            let filters = guard.record.filters_mut().as_mut();
+            let mut guard = lock_py(&self.inner, py);
+            let filters = guard.materialize()?.filters_mut().as_mut();
             filters.clear();
             filters.insert("PASS".to_owned());
             return Ok(());
         }
-        let header = Arc::clone(&lock_unpoison(&self.inner).header);
-        if !lock_unpoison(&header).filters().contains_key(&s) {
+        let header = Arc::clone(&lock_py(&self.inner, py).header);
+        if !lock_py(&header, py).filters().contains_key(&s) {
             return Err(PyKeyError::new_err(format!("Invalid filter: {s}")));
         }
-        let mut guard = lock_unpoison(&self.inner);
-        let filters = guard.record.filters_mut().as_mut();
+        let mut guard = lock_py(&self.inner, py);
+        let filters = guard.materialize()?.filters_mut().as_mut();
         filters.shift_remove("PASS");
         filters.insert(s);
         Ok(())
     }
 
-    fn clear(&self) {
-        let mut guard = lock_unpoison(&self.inner);
-        guard.record.filters_mut().as_mut().clear();
+    fn clear(&self, py: Python<'_>) -> PyResult<()> {
+        let mut guard = lock_py(&self.inner, py);
+        guard.materialize()?.filters_mut().as_mut().clear();
+        Ok(())
     }
 
-    fn __len__(&self) -> usize {
-        lock_unpoison(&self.inner).record.filters().as_ref().len()
+    fn __len__(&self, py: Python<'_>) -> usize {
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => rec.filters().as_ref().len(),
+            RecordStorage::RawBcf(raw) => raw.filter_keys().len(),
+            RecordStorage::RawVcf(raw) => raw.filter_keys().len(),
+        }
     }
 
-    fn __bool__(&self) -> bool {
-        self.__len__() > 0
+    fn __bool__(&self, py: Python<'_>) -> bool {
+        self.__len__(py) > 0
     }
 
-    fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<PyVariantHeaderFilter> {
+    fn __getitem__(
+        &self,
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+    ) -> PyResult<PyVariantHeaderFilter> {
         let (header, name) = {
-            let guard = lock_unpoison(&self.inner);
-            let filters = guard.record.filters().as_ref();
+            let guard = lock_py(&self.inner, py);
+            let filters = guard.filter_keys();
             let resolved = if let Ok(s) = key.extract::<String>() {
-                if !filters.contains(&s) {
+                if !filters.iter().any(|f| f == &s) {
                     return Err(PyKeyError::new_err(format!("filter {s:?} not present")));
                 }
                 s
@@ -2304,10 +2606,7 @@ impl PyVariantRecordFilter {
                 if idx < 0 || idx >= len {
                     return Err(PyIndexError::new_err("filter index out of range"));
                 }
-                filters
-                    .get_index(idx as usize)
-                    .cloned()
-                    .ok_or_else(|| PyIndexError::new_err("filter index out of range"))?
+                filters[idx as usize].clone()
             } else {
                 return Err(PyTypeError::new_err("filter key must be str or int"));
             };
@@ -2316,9 +2615,9 @@ impl PyVariantRecordFilter {
         PyVariantHeaderFilters { header }.__getitem__(&name)
     }
 
-    fn __delitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut guard = lock_unpoison(&self.inner);
-        let filters = guard.record.filters_mut().as_mut();
+    fn __delitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<()> {
+        let mut guard = lock_py(&self.inner, py);
+        let filters = guard.materialize()?.filters_mut().as_mut();
         if let Ok(s) = key.extract::<String>() {
             if !filters.shift_remove(&s) {
                 return Err(PyKeyError::new_err(format!("filter {s:?} not present")));
@@ -2339,23 +2638,24 @@ impl PyVariantRecordFilter {
         Err(PyTypeError::new_err("filter key must be str or int"))
     }
 
-    fn __contains__(&self, name: &str) -> bool {
-        lock_unpoison(&self.inner)
-            .record
-            .filters()
-            .as_ref()
-            .contains(name)
+    fn __contains__(&self, py: Python<'_>, name: &str) -> bool {
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => rec.filters().as_ref().contains(name),
+            RecordStorage::RawBcf(raw) => raw.filter_keys().contains(&name),
+            RecordStorage::RawVcf(raw) => raw.filter_keys().contains(&name.as_bytes()),
+        }
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyResult<Py<PyAny>> {
         let py = slf.py();
-        let keys = slf.keys();
+        let keys = slf.keys(py);
         let list = PyList::new(py, keys)?;
         Ok(list.call_method0("__iter__")?.unbind())
     }
 
-    fn __repr__(&self) -> String {
-        let keys = self.keys();
+    fn __repr__(&self, py: Python<'_>) -> String {
+        let keys = self.keys(py);
         format!("{keys:?}")
     }
 }
@@ -2380,7 +2680,7 @@ impl PyVariantRecordInfo {
     }
 
     fn iterkeys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        Ok(PyList::new(py, self.keys())?
+        Ok(PyList::new(py, self.keys(py))?
             .call_method0("__iter__")?
             .unbind())
     }
@@ -2388,6 +2688,7 @@ impl PyVariantRecordInfo {
     #[pyo3(signature = (items=None, /, **kwargs))]
     fn update(
         &self,
+        py: Python<'_>,
         items: Option<&Bound<'_, PyAny>>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<()> {
@@ -2399,20 +2700,20 @@ impl PyVariantRecordInfo {
                 for pair in it.try_iter()? {
                     let pair = pair?;
                     let (k, v): (String, Bound<'_, PyAny>) = pair.extract()?;
-                    self.__setitem__(&k, &v)?;
+                    self.__setitem__(py, &k, &v)?;
                 }
             } else {
                 for pair in obj.try_iter()? {
                     let pair = pair?;
                     let (k, v): (String, Bound<'_, PyAny>) = pair.extract()?;
-                    self.__setitem__(&k, &v)?;
+                    self.__setitem__(py, &k, &v)?;
                 }
             }
         }
         if let Some(kw) = kwargs {
             for (k, v) in kw.iter() {
                 let key: String = k.extract()?;
-                self.__setitem__(&key, &v)?;
+                self.__setitem__(py, &key, &v)?;
             }
         }
         Ok(())
@@ -2423,7 +2724,7 @@ impl PyVariantRecordInfo {
         if default.len() > 1 {
             return Err(PyTypeError::new_err("pop expected at most 2 arguments"));
         }
-        if !self.__contains__(key) {
+        if !self.__contains__(py, key) {
             return if default.is_empty() {
                 Err(PyKeyError::new_err(key.to_owned()))
             } else {
@@ -2431,60 +2732,109 @@ impl PyVariantRecordInfo {
             };
         }
         let value = self.__getitem__(py, key)?;
-        self.__delitem__(key)?;
+        self.__delitem__(py, key)?;
         Ok(value)
     }
 
-    fn clear(&self) {
-        let mut guard = lock_unpoison(&self.inner);
+    fn clear(&self, py: Python<'_>) -> PyResult<()> {
+        let mut guard = lock_py(&self.inner, py);
         guard
-            .record
+            .materialize()?
             .info_mut()
             .as_mut()
             .retain(|key, _| key == "END");
+        Ok(())
     }
 
-    fn keys(&self) -> Vec<String> {
-        lock_unpoison(&self.inner)
-            .record
-            .info()
-            .as_ref()
-            .keys()
-            .filter(|k| k.as_str() != "END")
-            .cloned()
-            .collect()
+    fn keys(&self, py: Python<'_>) -> Vec<String> {
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => rec
+                .info()
+                .as_ref()
+                .keys()
+                .filter(|k| k.as_str() != "END")
+                .cloned()
+                .collect(),
+            RecordStorage::RawBcf(raw) => raw
+                .info_keys()
+                .into_iter()
+                .filter(|&k| k != "END")
+                .map(str::to_owned)
+                .collect(),
+            RecordStorage::RawVcf(raw) => raw
+                .info_keys()
+                .into_iter()
+                .filter(|&k| k != b"END")
+                .map(|b| decode_vcf_bytes_lossless(b).into_owned())
+                .collect(),
+        }
     }
 
     fn values(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
-        let guard = lock_unpoison(&self.inner);
-        let h = lock_unpoison(&guard.header);
-        guard
-            .record
-            .info()
-            .as_ref()
-            .iter()
-            .filter(|(k, _)| k.as_str() != "END")
-            .map(|(k, v)| info_value_to_py(py, &h, k, v.as_ref()))
-            .collect()
+        let guard = lock_py(&self.inner, py);
+        let h = lock_py(&guard.header, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => rec
+                .info()
+                .as_ref()
+                .iter()
+                .filter(|(k, _)| k.as_str() != "END")
+                .map(|(k, v)| info_value_to_py(py, &h, k, v.as_ref()))
+                .collect(),
+            RecordStorage::RawBcf(raw) => raw
+                .decode_all_info(&h)
+                .map_err(io_err)?
+                .into_iter()
+                .filter(|(k, _)| k.as_str() != "END")
+                .map(|(k, v)| info_value_to_py(py, &h, &k, v.as_ref()))
+                .collect(),
+            RecordStorage::RawVcf(raw) => raw
+                .decode_all_info(&h)
+                .into_iter()
+                .filter(|(k, _)| k.as_str() != "END")
+                .map(|(k, v)| info_value_to_py(py, &h, &k, v.as_ref()))
+                .collect(),
+        }
     }
 
     fn items(&self, py: Python<'_>) -> PyResult<Vec<(String, Py<PyAny>)>> {
-        let guard = lock_unpoison(&self.inner);
-        let h = lock_unpoison(&guard.header);
-        guard
-            .record
-            .info()
-            .as_ref()
-            .iter()
-            .filter(|(k, _)| k.as_str() != "END")
-            .map(|(k, v)| Ok((k.clone(), info_value_to_py(py, &h, k, v.as_ref())?)))
-            .collect()
+        let guard = lock_py(&self.inner, py);
+        let h = lock_py(&guard.header, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => rec
+                .info()
+                .as_ref()
+                .iter()
+                .filter(|(k, _)| k.as_str() != "END")
+                .map(|(k, v)| Ok((k.clone(), info_value_to_py(py, &h, k, v.as_ref())?)))
+                .collect(),
+            RecordStorage::RawBcf(raw) => raw
+                .decode_all_info(&h)
+                .map_err(io_err)?
+                .into_iter()
+                .filter(|(k, _)| k.as_str() != "END")
+                .map(|(k, v)| {
+                    let pv = info_value_to_py(py, &h, &k, v.as_ref())?;
+                    Ok((k, pv))
+                })
+                .collect(),
+            RecordStorage::RawVcf(raw) => raw
+                .decode_all_info(&h)
+                .into_iter()
+                .filter(|(k, _)| k.as_str() != "END")
+                .map(|(k, v)| {
+                    let pv = info_value_to_py(py, &h, &k, v.as_ref())?;
+                    Ok((k, pv))
+                })
+                .collect(),
+        }
     }
 
     #[pyo3(signature = (key, default=None))]
     fn get(&self, py: Python<'_>, key: &str, default: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
-        let guard = lock_unpoison(&self.inner);
-        let h = lock_unpoison(&guard.header);
+        let guard = lock_py(&self.inner, py);
+        let h = lock_py(&guard.header, py);
         let Some(meta) = h.infos().get(key) else {
             return Err(PyValueError::new_err("Invalid header"));
         };
@@ -2493,18 +2843,34 @@ impl PyVariantRecordInfo {
                 "Number={num_s} is only valid as a FORMAT field"
             )));
         }
-        match guard.record.info().get(key) {
-            Some(v) => info_value_to_py(py, &h, key, v),
-            None if meta.ty() == InfoType::Flag => {
-                Ok(false.into_pyobject(py)?.to_owned().into_any().unbind())
-            }
-            None => Ok(default.unwrap_or_else(|| py.None())),
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => match rec.info().get(key) {
+                Some(v) => info_value_to_py(py, &h, key, v),
+                None if meta.ty() == InfoType::Flag => {
+                    Ok(false.into_pyobject(py)?.to_owned().into_any().unbind())
+                }
+                None => Ok(default.unwrap_or_else(|| py.None())),
+            },
+            RecordStorage::RawBcf(raw) => match raw.get_info(&h, key).map_err(io_err)? {
+                Some(v) => info_value_to_py(py, &h, key, v.as_ref()),
+                None if meta.ty() == InfoType::Flag => {
+                    Ok(false.into_pyobject(py)?.to_owned().into_any().unbind())
+                }
+                None => Ok(default.unwrap_or_else(|| py.None())),
+            },
+            RecordStorage::RawVcf(raw) => match raw.get_info(&h, key) {
+                Some(v) => info_value_to_py(py, &h, key, v.as_ref()),
+                None if meta.ty() == InfoType::Flag => {
+                    Ok(false.into_pyobject(py)?.to_owned().into_any().unbind())
+                }
+                None => Ok(default.unwrap_or_else(|| py.None())),
+            },
         }
     }
 
     fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
-        let guard = lock_unpoison(&self.inner);
-        let h = lock_unpoison(&guard.header);
+        let guard = lock_py(&self.inner, py);
+        let h = lock_py(&guard.header, py);
         let Some(meta) = h.infos().get(key) else {
             return Err(PyKeyError::new_err(format!("Unknown INFO field: {key}")));
         };
@@ -2513,36 +2879,53 @@ impl PyVariantRecordInfo {
                 "Number={num_s} is only valid as a FORMAT field"
             )));
         }
-        match guard.record.info().get(key) {
-            Some(v) => info_value_to_py(py, &h, key, v),
-            None if meta.ty() == InfoType::Flag => {
-                Ok(false.into_pyobject(py)?.to_owned().into_any().unbind())
-            }
-            None => Err(PyKeyError::new_err(format!("Invalid INFO field: {key}"))),
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => match rec.info().get(key) {
+                Some(v) => info_value_to_py(py, &h, key, v),
+                None if meta.ty() == InfoType::Flag => {
+                    Ok(false.into_pyobject(py)?.to_owned().into_any().unbind())
+                }
+                None => Err(PyKeyError::new_err(format!("Invalid INFO field: {key}"))),
+            },
+            RecordStorage::RawBcf(raw) => match raw.get_info(&h, key).map_err(io_err)? {
+                Some(v) => info_value_to_py(py, &h, key, v.as_ref()),
+                None if meta.ty() == InfoType::Flag => {
+                    Ok(false.into_pyobject(py)?.to_owned().into_any().unbind())
+                }
+                None => Err(PyKeyError::new_err(format!("Invalid INFO field: {key}"))),
+            },
+            RecordStorage::RawVcf(raw) => match raw.get_info(&h, key) {
+                Some(v) => info_value_to_py(py, &h, key, v.as_ref()),
+                None if meta.ty() == InfoType::Flag => {
+                    Ok(false.into_pyobject(py)?.to_owned().into_any().unbind())
+                }
+                None => Err(PyKeyError::new_err(format!("Invalid INFO field: {key}"))),
+            },
         }
     }
 
-    fn __setitem__(&self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn __setitem__(&self, py: Python<'_>, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let h = {
-            let guard = lock_unpoison(&self.inner);
-            lock_unpoison(&guard.header).clone()
+            let guard = lock_py(&self.inner, py);
+            lock_py(&guard.header, py).clone()
         };
         let converted = py_to_info_value(&h, key, value)?;
-        let mut guard = lock_unpoison(&self.inner);
+        let mut guard = lock_py(&self.inner, py);
+        let rec = guard.materialize()?;
         match converted {
             Some(v) => {
-                guard.record.info_mut().insert(key.to_owned(), Some(v));
+                rec.info_mut().insert(key.to_owned(), Some(v));
             }
             None => {
-                remove_info_key(guard.record.info_mut(), key);
+                remove_info_key(rec.info_mut(), key);
             }
         }
         Ok(())
     }
 
-    fn __delitem__(&self, key: &str) -> PyResult<()> {
-        let mut guard = lock_unpoison(&self.inner);
-        if !remove_info_key(guard.record.info_mut(), key) {
+    fn __delitem__(&self, py: Python<'_>, key: &str) -> PyResult<()> {
+        let mut guard = lock_py(&self.inner, py);
+        if !remove_info_key(guard.materialize()?.info_mut(), key) {
             return Err(PyKeyError::new_err(format!(
                 "INFO field {key:?} not present"
             )));
@@ -2550,26 +2933,39 @@ impl PyVariantRecordInfo {
         Ok(())
     }
 
-    fn __contains__(&self, key: &str) -> bool {
+    fn __contains__(&self, py: Python<'_>, key: &str) -> bool {
         if key == "END" {
             return false;
         }
-        lock_unpoison(&self.inner).record.info().get(key).is_some()
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => rec.info().get(key).is_some(),
+            RecordStorage::RawBcf(raw) => raw.has_info_key(key),
+            RecordStorage::RawVcf(raw) => raw.has_info_key(key),
+        }
     }
 
-    fn __len__(&self) -> usize {
-        lock_unpoison(&self.inner)
-            .record
-            .info()
-            .as_ref()
-            .keys()
-            .filter(|k| k.as_str() != "END")
-            .count()
+    fn __len__(&self, py: Python<'_>) -> usize {
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => rec
+                .info()
+                .as_ref()
+                .keys()
+                .filter(|k| k.as_str() != "END")
+                .count(),
+            RecordStorage::RawBcf(raw) => {
+                raw.info_keys().into_iter().filter(|&k| k != "END").count()
+            }
+            RecordStorage::RawVcf(raw) => {
+                raw.info_keys().into_iter().filter(|&k| k != b"END").count()
+            }
+        }
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyResult<Py<PyAny>> {
         let py = slf.py();
-        let keys = slf.keys();
+        let keys = slf.keys(py);
         let list = PyList::new(py, keys)?;
         Ok(list.call_method0("__iter__")?.unbind())
     }
@@ -2583,90 +2979,87 @@ pub struct PyVariantRecordFormat {
 #[pymethods]
 impl PyVariantRecordFormat {
     fn itervalues(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        Ok(PyList::new(py, self.values()?)?
+        Ok(PyList::new(py, self.values(py)?)?
             .call_method0("__iter__")?
             .unbind())
     }
 
     fn iteritems(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        Ok(PyList::new(py, self.items()?)?
+        Ok(PyList::new(py, self.items(py)?)?
             .call_method0("__iter__")?
             .unbind())
     }
 
     fn iterkeys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        Ok(PyList::new(py, self.keys())?
+        Ok(PyList::new(py, self.keys(py))?
             .call_method0("__iter__")?
             .unbind())
     }
 
-    fn items(&self) -> PyResult<Vec<(String, PyVariantHeaderFormatEntry)>> {
-        let guard = lock_unpoison(&self.inner);
-        let header = Arc::clone(&guard.header);
-        let keys: Vec<_> = guard
-            .record
-            .samples()
-            .keys()
-            .as_ref()
-            .iter()
-            .cloned()
-            .collect();
-        drop(guard);
+    fn items(&self, py: Python<'_>) -> PyResult<Vec<(String, PyVariantHeaderFormatEntry)>> {
+        let (header, keys) = {
+            let guard = lock_py(&self.inner, py);
+            (Arc::clone(&guard.header), guard.format_keys())
+        };
         let view = PyVariantHeaderFormats { header };
         keys.into_iter()
             .map(|key| Ok((key.clone(), view.__getitem__(&key)?)))
             .collect()
     }
 
-    fn values(&self) -> PyResult<Vec<PyVariantHeaderFormatEntry>> {
-        Ok(self.items()?.into_iter().map(|(_, v)| v).collect())
+    fn values(&self, py: Python<'_>) -> PyResult<Vec<PyVariantHeaderFormatEntry>> {
+        Ok(self.items(py)?.into_iter().map(|(_, v)| v).collect())
     }
 
     #[pyo3(signature = (key, default=None))]
     fn get(&self, py: Python<'_>, key: &str, default: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
-        if !self.__contains__(key) {
+        if !self.__contains__(py, key) {
             return Ok(default.unwrap_or_else(|| py.None()));
         }
-        let header = Arc::clone(&lock_unpoison(&self.inner).header);
+        let header = Arc::clone(&lock_py(&self.inner, py).header);
         Ok(Py::new(py, PyVariantHeaderFormats { header }.__getitem__(key)?)?.into_any())
     }
 
-    fn clear(&self) {
-        let mut guard = lock_unpoison(&self.inner);
-        let n = lock_unpoison(&guard.header).sample_names().len();
-        *guard.record.samples_mut() = Samples::new(Default::default(), vec![Vec::new(); n]);
+    fn clear(&self, py: Python<'_>) -> PyResult<()> {
+        let mut guard = lock_py(&self.inner, py);
+        let n = lock_py(&guard.header, py).sample_names().len();
+        *guard.materialize()?.samples_mut() = Samples::new(Default::default(), vec![Vec::new(); n]);
+        Ok(())
     }
 
-    fn keys(&self) -> Vec<String> {
-        lock_unpoison(&self.inner)
-            .record
-            .samples()
-            .keys()
-            .as_ref()
-            .iter()
-            .cloned()
-            .collect()
+    fn keys(&self, py: Python<'_>) -> Vec<String> {
+        lock_py(&self.inner, py).format_keys()
     }
 
-    fn __len__(&self) -> usize {
-        lock_unpoison(&self.inner)
-            .record
-            .samples()
-            .keys()
-            .as_ref()
-            .len()
+    fn __len__(&self, py: Python<'_>) -> usize {
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => rec.samples().keys().as_ref().len(),
+            RecordStorage::RawBcf(raw) => {
+                if matches!(&raw.subset, Some(keep) if keep.is_empty()) {
+                    0
+                } else {
+                    raw.n_fmt_raw()
+                }
+            }
+            RecordStorage::RawVcf(raw) => raw.format_keys().len(),
+        }
     }
 
-    fn __bool__(&self) -> bool {
-        self.__len__() > 0
+    fn __bool__(&self, py: Python<'_>) -> bool {
+        self.__len__(py) > 0
     }
 
-    fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<PyVariantHeaderFormatEntry> {
+    fn __getitem__(
+        &self,
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+    ) -> PyResult<PyVariantHeaderFormatEntry> {
         let (header, name) = {
-            let guard = lock_unpoison(&self.inner);
-            let keys = guard.record.samples().keys().as_ref();
+            let guard = lock_py(&self.inner, py);
+            let keys = guard.format_keys();
             let resolved = if let Ok(s) = key.extract::<String>() {
-                if !keys.contains(&s) {
+                if !keys.iter().any(|k| k == &s) {
                     return Err(PyKeyError::new_err(format!(
                         "FORMAT field {s:?} not present"
                     )));
@@ -2680,9 +3073,7 @@ impl PyVariantRecordFormat {
                 if idx < 0 || idx >= len {
                     return Err(PyIndexError::new_err("FORMAT index out of range"));
                 }
-                keys.get_index(idx as usize)
-                    .cloned()
-                    .ok_or_else(|| PyIndexError::new_err("FORMAT index out of range"))?
+                keys[idx as usize].clone()
             } else {
                 return Err(PyTypeError::new_err("FORMAT key must be str or int"));
             };
@@ -2691,10 +3082,11 @@ impl PyVariantRecordFormat {
         PyVariantHeaderFormats { header }.__getitem__(&name)
     }
 
-    fn __delitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut guard = lock_unpoison(&self.inner);
+    fn __delitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<()> {
+        let mut guard = lock_py(&self.inner, py);
+        let rec = guard.materialize()?;
         let pos = {
-            let keys = guard.record.samples().keys().as_ref();
+            let keys = rec.samples().keys().as_ref();
             if let Ok(s) = key.extract::<String>() {
                 keys.get_index_of(&s)
                     .ok_or_else(|| PyKeyError::new_err(format!("FORMAT field {s:?} not present")))?
@@ -2714,29 +3106,24 @@ impl PyVariantRecordFormat {
         let (mut keys, mut rows): (
             vcf::variant::record_buf::samples::Keys,
             Vec<Vec<Option<SampleValue>>>,
-        ) = std::mem::take(guard.record.samples_mut()).into();
+        ) = std::mem::take(rec.samples_mut()).into();
         keys.as_mut().shift_remove_index(pos);
         for row in &mut rows {
             if pos < row.len() {
                 row.remove(pos);
             }
         }
-        *guard.record.samples_mut() = Samples::new(keys, rows);
+        *rec.samples_mut() = Samples::new(keys, rows);
         Ok(())
     }
 
-    fn __contains__(&self, key: &str) -> bool {
-        lock_unpoison(&self.inner)
-            .record
-            .samples()
-            .keys()
-            .as_ref()
-            .contains(key)
+    fn __contains__(&self, py: Python<'_>, key: &str) -> bool {
+        lock_py(&self.inner, py).has_format_key(key)
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyResult<Py<PyAny>> {
         let py = slf.py();
-        let keys = slf.keys();
+        let keys = slf.keys(py);
         let list = PyList::new(py, keys)?;
         Ok(list.call_method0("__iter__")?.unbind())
     }
@@ -2746,7 +3133,6 @@ impl PyVariantRecordFormat {
 pub struct PyVariantRecordSample {
     inner: Arc<Mutex<RecordInner>>,
     sample_idx: usize,
-    name: String,
 }
 
 #[pymethods]
@@ -2764,7 +3150,7 @@ impl PyVariantRecordSample {
     }
 
     fn iterkeys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        Ok(PyList::new(py, self.keys())?
+        Ok(PyList::new(py, self.keys(py))?
             .call_method0("__iter__")?
             .unbind())
     }
@@ -2775,14 +3161,14 @@ impl PyVariantRecordSample {
     }
 
     fn clear(&self, py: Python<'_>) -> PyResult<()> {
-        for key in self.keys() {
+        for key in self.keys(py) {
             let missing = py.None();
-            self.__setitem__(&key, missing.bind(py))?;
+            self.__setitem__(py, &key, missing.bind(py))?;
             if key == "GT" {
-                let mut guard = lock_unpoison(&self.inner);
-                let n = lock_unpoison(&guard.header).sample_names().len();
+                let mut guard = lock_py(&self.inner, py);
+                let n = lock_py(&guard.header, py).sample_names().len();
                 sample_set(
-                    &mut guard.record,
+                    guard.materialize()?,
                     n,
                     self.sample_idx,
                     "GT",
@@ -2798,7 +3184,7 @@ impl PyVariantRecordSample {
         if default.len() > 1 {
             return Err(PyTypeError::new_err("pop expected at most 2 arguments"));
         }
-        if !self.__contains__(key) {
+        if !self.__contains__(py, key) {
             return if default.is_empty() {
                 Err(PyKeyError::new_err(key.to_owned()))
             } else {
@@ -2807,81 +3193,168 @@ impl PyVariantRecordSample {
         }
         let value = self.__getitem__(py, key)?;
         if key == "GT" {
-            let mut guard = lock_unpoison(&self.inner);
-            let n = lock_unpoison(&guard.header).sample_names().len();
+            let mut guard = lock_py(&self.inner, py);
+            let n = lock_py(&guard.header, py).sample_names().len();
             sample_set(
-                &mut guard.record,
+                guard.materialize()?,
                 n,
                 self.sample_idx,
                 key,
                 Some(SampleValue::Genotype(build_genotype(&[None], false))),
             );
         } else {
-            self.__setitem__(key, py.None().bind(py))?;
+            self.__setitem__(py, key, py.None().bind(py))?;
         }
         Ok(value)
     }
 
     #[getter]
-    fn name(&self) -> PyResult<String> {
-        checked_vcf_string(self.name.clone())
+    fn name(&self, py: Python<'_>) -> PyResult<String> {
+        let guard = lock_py(&self.inner, py);
+        let h = lock_py(&guard.header, py);
+        let raw = h
+            .sample_names()
+            .get_index(self.sample_idx)
+            .cloned()
+            .unwrap_or_default();
+        Ok(unescape_vcf_string(py, &raw)?.into_owned())
     }
 
-    fn keys(&self) -> Vec<String> {
-        lock_unpoison(&self.inner)
-            .record
-            .samples()
-            .keys()
-            .as_ref()
-            .iter()
-            .cloned()
-            .collect()
+    fn keys(&self, py: Python<'_>) -> Vec<String> {
+        lock_py(&self.inner, py).format_keys()
     }
 
     fn values(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
-        let guard = lock_unpoison(&self.inner);
-        let h = lock_unpoison(&guard.header);
-        let Some(sample) = guard.record.samples().get_index(self.sample_idx) else {
-            return Ok(Vec::new());
-        };
-        let n_alleles = 1 + guard.record.alternate_bases().as_ref().len();
-        let vals = sample.values();
-        sample
-            .keys()
-            .as_ref()
-            .iter()
-            .enumerate()
-            .map(|(i, k)| {
-                sample_value_to_py(py, &h, k, vals.get(i).and_then(|o| o.as_ref()), n_alleles)
-            })
-            .collect()
+        let guard = lock_py(&self.inner, py);
+        let h = lock_py(&guard.header, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => {
+                let Some(sample) = rec.samples().get_index(self.sample_idx) else {
+                    return Ok(Vec::new());
+                };
+                let n_alleles = 1 + rec.alternate_bases().as_ref().len();
+                let vals = sample.values();
+                sample
+                    .keys()
+                    .as_ref()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| {
+                        sample_value_to_py(
+                            py,
+                            &h,
+                            k,
+                            vals.get(i).and_then(|o| o.as_ref()),
+                            n_alleles,
+                        )
+                    })
+                    .collect()
+            }
+            RecordStorage::RawBcf(raw) => {
+                if self.sample_idx >= raw.sample_count() {
+                    return Ok(Vec::new());
+                }
+                let n_alleles = raw.n_allele();
+                raw.format_keys()
+                    .into_iter()
+                    .map(|k| {
+                        let v = raw
+                            .get_sample_field(&h, self.sample_idx, k)
+                            .map_err(io_err)?
+                            .flatten();
+                        sample_value_to_py(py, &h, k, v.as_ref(), n_alleles)
+                    })
+                    .collect()
+            }
+            RecordStorage::RawVcf(raw) => {
+                if self.sample_idx >= raw.sample_count() {
+                    return Ok(Vec::new());
+                }
+                let n_alleles = raw.n_alleles();
+                raw.format_keys()
+                    .into_iter()
+                    .map(|kb| {
+                        let k = decode_vcf_bytes_lossless(kb);
+                        let v = raw
+                            .get_sample_field(&h, self.sample_idx, k.as_ref())
+                            .flatten();
+                        sample_value_to_py(py, &h, k.as_ref(), v.as_ref(), n_alleles)
+                    })
+                    .collect()
+            }
+        }
     }
 
     fn items(&self, py: Python<'_>) -> PyResult<Vec<(String, Py<PyAny>)>> {
-        let guard = lock_unpoison(&self.inner);
-        let h = lock_unpoison(&guard.header);
-        let Some(sample) = guard.record.samples().get_index(self.sample_idx) else {
-            return Ok(Vec::new());
-        };
-        let n_alleles = 1 + guard.record.alternate_bases().as_ref().len();
-        let vals = sample.values();
-        sample
-            .keys()
-            .as_ref()
-            .iter()
-            .enumerate()
-            .map(|(i, k)| {
-                Ok((
-                    k.clone(),
-                    sample_value_to_py(py, &h, k, vals.get(i).and_then(|o| o.as_ref()), n_alleles)?,
-                ))
-            })
-            .collect()
+        let guard = lock_py(&self.inner, py);
+        let h = lock_py(&guard.header, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => {
+                let Some(sample) = rec.samples().get_index(self.sample_idx) else {
+                    return Ok(Vec::new());
+                };
+                let n_alleles = 1 + rec.alternate_bases().as_ref().len();
+                let vals = sample.values();
+                sample
+                    .keys()
+                    .as_ref()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| {
+                        Ok((
+                            k.clone(),
+                            sample_value_to_py(
+                                py,
+                                &h,
+                                k,
+                                vals.get(i).and_then(|o| o.as_ref()),
+                                n_alleles,
+                            )?,
+                        ))
+                    })
+                    .collect()
+            }
+            RecordStorage::RawBcf(raw) => {
+                if self.sample_idx >= raw.sample_count() {
+                    return Ok(Vec::new());
+                }
+                let n_alleles = raw.n_allele();
+                raw.format_keys()
+                    .into_iter()
+                    .map(|k| {
+                        let v = raw
+                            .get_sample_field(&h, self.sample_idx, k)
+                            .map_err(io_err)?
+                            .flatten();
+                        Ok((
+                            k.to_owned(),
+                            sample_value_to_py(py, &h, k, v.as_ref(), n_alleles)?,
+                        ))
+                    })
+                    .collect()
+            }
+            RecordStorage::RawVcf(raw) => {
+                if self.sample_idx >= raw.sample_count() {
+                    return Ok(Vec::new());
+                }
+                let n_alleles = raw.n_alleles();
+                raw.format_keys()
+                    .into_iter()
+                    .map(|kb| {
+                        let k = decode_vcf_bytes_lossless(kb).into_owned();
+                        let v = raw.get_sample_field(&h, self.sample_idx, &k).flatten();
+                        let pv = sample_value_to_py(py, &h, &k, v.as_ref(), n_alleles)?;
+                        Ok((k, pv))
+                    })
+                    .collect()
+            }
+        }
     }
 
     #[pyo3(signature = (items=None, /, **kwargs))]
     fn update(
         &self,
+        py: Python<'_>,
         items: Option<&Bound<'_, PyAny>>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<()> {
@@ -2893,20 +3366,20 @@ impl PyVariantRecordSample {
                 for pair in it.try_iter()? {
                     let pair = pair?;
                     let (k, v): (String, Bound<'_, PyAny>) = pair.extract()?;
-                    self.__setitem__(&k, &v)?;
+                    self.__setitem__(py, &k, &v)?;
                 }
             } else {
                 for pair in obj.try_iter()? {
                     let pair = pair?;
                     let (k, v): (String, Bound<'_, PyAny>) = pair.extract()?;
-                    self.__setitem__(&k, &v)?;
+                    self.__setitem__(py, &k, &v)?;
                 }
             }
         }
         if let Some(kw) = kwargs {
             for (k, v) in kw.iter() {
                 let key: String = k.extract()?;
-                self.__setitem__(&key, &v)?;
+                self.__setitem__(py, &key, &v)?;
             }
         }
         Ok(())
@@ -2914,39 +3387,86 @@ impl PyVariantRecordSample {
 
     #[pyo3(signature = (key, default=None))]
     fn get(&self, py: Python<'_>, key: &str, default: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
-        let guard = lock_unpoison(&self.inner);
-        let h = lock_unpoison(&guard.header);
-        let n_alleles = 1 + guard.record.alternate_bases().as_ref().len();
-        match sample_get(&guard.record, self.sample_idx, key) {
-            Some(v) => sample_value_to_py(py, &h, key, v, n_alleles),
-            None => Ok(default.unwrap_or_else(|| py.None())),
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => {
+                let h = lock_py(&guard.header, py);
+                let n_alleles = 1 + rec.alternate_bases().as_ref().len();
+                match sample_get(rec, self.sample_idx, key) {
+                    Some(v) => sample_value_to_py(py, &h, key, v, n_alleles),
+                    None => Ok(default.unwrap_or_else(|| py.None())),
+                }
+            }
+            RecordStorage::RawBcf(raw) => {
+                if key == "GT" {
+                    return match raw.get_sample_gt_fast(self.sample_idx).map_err(io_err)? {
+                        Some(Some(gt)) => small_gt_to_py(py, &gt, raw.n_allele()),
+                        Some(None) => Ok(py.None()),
+                        None => Ok(default.unwrap_or_else(|| py.None())),
+                    };
+                }
+                let h = lock_py(&guard.header, py);
+                match raw
+                    .get_sample_field(&h, self.sample_idx, key)
+                    .map_err(io_err)?
+                {
+                    Some(v) => sample_value_to_py(py, &h, key, v.as_ref(), raw.n_allele()),
+                    None => Ok(default.unwrap_or_else(|| py.None())),
+                }
+            }
+            RecordStorage::RawVcf(raw) => {
+                if key == "GT" {
+                    return match raw.get_sample_gt_fast(self.sample_idx) {
+                        Some(Some(gt)) => small_gt_to_py(py, &gt, raw.n_alleles()),
+                        Some(None) => Ok(py.None()),
+                        None => Ok(default.unwrap_or_else(|| py.None())),
+                    };
+                }
+                let h = lock_py(&guard.header, py);
+                match raw.get_sample_field(&h, self.sample_idx, key) {
+                    Some(v) => sample_value_to_py(py, &h, key, v.as_ref(), raw.n_alleles()),
+                    None => Ok(default.unwrap_or_else(|| py.None())),
+                }
+            }
         }
     }
 
     #[getter]
-    fn phased(&self) -> bool {
-        let guard = lock_unpoison(&self.inner);
-        match sample_get(&guard.record, self.sample_idx, "GT") {
-            Some(Some(SampleValue::Genotype(gt))) => genotype_is_phased(gt),
-            _ => false,
+    fn phased(&self, py: Python<'_>) -> bool {
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => match sample_get(rec, self.sample_idx, "GT") {
+                Some(Some(SampleValue::Genotype(gt))) => genotype_is_phased(gt),
+                _ => false,
+            },
+            RecordStorage::RawBcf(raw) => raw
+                .get_sample_gt_fast(self.sample_idx)
+                .ok()
+                .flatten()
+                .flatten()
+                .is_some_and(|gt| gt.is_phased()),
+            RecordStorage::RawVcf(raw) => raw
+                .get_sample_gt_fast(self.sample_idx)
+                .flatten()
+                .is_some_and(|gt| gt.is_phased()),
         }
     }
 
     #[setter]
-    fn set_phased(&self, phased: bool) -> PyResult<()> {
-        let mut guard = lock_unpoison(&self.inner);
-        let n_samples = lock_unpoison(&guard.header).sample_names().len();
-        let indices: Option<Vec<Option<usize>>> =
-            match sample_get(&guard.record, self.sample_idx, "GT") {
-                Some(Some(SampleValue::Genotype(gt))) => {
-                    Some(gt.as_ref().iter().map(|a| a.position()).collect())
-                }
-                _ => None,
-            };
+    fn set_phased(&self, py: Python<'_>, phased: bool) -> PyResult<()> {
+        let mut guard = lock_py(&self.inner, py);
+        let n_samples = lock_py(&guard.header, py).sample_names().len();
+        let rec = guard.materialize()?;
+        let indices: Option<Vec<Option<usize>>> = match sample_get(rec, self.sample_idx, "GT") {
+            Some(Some(SampleValue::Genotype(gt))) => {
+                Some(gt.as_ref().iter().map(|a| a.position()).collect())
+            }
+            _ => None,
+        };
         if let Some(idx_vec) = indices {
             let new_gt = build_genotype(&idx_vec, phased);
             sample_set(
-                &mut guard.record,
+                rec,
                 n_samples,
                 self.sample_idx,
                 "GT",
@@ -2963,34 +3483,93 @@ impl PyVariantRecordSample {
 
     #[getter]
     fn alleles(&self, py: Python<'_>) -> PyResult<Py<PyTuple>> {
-        let guard = lock_unpoison(&self.inner);
-        let Some(Some(SampleValue::Genotype(gt))) =
-            sample_get(&guard.record, self.sample_idx, "GT")
-        else {
-            return Ok(PyTuple::empty(py).unbind());
-        };
-        let ref_base = unescape_vcf_string(py, guard.record.reference_bases())?;
-        let alts = guard.record.alternate_bases().as_ref();
-        let mut elems: Vec<Py<PyAny>> = Vec::with_capacity(gt.as_ref().len());
-        for a in gt.as_ref().iter() {
-            match a.position() {
-                None => elems.push(py.None()),
-                Some(0) => elems.push(PyString::new(py, &ref_base).into_any().unbind()),
-                Some(i) => {
-                    if let Some(Some(alt)) = alts.get(i - 1) {
-                        let decoded = unescape_vcf_string(py, alt)?;
-                        elems.push(PyString::new(py, &decoded).into_any().unbind());
-                    } else {
-                        elems.push(py.None());
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => {
+                let Some(Some(SampleValue::Genotype(gt))) = sample_get(rec, self.sample_idx, "GT")
+                else {
+                    return Ok(PyTuple::empty(py).unbind());
+                };
+                let ref_base = unescape_vcf_string(py, rec.reference_bases())?;
+                let alts = rec.alternate_bases().as_ref();
+                let mut elems: Vec<Py<PyAny>> = Vec::with_capacity(gt.as_ref().len());
+                for a in gt.as_ref().iter() {
+                    match a.position() {
+                        None => elems.push(py.None()),
+                        Some(0) => elems.push(PyString::new(py, &ref_base).into_any().unbind()),
+                        Some(i) => {
+                            if let Some(Some(alt)) = alts.get(i - 1) {
+                                let decoded = unescape_vcf_string(py, alt)?;
+                                elems.push(PyString::new(py, &decoded).into_any().unbind());
+                            } else {
+                                elems.push(py.None());
+                            }
+                        }
                     }
                 }
+                Ok(PyTuple::new(py, elems)?.unbind())
+            }
+            RecordStorage::RawBcf(raw) => {
+                let Some(Some(gt)) = raw.get_sample_gt_fast(self.sample_idx).map_err(io_err)?
+                else {
+                    return Ok(PyTuple::empty(py).unbind());
+                };
+                let ref_b = raw.ref_bytes();
+                let alts = raw.alt_slices();
+                let mut elems: Vec<Py<PyAny>> = Vec::with_capacity(gt.as_slice().len());
+                for &pos in gt.as_slice() {
+                    match pos {
+                        None => elems.push(py.None()),
+                        Some(0) => elems.push(raw_bytes_to_pystr(py, ref_b)?.into_any().unbind()),
+                        Some(i) => {
+                            if let Some(&alt_b) = alts.get(i - 1)
+                                && !alt_b.is_empty()
+                                && alt_b != b"."
+                            {
+                                elems.push(raw_bytes_to_pystr(py, alt_b)?.into_any().unbind());
+                            } else {
+                                elems.push(py.None());
+                            }
+                        }
+                    }
+                }
+                Ok(PyTuple::new(py, elems)?.unbind())
+            }
+            RecordStorage::RawVcf(raw) => {
+                let Some(Some(gt)) = raw.get_sample_gt_fast(self.sample_idx) else {
+                    return Ok(PyTuple::empty(py).unbind());
+                };
+                let ref_b = raw.ref_bytes();
+                let alt_all = raw.alt_bytes();
+                let alts: Vec<&[u8]> = if alt_all.is_empty() || alt_all == b"." {
+                    Vec::new()
+                } else {
+                    alt_all
+                        .split(|&b| b == b',')
+                        .filter(|a| !a.is_empty() && *a != b".")
+                        .collect()
+                };
+                let mut elems: Vec<Py<PyAny>> = Vec::with_capacity(gt.as_slice().len());
+                for &pos in gt.as_slice() {
+                    match pos {
+                        None => elems.push(py.None()),
+                        Some(0) => elems.push(raw_bytes_to_pystr(py, ref_b)?.into_any().unbind()),
+                        Some(i) => {
+                            if let Some(&alt_b) = alts.get(i - 1) {
+                                elems.push(raw_bytes_to_pystr(py, alt_b)?.into_any().unbind());
+                            } else {
+                                elems.push(py.None());
+                            }
+                        }
+                    }
+                }
+                Ok(PyTuple::new(py, elems)?.unbind())
             }
         }
-        Ok(PyTuple::new(py, elems)?.unbind())
     }
 
     #[setter]
-    fn set_alleles(&self, value: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+    fn set_alleles(&self, py: Python<'_>, value: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
         let mut values = Vec::new();
         if let Some(value) = value.filter(|v| !v.is_none()) {
             for item in value.try_iter()? {
@@ -3010,9 +3589,10 @@ impl PyVariantRecordSample {
         if values.len() == 1 && values[0].is_none() {
             values.clear();
         }
-        let mut guard = lock_unpoison(&self.inner);
-        let n_samples = lock_unpoison(&guard.header).sample_names().len();
-        let phased = match sample_get(&guard.record, self.sample_idx, "GT") {
+        let mut guard = lock_py(&self.inner, py);
+        let n_samples = lock_py(&guard.header, py).sample_names().len();
+        let rec = guard.materialize()?;
+        let phased = match sample_get(rec, self.sample_idx, "GT") {
             Some(Some(SampleValue::Genotype(gt))) => genotype_is_phased(gt),
             _ => false,
         };
@@ -3020,12 +3600,12 @@ impl PyVariantRecordSample {
         for value in values {
             indices.push(match value {
                 None => None,
-                Some(s) if s == guard.record.reference_bases() => Some(0),
-                Some(s) => Some(guard.record.alternate_bases().as_ref().iter().position(|a| a.as_deref() == Some(&s)).ok_or_else(|| PyValueError::new_err("One or more of the supplied sample alleles are not defined as alleles of the corresponding VariantRecord. First set the .alleles of this record to define the alleles"))? + 1),
+                Some(s) if s == rec.reference_bases() => Some(0),
+                Some(s) => Some(rec.alternate_bases().as_ref().iter().position(|a| a.as_deref() == Some(&s)).ok_or_else(|| PyValueError::new_err("One or more of the supplied sample alleles are not defined as alleles of the corresponding VariantRecord. First set the .alleles of this record to define the alleles"))? + 1),
             });
         }
         sample_set(
-            &mut guard.record,
+            rec,
             n_samples,
             self.sample_idx,
             "GT",
@@ -3035,71 +3615,129 @@ impl PyVariantRecordSample {
     }
 
     fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
-        let guard = lock_unpoison(&self.inner);
-        let h = lock_unpoison(&guard.header);
-        let n_alleles = 1 + guard.record.alternate_bases().as_ref().len();
-        match sample_get(&guard.record, self.sample_idx, key) {
-            Some(v) => sample_value_to_py(py, &h, key, v, n_alleles),
-            None => Err(PyKeyError::new_err(format!(
-                "FORMAT field {key:?} not found"
-            ))),
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => {
+                let h = lock_py(&guard.header, py);
+                let n_alleles = 1 + rec.alternate_bases().as_ref().len();
+                match sample_get(rec, self.sample_idx, key) {
+                    Some(v) => sample_value_to_py(py, &h, key, v, n_alleles),
+                    None => Err(PyKeyError::new_err(format!(
+                        "FORMAT field {key:?} not found"
+                    ))),
+                }
+            }
+            RecordStorage::RawBcf(raw) => {
+                if key == "GT" {
+                    return match raw.get_sample_gt_fast(self.sample_idx).map_err(io_err)? {
+                        Some(Some(gt)) => small_gt_to_py(py, &gt, raw.n_allele()),
+                        Some(None) => Ok(py.None()),
+                        None => Err(PyKeyError::new_err(format!(
+                            "FORMAT field {key:?} not found"
+                        ))),
+                    };
+                }
+                let h = lock_py(&guard.header, py);
+                match raw
+                    .get_sample_field(&h, self.sample_idx, key)
+                    .map_err(io_err)?
+                {
+                    Some(v) => sample_value_to_py(py, &h, key, v.as_ref(), raw.n_allele()),
+                    None => Err(PyKeyError::new_err(format!(
+                        "FORMAT field {key:?} not found"
+                    ))),
+                }
+            }
+            RecordStorage::RawVcf(raw) => {
+                if key == "GT" {
+                    return match raw.get_sample_gt_fast(self.sample_idx) {
+                        Some(Some(gt)) => small_gt_to_py(py, &gt, raw.n_alleles()),
+                        Some(None) => Ok(py.None()),
+                        None => Err(PyKeyError::new_err(format!(
+                            "FORMAT field {key:?} not found"
+                        ))),
+                    };
+                }
+                let h = lock_py(&guard.header, py);
+                match raw.get_sample_field(&h, self.sample_idx, key) {
+                    Some(v) => sample_value_to_py(py, &h, key, v.as_ref(), raw.n_alleles()),
+                    None => Err(PyKeyError::new_err(format!(
+                        "FORMAT field {key:?} not found"
+                    ))),
+                }
+            }
         }
     }
 
-    fn __setitem__(&self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn __setitem__(&self, py: Python<'_>, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let (h, existing_phased) = {
-            let guard = lock_unpoison(&self.inner);
-            let phased = match sample_get(&guard.record, self.sample_idx, "GT") {
-                Some(Some(SampleValue::Genotype(gt))) => genotype_is_phased(gt),
-                _ => false,
+            let guard = lock_py(&self.inner, py);
+            let phased = match &guard.storage {
+                RecordStorage::Decoded(rec) => match sample_get(rec, self.sample_idx, "GT") {
+                    Some(Some(SampleValue::Genotype(gt))) => genotype_is_phased(gt),
+                    _ => false,
+                },
+                RecordStorage::RawBcf(raw) => raw
+                    .get_sample_gt_fast(self.sample_idx)
+                    .ok()
+                    .flatten()
+                    .flatten()
+                    .is_some_and(|gt| gt.is_phased()),
+                RecordStorage::RawVcf(raw) => raw
+                    .get_sample_gt_fast(self.sample_idx)
+                    .flatten()
+                    .is_some_and(|gt| gt.is_phased()),
             };
-            let h = lock_unpoison(&guard.header).clone();
+            let h = lock_py(&guard.header, py).clone();
             (h, phased)
         };
         let n_samples = h.sample_names().len();
         let converted = py_to_sample_value(&h, key, value, existing_phased)?;
-        let mut guard = lock_unpoison(&self.inner);
-        sample_set(
-            &mut guard.record,
-            n_samples,
-            self.sample_idx,
-            key,
-            converted,
-        );
+        let mut guard = lock_py(&self.inner, py);
+        let rec = guard.materialize()?;
+        sample_set(rec, n_samples, self.sample_idx, key, converted);
         Ok(())
     }
 
-    fn __contains__(&self, key: &str) -> bool {
-        lock_unpoison(&self.inner)
-            .record
-            .samples()
-            .keys()
-            .as_ref()
-            .contains(key)
+    fn __contains__(&self, py: Python<'_>, key: &str) -> bool {
+        lock_py(&self.inner, py).has_format_key(key)
     }
 
-    fn __len__(&self) -> usize {
-        lock_unpoison(&self.inner)
-            .record
-            .samples()
-            .keys()
-            .as_ref()
-            .len()
+    fn __len__(&self, py: Python<'_>) -> usize {
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => rec.samples().keys().as_ref().len(),
+            RecordStorage::RawBcf(raw) => {
+                if matches!(&raw.subset, Some(keep) if keep.is_empty()) {
+                    0
+                } else {
+                    raw.n_fmt_raw()
+                }
+            }
+            RecordStorage::RawVcf(raw) => raw.format_keys().len(),
+        }
     }
 
-    fn __bool__(&self) -> bool {
-        self.__len__() > 0
+    fn __bool__(&self, py: Python<'_>) -> bool {
+        self.__len__(py) > 0
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyResult<Py<PyAny>> {
         let py = slf.py();
-        let keys = slf.keys();
+        let keys = slf.keys(py);
         let list = PyList::new(py, keys)?;
         Ok(list.call_method0("__iter__")?.unbind())
     }
 
-    fn __repr__(&self) -> String {
-        format!("VariantRecordSample(name={:?})", self.name)
+    fn __repr__(&self, py: Python<'_>) -> String {
+        let guard = lock_py(&self.inner, py);
+        let h = lock_py(&guard.header, py);
+        let name = h
+            .sample_names()
+            .get_index(self.sample_idx)
+            .map(String::as_str)
+            .unwrap_or("");
+        format!("VariantRecordSample(name={name:?})")
     }
 }
 
@@ -3111,7 +3749,7 @@ pub struct PyVariantRecordSamples {
 #[pymethods]
 impl PyVariantRecordSamples {
     fn itervalues(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        Ok(PyList::new(py, self.values())?
+        Ok(PyList::new(py, self.values(py))?
             .call_method0("__iter__")?
             .unbind())
     }
@@ -3135,7 +3773,7 @@ impl PyVariantRecordSamples {
         key: &Bound<'_, PyAny>,
         default: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        match self.__getitem__(key) {
+        match self.__getitem__(py, key) {
             Ok(value) => Ok(Py::new(py, value)?.into_any()),
             Err(e)
                 if e.is_instance_of::<PyKeyError>(py) || e.is_instance_of::<PyIndexError>(py) =>
@@ -3148,41 +3786,45 @@ impl PyVariantRecordSamples {
 
     fn keys(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         let raw: Vec<String> = {
-            let guard = lock_unpoison(&self.inner);
-            let h = lock_unpoison(&guard.header);
-            h.sample_names()
-                .iter()
-                .take(guard.record.samples().values().count())
-                .cloned()
-                .collect()
+            let guard = lock_py(&self.inner, py);
+            let n = guard.sample_count();
+            let h = lock_py(&guard.header, py);
+            h.sample_names().iter().take(n).cloned().collect()
         };
         raw.iter()
             .map(|n| Ok(unescape_vcf_string(py, n)?.into_owned()))
             .collect()
     }
 
-    fn values(&self) -> Vec<PyVariantRecordSample> {
-        let guard = lock_unpoison(&self.inner);
-        let h = lock_unpoison(&guard.header);
-        h.sample_names()
-            .iter()
-            .take(guard.record.samples().values().count())
-            .enumerate()
-            .map(|(idx, name)| PyVariantRecordSample {
+    fn values(&self, py: Python<'_>) -> Vec<PyVariantRecordSample> {
+        let n = {
+            let guard = lock_py(&self.inner, py);
+            let rec_n = guard.sample_count();
+            match &guard.storage {
+                // Fast path: raw record count already matches header (or subset).
+                RecordStorage::RawBcf(_) | RecordStorage::RawVcf(_) => rec_n,
+                RecordStorage::Decoded(_) => {
+                    let h = lock_py(&guard.header, py);
+                    rec_n.min(h.sample_names().len())
+                }
+            }
+        };
+        (0..n)
+            .map(|idx| PyVariantRecordSample {
                 inner: Arc::clone(&self.inner),
                 sample_idx: idx,
-                name: name.clone(),
             })
             .collect()
     }
 
     fn items(&self, py: Python<'_>) -> PyResult<Vec<(String, PyVariantRecordSample)>> {
         let raw: Vec<(usize, String)> = {
-            let guard = lock_unpoison(&self.inner);
-            let h = lock_unpoison(&guard.header);
+            let guard = lock_py(&self.inner, py);
+            let n = guard.sample_count();
+            let h = lock_py(&guard.header, py);
             h.sample_names()
                 .iter()
-                .take(guard.record.samples().values().count())
+                .take(n)
                 .enumerate()
                 .map(|(idx, name)| (idx, name.clone()))
                 .collect()
@@ -3195,29 +3837,27 @@ impl PyVariantRecordSamples {
                     PyVariantRecordSample {
                         inner: Arc::clone(&self.inner),
                         sample_idx: idx,
-                        name,
                     },
                 ))
             })
             .collect()
     }
 
-    fn __len__(&self) -> usize {
-        let guard = lock_unpoison(&self.inner);
-        guard.record.samples().values().count()
+    fn __len__(&self, py: Python<'_>) -> usize {
+        lock_py(&self.inner, py).sample_count()
     }
 
-    fn __contains__(&self, key: &Bound<'_, PyAny>) -> bool {
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> bool {
         let name = key.extract::<String>().ok();
         let index = if name.is_none() {
             key.extract::<isize>().ok()
         } else {
             None
         };
-        let guard = lock_unpoison(&self.inner);
-        let h = lock_unpoison(&guard.header);
-        let n = guard.record.samples().values().count();
+        let guard = lock_py(&self.inner, py);
+        let n = guard.sample_count();
         if let Some(name) = name {
+            let h = lock_py(&guard.header, py);
             let escaped = escape_py_vcf_string(&name);
             h.sample_names()
                 .get_index_of(escaped.as_str())
@@ -3230,17 +3870,29 @@ impl PyVariantRecordSamples {
         }
     }
 
-    fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<PyVariantRecordSample> {
-        let name = key.extract::<String>().ok();
-        let index = if name.is_none() {
-            key.extract::<isize>().ok()
-        } else {
-            None
-        };
-        let guard = lock_unpoison(&self.inner);
-        let h = lock_unpoison(&guard.header);
-        let n = guard.record.samples().values().count();
-        if let Some(name) = name {
+    fn __getitem__(
+        &self,
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+    ) -> PyResult<PyVariantRecordSample> {
+        if let Ok(mut idx) = key.extract::<isize>() {
+            let n = lock_py(&self.inner, py).sample_count();
+            let len = n as isize;
+            if idx < 0 {
+                idx += len;
+            }
+            if idx >= 0 && idx < len {
+                return Ok(PyVariantRecordSample {
+                    inner: Arc::clone(&self.inner),
+                    sample_idx: idx as usize,
+                });
+            }
+            return Err(PyIndexError::new_err("sample index out of range"));
+        }
+        if let Ok(name) = key.extract::<String>() {
+            let guard = lock_py(&self.inner, py);
+            let n = guard.sample_count();
+            let h = lock_py(&guard.header, py);
             let escaped = escape_py_vcf_string(&name);
             if let Some(idx) = h
                 .sample_names()
@@ -3250,25 +3902,9 @@ impl PyVariantRecordSamples {
                 return Ok(PyVariantRecordSample {
                     inner: Arc::clone(&self.inner),
                     sample_idx: idx,
-                    name: escaped,
                 });
             }
             return Err(PyKeyError::new_err(format!("sample {name:?} not found")));
-        }
-        if let Some(mut idx) = index {
-            let len = n as isize;
-            if idx < 0 {
-                idx += len;
-            }
-            if idx >= 0 && idx < len {
-                let u = idx as usize;
-                return Ok(PyVariantRecordSample {
-                    inner: Arc::clone(&self.inner),
-                    sample_idx: u,
-                    name: h.sample_names()[u].clone(),
-                });
-            }
-            return Err(PyIndexError::new_err("sample index out of range"));
         }
         Err(PyTypeError::new_err("sample key must be str or int"))
     }
@@ -3308,16 +3944,31 @@ pub struct PyVariantRecord {
 impl PyVariantRecord {
     pub(crate) fn from_parts(header: Arc<Mutex<vcf::Header>>, record: RecordBuf) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(RecordInner { header, record })),
+            inner: Arc::new(Mutex::new(RecordInner {
+                header,
+                storage: RecordStorage::Decoded(Box::new(record)),
+            })),
         }
     }
 
-    fn snapshot_pickle_pair(&self) -> PyResult<(String, String)> {
-        let guard = lock_unpoison(&self.inner);
-        let h = lock_unpoison(&guard.header);
+    pub(crate) fn from_raw(header: Arc<Mutex<vcf::Header>>, raw: RawVariantRecord) -> Self {
+        let storage = match raw {
+            RawVariantRecord::Bcf(r) => RecordStorage::RawBcf(r),
+            RawVariantRecord::Vcf(r) => RecordStorage::RawVcf(r),
+        };
+        Self {
+            inner: Arc::new(Mutex::new(RecordInner { header, storage })),
+        }
+    }
+
+    fn snapshot_pickle_pair(&self, py: Python<'_>) -> PyResult<(String, String)> {
+        let mut guard = lock_py(&self.inner, py);
+        let header_arc = Arc::clone(&guard.header);
+        let rec = guard.materialize()?;
+        let h = lock_py(&header_arc, py);
         Ok((
             format_header(&h).map_err(io_err)?,
-            format_record(&h, &guard.record).map_err(io_err)?,
+            format_record(&h, rec).map_err(io_err)?,
         ))
     }
 }
@@ -3341,150 +3992,325 @@ fn _unpickle_variant_record(header_text: &str, record_line: &str) -> PyResult<Py
 #[pymethods]
 impl PyVariantRecord {
     #[getter]
-    fn header(&self) -> PyVariantHeader {
-        let guard = lock_unpoison(&self.inner);
+    fn header(&self, py: Python<'_>) -> PyVariantHeader {
+        let guard = lock_py(&self.inner, py);
         PyVariantHeader::from_arc(Arc::clone(&guard.header))
     }
 
     #[getter]
-    fn chrom(&self) -> PyResult<String> {
-        checked_vcf_string(
-            lock_unpoison(&self.inner)
-                .record
-                .reference_sequence_name()
-                .to_owned(),
-        )
+    fn chrom(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => {
+                let s = unescape_vcf_string(py, rec.reference_sequence_name())?;
+                Ok(PyString::new(py, &s).unbind())
+            }
+            RecordStorage::RawBcf(raw) => {
+                let s = unescape_vcf_string(py, raw.chrom())?;
+                Ok(PyString::new(py, &s).unbind())
+            }
+            RecordStorage::RawVcf(raw) => Ok(raw_bytes_to_pystr(py, raw.chrom_bytes())?.unbind()),
+        }
     }
 
     #[setter]
-    fn set_chrom(&self, chrom: &str) {
-        *lock_unpoison(&self.inner)
-            .record
-            .reference_sequence_name_mut() = escape_py_vcf_string(chrom);
+    fn set_chrom(&self, py: Python<'_>, chrom: &str) -> PyResult<()> {
+        let mut guard = lock_py(&self.inner, py);
+        *guard.materialize()?.reference_sequence_name_mut() = escape_py_vcf_string(chrom);
+        Ok(())
     }
 
     #[getter]
-    fn contig(&self) -> PyResult<String> {
-        self.chrom()
+    fn contig(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
+        self.chrom(py)
     }
 
     #[setter]
-    fn set_contig(&self, contig: &str) {
-        self.set_chrom(contig);
+    fn set_contig(&self, py: Python<'_>, contig: &str) -> PyResult<()> {
+        self.set_chrom(py, contig)
     }
 
     #[getter]
-    fn pos(&self) -> i64 {
-        record_pos(&lock_unpoison(&self.inner).record)
+    fn pos(&self, py: Python<'_>) -> i64 {
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => record_pos(rec),
+            RecordStorage::RawBcf(raw) => raw.pos(),
+            RecordStorage::RawVcf(raw) => raw.pos(),
+        }
     }
 
     #[setter]
-    fn set_pos(&self, pos: i64) -> PyResult<()> {
+    fn set_pos(&self, py: Python<'_>, pos: i64) -> PyResult<()> {
         let p = parse_position(pos).map_err(io_err)?;
-        *lock_unpoison(&self.inner).record.variant_start_mut() = Some(p);
+        let mut guard = lock_py(&self.inner, py);
+        *guard.materialize()?.variant_start_mut() = Some(p);
         Ok(())
     }
 
     #[getter]
-    fn start(&self) -> i64 {
-        record_start(&lock_unpoison(&self.inner).record)
+    fn start(&self, py: Python<'_>) -> i64 {
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => record_start(rec),
+            RecordStorage::RawBcf(raw) => raw.start(),
+            RecordStorage::RawVcf(raw) => raw.start(),
+        }
     }
 
     #[setter]
-    fn set_start(&self, start: i64) -> PyResult<()> {
+    fn set_start(&self, py: Python<'_>, start: i64) -> PyResult<()> {
         let p = parse_position(start + 1).map_err(io_err)?;
-        *lock_unpoison(&self.inner).record.variant_start_mut() = Some(p);
+        let mut guard = lock_py(&self.inner, py);
+        *guard.materialize()?.variant_start_mut() = Some(p);
         Ok(())
     }
 
     #[getter]
-    fn stop(&self) -> i64 {
-        record_stop(&lock_unpoison(&self.inner).record)
+    fn stop(&self, py: Python<'_>) -> i64 {
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => record_stop(rec),
+            RecordStorage::RawBcf(raw) => raw.stop(),
+            RecordStorage::RawVcf(raw) => raw.stop(),
+        }
     }
 
     #[setter]
-    fn set_stop(&self, stop: i64) -> PyResult<()> {
-        let mut guard = lock_unpoison(&self.inner);
-        set_record_stop(&mut guard.record, stop);
-        if guard.record.info().get("END").is_some() {
-            ensure_end_header(&mut lock_unpoison(&guard.header))?;
+    fn set_stop(&self, py: Python<'_>, stop: i64) -> PyResult<()> {
+        let mut guard = lock_py(&self.inner, py);
+        let header_arc = Arc::clone(&guard.header);
+        let rec = guard.materialize()?;
+        set_record_stop(rec, stop);
+        if rec.info().get("END").is_some() {
+            ensure_end_header(&mut lock_py(&header_arc, py))?;
         }
         Ok(())
     }
 
     #[getter]
-    fn rlen(&self) -> i64 {
-        let guard = lock_unpoison(&self.inner);
-        record_stop(&guard.record) - record_start(&guard.record)
+    fn rlen(&self, py: Python<'_>) -> i64 {
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => record_stop(rec) - record_start(rec),
+            RecordStorage::RawBcf(raw) => raw.rlen(),
+            RecordStorage::RawVcf(raw) => raw.rlen(),
+        }
     }
 
     #[getter]
-    fn rid(&self) -> i64 {
-        let guard = lock_unpoison(&self.inner);
-        let h = lock_unpoison(&guard.header);
-        let chrom = guard.record.reference_sequence_name();
-        h.contigs()
-            .get_index_of(chrom)
-            .map(|i| i as i64)
-            .unwrap_or(-1)
+    fn rid(&self, py: Python<'_>) -> i64 {
+        let guard = lock_py(&self.inner, py);
+        let h = lock_py(&guard.header, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => h
+                .contigs()
+                .get_index_of(rec.reference_sequence_name())
+                .map(|i| i as i64)
+                .unwrap_or(-1),
+            RecordStorage::RawBcf(raw) => {
+                let raw_rid = raw.rid_raw();
+                let chrom = raw.chrom();
+                if raw.cache.contigs_identity
+                    && raw_rid >= 0
+                    && h.contigs()
+                        .get_index(raw_rid as usize)
+                        .is_some_and(|(k, _)| k == chrom)
+                {
+                    return i64::from(raw_rid);
+                }
+                h.contigs()
+                    .get_index_of(chrom)
+                    .map(|i| i as i64)
+                    .unwrap_or(-1)
+            }
+            RecordStorage::RawVcf(raw) => {
+                let chrom_b = raw.chrom_bytes();
+                let chrom = if raw.is_clean_utf8 {
+                    std::borrow::Cow::Borrowed(std::str::from_utf8(chrom_b).expect("utf8"))
+                } else {
+                    decode_vcf_bytes_lossless(chrom_b)
+                };
+                h.contigs()
+                    .get_index_of(chrom.as_ref())
+                    .map(|i| i as i64)
+                    .unwrap_or(-1)
+            }
+        }
     }
 
     #[getter]
-    fn id(&self) -> PyResult<Option<String>> {
-        let guard = lock_unpoison(&self.inner);
-        let ids = guard.record.ids().as_ref();
-        if ids.is_empty() {
-            Ok(None)
-        } else {
-            let parts: Vec<&str> = ids.iter().map(String::as_str).collect();
-            checked_vcf_string(parts.join(";")).map(Some)
+    fn id(&self, py: Python<'_>) -> PyResult<Option<Py<PyString>>> {
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => {
+                let ids = rec.ids().as_ref();
+                if ids.is_empty() {
+                    Ok(None)
+                } else {
+                    let parts: Vec<&str> = ids.iter().map(String::as_str).collect();
+                    let joined = parts.join(";");
+                    let s = unescape_vcf_string(py, &joined)?;
+                    Ok(Some(PyString::new(py, &s).unbind()))
+                }
+            }
+            RecordStorage::RawBcf(raw) => {
+                let idb = raw.id_bytes();
+                if idb.is_empty() {
+                    return Ok(None);
+                }
+                if memchr::memchr(b';', idb).is_none() {
+                    return Ok(Some(raw_bytes_to_pystr(py, idb)?.unbind()));
+                }
+                let mut seen: Vec<&[u8]> = Vec::new();
+                for part in idb.split(|&b| b == b';') {
+                    if !part.is_empty() && !seen.contains(&part) {
+                        seen.push(part);
+                    }
+                }
+                if seen.is_empty() {
+                    return Ok(None);
+                }
+                let mut joined = Vec::with_capacity(idb.len());
+                for (i, p) in seen.iter().enumerate() {
+                    if i > 0 {
+                        joined.push(b';');
+                    }
+                    joined.extend_from_slice(p);
+                }
+                Ok(Some(raw_bytes_to_pystr(py, &joined)?.unbind()))
+            }
+            RecordStorage::RawVcf(raw) => {
+                let idb = raw.id_bytes().trim_ascii();
+                if idb.is_empty() || idb == b"." {
+                    return Ok(None);
+                }
+                if memchr::memchr(b';', idb).is_none() {
+                    return Ok(Some(raw_bytes_to_pystr(py, idb)?.unbind()));
+                }
+                let mut seen: Vec<&[u8]> = Vec::new();
+                for part in idb.split(|&b| b == b';') {
+                    if !part.is_empty() && !seen.contains(&part) {
+                        seen.push(part);
+                    }
+                }
+                if seen.is_empty() {
+                    return Ok(None);
+                }
+                let mut joined = Vec::with_capacity(idb.len());
+                for (i, p) in seen.iter().enumerate() {
+                    if i > 0 {
+                        joined.push(b';');
+                    }
+                    joined.extend_from_slice(p);
+                }
+                Ok(Some(raw_bytes_to_pystr(py, &joined)?.unbind()))
+            }
         }
     }
 
     #[setter]
-    fn set_id(&self, id: Option<&str>) {
+    fn set_id(&self, py: Python<'_>, id: Option<&str>) -> PyResult<()> {
         let escaped = id.map(escape_py_vcf_string);
-        set_record_id(&mut lock_unpoison(&self.inner).record, escaped.as_deref());
+        let mut guard = lock_py(&self.inner, py);
+        set_record_id(guard.materialize()?, escaped.as_deref());
+        Ok(())
     }
 
     #[getter]
-    fn r#ref(&self) -> PyResult<String> {
-        checked_vcf_string(
-            lock_unpoison(&self.inner)
-                .record
-                .reference_bases()
-                .to_owned(),
-        )
+    fn r#ref(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => {
+                let s = unescape_vcf_string(py, rec.reference_bases())?;
+                Ok(PyString::new(py, &s).unbind())
+            }
+            RecordStorage::RawBcf(raw) => Ok(raw_bytes_to_pystr(py, raw.ref_bytes())?.unbind()),
+            RecordStorage::RawVcf(raw) => Ok(raw_bytes_to_pystr(py, raw.ref_bytes())?.unbind()),
+        }
     }
 
     #[setter]
-    fn set_ref(&self, ref_bases: &str) {
-        *lock_unpoison(&self.inner).record.reference_bases_mut() = escape_py_vcf_string(ref_bases);
+    fn set_ref(&self, py: Python<'_>, ref_bases: &str) -> PyResult<()> {
+        let mut guard = lock_py(&self.inner, py);
+        *guard.materialize()?.reference_bases_mut() = escape_py_vcf_string(ref_bases);
+        Ok(())
     }
 
     #[getter]
     fn alts(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        let guard = lock_unpoison(&self.inner);
-        let alts: Vec<&str> = guard
-            .record
-            .alternate_bases()
-            .as_ref()
-            .iter()
-            .filter_map(|a| a.as_deref())
-            .collect();
-        if alts.is_empty() {
-            Ok(None)
-        } else {
-            let decoded: Vec<String> = alts
-                .iter()
-                .map(|s| Ok(unescape_vcf_string(py, s)?.into_owned()))
-                .collect::<PyResult<_>>()?;
-            Ok(Some(PyTuple::new(py, decoded)?.unbind()))
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => {
+                let alts: Vec<&str> = rec
+                    .alternate_bases()
+                    .as_ref()
+                    .iter()
+                    .filter_map(|a| a.as_deref())
+                    .collect();
+                if alts.is_empty() {
+                    Ok(None)
+                } else {
+                    let decoded: Vec<String> = alts
+                        .iter()
+                        .map(|s| Ok(unescape_vcf_string(py, s)?.into_owned()))
+                        .collect::<PyResult<_>>()?;
+                    Ok(Some(PyTuple::new(py, decoded)?.unbind()))
+                }
+            }
+            RecordStorage::RawBcf(raw) => {
+                let slices = raw.alt_slices();
+                if slices.is_empty() {
+                    return Ok(None);
+                }
+                if slices.len() == 1 {
+                    let a = slices[0];
+                    if a.is_empty() || a == b"." {
+                        return Ok(None);
+                    }
+                    return Ok(Some(
+                        PyTuple::new(py, [raw_bytes_to_pystr(py, a)?])?.unbind(),
+                    ));
+                }
+                let mut out: Vec<Bound<'_, PyString>> = Vec::with_capacity(slices.len());
+                for a in slices {
+                    if !a.is_empty() && a != b"." {
+                        out.push(raw_bytes_to_pystr(py, a)?);
+                    }
+                }
+                if out.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(PyTuple::new(py, out)?.unbind()))
+                }
+            }
+            RecordStorage::RawVcf(raw) => {
+                let alt = raw.alt_bytes();
+                if alt.is_empty() || alt == b"." {
+                    return Ok(None);
+                }
+                if memchr::memchr(b',', alt).is_none() {
+                    return Ok(Some(
+                        PyTuple::new(py, [raw_bytes_to_pystr(py, alt)?])?.unbind(),
+                    ));
+                }
+                let mut out: Vec<Bound<'_, PyString>> = Vec::with_capacity(2);
+                for a in alt.split(|&b| b == b',') {
+                    if !a.is_empty() && a != b"." {
+                        out.push(raw_bytes_to_pystr(py, a)?);
+                    }
+                }
+                if out.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(PyTuple::new(py, out)?.unbind()))
+                }
+            }
         }
     }
 
     #[setter]
-    fn set_alts(&self, alts: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+    fn set_alts(&self, py: Python<'_>, alts: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
         let list: Option<Vec<String>> = match alts {
             None => None,
             Some(obj) if obj.is_none() => None,
@@ -3497,29 +4323,69 @@ impl PyVariantRecord {
                 Some(v)
             }
         };
-        set_record_alts(&mut lock_unpoison(&self.inner).record, list.as_deref());
+        let mut guard = lock_py(&self.inner, py);
+        set_record_alts(guard.materialize()?, list.as_deref());
         Ok(())
     }
 
     #[getter]
     fn alleles(&self, py: Python<'_>) -> PyResult<Py<PyTuple>> {
-        let guard = lock_unpoison(&self.inner);
-        let mut all = Vec::with_capacity(1 + guard.record.alternate_bases().as_ref().len());
-        all.push(guard.record.reference_bases());
-        for a in guard.record.alternate_bases().as_ref().iter() {
-            if let Some(s) = a.as_deref() {
-                all.push(s);
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => {
+                let mut all = Vec::with_capacity(1 + rec.alternate_bases().as_ref().len());
+                all.push(rec.reference_bases());
+                for a in rec.alternate_bases().as_ref().iter() {
+                    if let Some(s) = a.as_deref() {
+                        all.push(s);
+                    }
+                }
+                let decoded: Vec<String> = all
+                    .iter()
+                    .map(|s| Ok(unescape_vcf_string(py, s)?.into_owned()))
+                    .collect::<PyResult<_>>()?;
+                Ok(PyTuple::new(py, decoded)?.unbind())
+            }
+            RecordStorage::RawBcf(raw) => {
+                let ref_s = raw_bytes_to_pystr(py, raw.ref_bytes())?;
+                let slices = raw.alt_slices();
+                if slices.len() == 1 && !slices[0].is_empty() && slices[0] != b"." {
+                    return Ok(
+                        PyTuple::new(py, [ref_s, raw_bytes_to_pystr(py, slices[0])?])?.unbind(),
+                    );
+                }
+                let mut out: Vec<Bound<'_, PyString>> = Vec::with_capacity(1 + slices.len());
+                out.push(ref_s);
+                for a in slices {
+                    if !a.is_empty() && a != b"." {
+                        out.push(raw_bytes_to_pystr(py, a)?);
+                    }
+                }
+                Ok(PyTuple::new(py, out)?.unbind())
+            }
+            RecordStorage::RawVcf(raw) => {
+                let ref_s = raw_bytes_to_pystr(py, raw.ref_bytes())?;
+                let alt = raw.alt_bytes();
+                if alt.is_empty() || alt == b"." {
+                    return Ok(PyTuple::new(py, [ref_s])?.unbind());
+                }
+                if memchr::memchr(b',', alt).is_none() {
+                    return Ok(PyTuple::new(py, [ref_s, raw_bytes_to_pystr(py, alt)?])?.unbind());
+                }
+                let mut out: Vec<Bound<'_, PyString>> = Vec::with_capacity(3);
+                out.push(ref_s);
+                for a in alt.split(|&b| b == b',') {
+                    if !a.is_empty() && a != b"." {
+                        out.push(raw_bytes_to_pystr(py, a)?);
+                    }
+                }
+                Ok(PyTuple::new(py, out)?.unbind())
             }
         }
-        let decoded: Vec<String> = all
-            .iter()
-            .map(|s| Ok(unescape_vcf_string(py, s)?.into_owned()))
-            .collect::<PyResult<_>>()?;
-        Ok(PyTuple::new(py, decoded)?.unbind())
     }
 
     #[setter]
-    fn set_alleles(&self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn set_alleles(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let mut list: Vec<String> = Vec::new();
         for item in value.try_iter()? {
             let s: String = item?.extract()?;
@@ -3528,49 +4394,59 @@ impl PyVariantRecord {
         if list.len() < 2 {
             return Err(PyValueError::new_err("Must set at least 2 alleles"));
         }
-        let mut guard = lock_unpoison(&self.inner);
-        *guard.record.reference_bases_mut() = list[0].clone();
-        set_record_alts(&mut guard.record, Some(&list[1..]));
+        let mut guard = lock_py(&self.inner, py);
+        let rec = guard.materialize()?;
+        *rec.reference_bases_mut() = list[0].clone();
+        set_record_alts(rec, Some(&list[1..]));
         Ok(())
     }
 
     #[getter]
     fn alleles_variant_types(&self, py: Python<'_>) -> PyResult<Py<PyTuple>> {
-        let guard = lock_unpoison(&self.inner);
-        let vtypes = record_alleles_variant_types(&guard.record);
+        let guard = lock_py(&self.inner, py);
+        let vtypes = match &guard.storage {
+            RecordStorage::Decoded(rec) => record_alleles_variant_types(rec),
+            RecordStorage::RawBcf(raw) => raw.alleles_variant_types(),
+            RecordStorage::RawVcf(raw) => raw.alleles_variant_types(),
+        };
         Ok(PyTuple::new(py, vtypes)?.unbind())
     }
 
-    fn translate(&self, dst_header: Option<&PyVariantHeader>) -> PyResult<()> {
+    fn translate(&self, py: Python<'_>, dst_header: Option<&PyVariantHeader>) -> PyResult<()> {
         let Some(dst) = dst_header else {
             return Err(PyValueError::new_err("dst_header must not be None"));
         };
-        let mut guard = lock_unpoison(&self.inner);
+        let mut guard = lock_py(&self.inner, py);
         if Arc::ptr_eq(&guard.header, &dst.inner) {
             return Ok(());
         }
-        let src_samples = lock_unpoison(&guard.header).sample_names().len();
-        let dst_samples = lock_unpoison(&dst.inner).sample_names().len();
+        let src_samples = lock_py(&guard.header, py).sample_names().len();
+        let dst_samples = lock_py(&dst.inner, py).sample_names().len();
         if src_samples != dst_samples {
             return Err(PyValueError::new_err(format!(
                 "Cannot translate record.  Number of samples does not match header ({src_samples} vs {dst_samples})"
             )));
         }
+        let _ = guard.materialize()?;
         guard.header = Arc::clone(&dst.inner);
         Ok(())
     }
 
     #[getter]
-    fn qual(&self) -> Option<f64> {
-        lock_unpoison(&self.inner)
-            .record
-            .quality_score()
-            .map(f64::from)
+    fn qual(&self, py: Python<'_>) -> Option<f64> {
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => rec.quality_score().map(f64::from),
+            RecordStorage::RawBcf(raw) => raw.qual().map(f64::from),
+            RecordStorage::RawVcf(raw) => raw.qual().map(f64::from),
+        }
     }
 
     #[setter]
-    fn set_qual(&self, qual: Option<f64>) {
-        *lock_unpoison(&self.inner).record.quality_score_mut() = qual.map(|q| q as f32);
+    fn set_qual(&self, py: Python<'_>, qual: Option<f64>) -> PyResult<()> {
+        let mut guard = lock_py(&self.inner, py);
+        *guard.materialize()?.quality_score_mut() = qual.map(|q| q as f32);
+        Ok(())
     }
 
     #[getter]
@@ -3601,48 +4477,74 @@ impl PyVariantRecord {
         }
     }
 
-    fn copy(&self) -> Self {
-        let guard = lock_unpoison(&self.inner);
-        Self::from_parts(Arc::clone(&guard.header), guard.record.clone())
+    fn copy(&self, py: Python<'_>) -> Self {
+        let guard = lock_py(&self.inner, py);
+        let storage = match &guard.storage {
+            RecordStorage::Decoded(rec) => RecordStorage::Decoded(rec.clone()),
+            RecordStorage::RawBcf(raw) => RecordStorage::RawBcf(raw.clone()),
+            RecordStorage::RawVcf(raw) => RecordStorage::RawVcf(raw.clone()),
+        };
+        Self {
+            inner: Arc::new(Mutex::new(RecordInner {
+                header: Arc::clone(&guard.header),
+                storage,
+            })),
+        }
     }
 
-    fn __copy__(&self) -> Self {
-        self.copy()
+    fn __copy__(&self, py: Python<'_>) -> Self {
+        self.copy(py)
     }
 
-    fn __str__(&self) -> PyResult<String> {
-        let guard = lock_unpoison(&self.inner);
-        let h = lock_unpoison(&guard.header);
-        let text = format_record(&h, &guard.record).map_err(io_err)?;
-        checked_vcf_string(text)
+    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
+        let mut guard = lock_py(&self.inner, py);
+        let header_arc = Arc::clone(&guard.header);
+        let rec = guard.materialize()?;
+        let h = lock_py(&header_arc, py);
+        let text = format_record(&h, rec).map_err(io_err)?;
+        Ok(unescape_vcf_string(py, &text)?.into_owned())
     }
 
-    fn __repr__(&self) -> String {
-        let guard = lock_unpoison(&self.inner);
-        format!(
-            "VariantRecord(chrom={:?}, pos={}, ref={:?})",
-            guard.record.reference_sequence_name(),
-            record_pos(&guard.record),
-            guard.record.reference_bases()
-        )
+    fn __repr__(&self, py: Python<'_>) -> String {
+        let guard = lock_py(&self.inner, py);
+        match &guard.storage {
+            RecordStorage::Decoded(rec) => format!(
+                "VariantRecord(chrom={:?}, pos={}, ref={:?})",
+                rec.reference_sequence_name(),
+                record_pos(rec),
+                rec.reference_bases()
+            ),
+            RecordStorage::RawBcf(raw) => format!(
+                "VariantRecord(chrom={:?}, pos={}, ref={:?})",
+                raw.chrom(),
+                raw.pos(),
+                String::from_utf8_lossy(raw.ref_bytes())
+            ),
+            RecordStorage::RawVcf(raw) => format!(
+                "VariantRecord(chrom={:?}, pos={}, ref={:?})",
+                String::from_utf8_lossy(raw.chrom_bytes()),
+                raw.pos(),
+                String::from_utf8_lossy(raw.ref_bytes())
+            ),
+        }
     }
 
-    fn __getstate__(&self) -> PyResult<(String, String)> {
-        self.snapshot_pickle_pair()
+    fn __getstate__(&self, py: Python<'_>) -> PyResult<(String, String)> {
+        self.snapshot_pickle_pair(py)
     }
 
-    fn __setstate__(&self, state: (String, String)) -> PyResult<()> {
+    fn __setstate__(&self, py: Python<'_>, state: (String, String)) -> PyResult<()> {
         let header = parse_header_str(&state.0).map_err(io_err)?;
         let rec = pysamx_core::vcf::parse_record_line(&header, &state.1).map_err(io_err)?;
-        let mut guard = lock_unpoison(&self.inner);
+        let mut guard = lock_py(&self.inner, py);
         guard.header = Arc::new(Mutex::new(header));
-        guard.record = rec;
+        guard.storage = RecordStorage::Decoded(Box::new(rec));
         Ok(())
     }
 
     fn __reduce__(slf: PyRef<'_, Self>) -> PyResult<(Py<PyAny>, (String, String))> {
         let py = slf.py();
-        let pair = slf.snapshot_pickle_pair()?;
+        let pair = slf.snapshot_pickle_pair(py)?;
         let fn_obj = py
             .import("pysamx._pysamx")?
             .getattr("_unpickle_variant_record")?
@@ -3659,11 +4561,13 @@ impl PyVariantRecord {
 enum IoHandle {
     Reader {
         reader: VariantReader,
-        raw_header: vcf::Header,
+        header_cache: BcfHeaderCache,
+        field_cache: RawFieldCache,
         data_start: u64,
         index: Option<VariantIndex>,
         fetched_any: bool,
-        subset_indices: Option<Vec<usize>>,
+        subset_indices: Option<Arc<[usize]>>,
+        empty_subset: Arc<[usize]>,
         drop_samples: bool,
     },
     Writer {
@@ -3684,7 +4588,7 @@ pub struct PyVariantFileIterator {
     query: Mutex<Option<IndexedVariantQuery>>,
     indexed: bool,
     header: Arc<Mutex<vcf::Header>>,
-    subset: Option<Vec<usize>>,
+    subset: Option<Arc<[usize]>>,
 }
 
 #[pymethods]
@@ -3701,22 +4605,26 @@ impl PyVariantFileIterator {
             return Err(closed_err());
         }
         if !self.indexed {
-            return file.__next__();
+            return file.__next__(py);
         }
-        let mut query = lock_unpoison(&self.query);
+        let mut query = lock_py(&self.query, py);
         let Some(query) = query.as_mut() else {
             return Ok(None);
         };
-        let Some(mut rec) = io_detached(|| query.next().transpose())? else {
+        let subset = self.subset.clone();
+        let raw_opt = if file.is_regular_file {
+            query.next_raw(subset).transpose().map_err(variant_io_err)?
+        } else {
+            py.detach(|| query.next_raw(subset).transpose())
+                .map_err(variant_io_err)?
+        };
+        let Some(raw) = raw_opt else {
             return Ok(None);
         };
-        register_record_fields(&mut lock_unpoison(&self.header), &rec);
-        if let Some(keep) = &self.subset {
-            subset_record_samples(&mut rec, keep);
-        }
-        Ok(Some(PyVariantRecord::from_parts(
+        register_raw_record_fields(py, &self.header, &raw, None);
+        Ok(Some(PyVariantRecord::from_raw(
             Arc::clone(&self.header),
-            rec,
+            raw,
         )))
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
@@ -3841,6 +4749,7 @@ pub struct PyVariantFile {
     last_filename: Option<PathBuf>,
     last_format: VariantFormat,
     is_stream: bool,
+    is_regular_file: bool,
     is_write: bool,
 }
 
@@ -3863,6 +4772,14 @@ impl PyVariantFile {
         Python::attach(|py| lock_no_reenter(&self.state, &self.lock_owner_tid, py, "VariantFile"))
     }
 
+    #[inline]
+    fn lock_state_py<'a>(
+        &'a self,
+        py: Python<'_>,
+    ) -> PyResult<crate::shared::TrackedGuard<'a, Option<VariantFileState>>> {
+        lock_no_reenter(&self.state, &self.lock_owner_tid, py, "VariantFile")
+    }
+
     fn subset_samples_internal(&self, names: &[String]) -> PyResult<()> {
         let mut guard = self.lock_state()?;
         let st = guard.as_mut().ok_or_else(closed_err)?;
@@ -3880,7 +4797,7 @@ impl PyVariantFile {
                 let mut h = lock_unpoison(&st.header);
                 let (new_h, keep) = subset_header(&h, names).map_err(io_err)?;
                 *h = new_h;
-                *subset_indices = Some(keep);
+                *subset_indices = Some(keep.into());
                 Ok(())
             }
             IoHandle::Writer { .. } => Err(PyValueError::new_err(
@@ -4230,6 +5147,7 @@ impl PyVariantFile {
                 last_filename: path_opt.clone(),
                 last_format: fmt,
                 is_stream: is_file_like || is_dash,
+                is_regular_file: false,
                 is_write: true,
                 lock_owner_tid: Arc::new(AtomicU64::new(0)),
                 header: Arc::clone(&header_arc),
@@ -4252,6 +5170,7 @@ impl PyVariantFile {
         }
 
         // Read mode
+        let mut is_regular_file = false;
         let (input, path_opt): (SeekableInput, Option<PathBuf>) = if is_file_like {
             let obj = weak_stream.clone().unwrap();
             (
@@ -4269,7 +5188,9 @@ impl PyVariantFile {
             } else if p.to_str().is_some_and(samx_core::remote::is_url) {
                 SeekableInput::Stream(io_detached(|| samx_core::io::open_stream(&p))?)
             } else {
-                SeekableInput::File(File::open(&p).map_err(io_err)?)
+                let f = File::open(&p).map_err(io_err)?;
+                is_regular_file = f.metadata().map(|m| m.is_file()).unwrap_or(false);
+                SeekableInput::File(f)
             };
             (input, Some(p))
         };
@@ -4277,7 +5198,9 @@ impl PyVariantFile {
 
         let (reader, mut hdr, fmt, data_start) =
             io_detached(|| VariantReader::open(input, parsed.format))?;
-        let raw_header = hdr.clone();
+        let mut raw_header = hdr.clone();
+        strip_header_internal_caches(&mut raw_header);
+        let header_cache = BcfHeaderCache::new(Arc::new(raw_header));
 
         let explicit_idx = match index_filename {
             Some(obj) if !obj.is_none() => Some(extract_path(obj)?),
@@ -4323,6 +5246,7 @@ impl PyVariantFile {
                 names
             }
         });
+        let empty_subset: Arc<[usize]> = Arc::from(&[][..]);
         Ok(
             PyClassInitializer::from(PyHTSFile::base()).add_subclass(Self {
                 closed: AtomicBool::new(false),
@@ -4330,6 +5254,7 @@ impl PyVariantFile {
                 last_filename: path_opt.clone(),
                 last_format: fmt,
                 is_stream: is_file_like || is_dash,
+                is_regular_file,
                 is_write: false,
                 lock_owner_tid: Arc::new(AtomicU64::new(0)),
                 header: Arc::clone(&header_arc),
@@ -4343,11 +5268,17 @@ impl PyVariantFile {
                 state: Arc::new(Mutex::new(Some(VariantFileState {
                     handle: IoHandle::Reader {
                         reader,
-                        raw_header,
+                        header_cache,
+                        field_cache: RawFieldCache::default(),
                         data_start,
                         index: loaded_index,
                         fetched_any: false,
-                        subset_indices: if drop_samples { Some(Vec::new()) } else { None },
+                        subset_indices: if drop_samples {
+                            Some(Arc::clone(&empty_subset))
+                        } else {
+                            None
+                        },
+                        empty_subset,
                         drop_samples,
                     },
                     header: header_arc,
@@ -4488,11 +5419,12 @@ impl PyVariantFile {
         }
         let IoHandle::Reader {
             reader,
-            raw_header,
+            header_cache,
             data_start,
             index,
             fetched_any,
             subset_indices,
+            empty_subset,
             drop_samples,
             ..
         } = &mut st.handle
@@ -4513,7 +5445,7 @@ impl PyVariantFile {
                 .as_deref()
                 .ok_or_else(|| PyValueError::new_err("indexed fetch requires a path"))?;
             Some(io_detached(|| {
-                query_indexed_file(path, st.format, raw_header, index, &contig, start, stop)
+                query_indexed_file(path, st.format, header_cache, index, &contig, start, stop)
             })?)
         } else {
             io_detached(|| reader.seek(*data_start))?;
@@ -4521,7 +5453,7 @@ impl PyVariantFile {
         };
         *fetched_any = true;
         let subset = if *drop_samples {
-            Some(Vec::new())
+            Some(Arc::clone(empty_subset))
         } else {
             subset_indices.clone()
         };
@@ -4536,16 +5468,16 @@ impl PyVariantFile {
         })
     }
 
-    fn write(&self, record: &PyVariantRecord) -> PyResult<()> {
-        let mut guard = self.lock_state()?;
+    fn write(&self, py: Python<'_>, record: &PyVariantRecord) -> PyResult<()> {
+        let mut guard = self.lock_state_py(py)?;
         let st = guard.as_mut().ok_or_else(closed_err)?;
         let IoHandle::Writer { writer } = &mut st.handle else {
             return Err(PyValueError::new_err(
                 "write() called on VariantFile opened for reading",
             ));
         };
-        let rec = lock_unpoison(&record.inner).record.clone();
-        let hdr = lock_unpoison(&st.header).clone();
+        let rec = lock_py(&record.inner, py).materialize()?.clone();
+        let hdr = lock_py(&st.header, py).clone();
         if rec.samples().values().count() != hdr.sample_names().len() {
             return Err(PyValueError::new_err(
                 "Invalid VariantRecord. Number of samples does not match header",
@@ -4633,15 +5565,17 @@ impl PyVariantFile {
         Ok(slf)
     }
 
-    fn __next__(&self) -> PyResult<Option<PyVariantRecord>> {
-        let mut guard = self.lock_state()?;
+    fn __next__(&self, py: Python<'_>) -> PyResult<Option<PyVariantRecord>> {
+        let mut guard = self.lock_state_py(py)?;
         let st = guard.as_mut().ok_or_else(closed_err)?;
         let header_arc = Arc::clone(&st.header);
         let IoHandle::Reader {
             reader,
-            raw_header,
+            header_cache,
+            field_cache,
             fetched_any,
             subset_indices,
+            empty_subset,
             drop_samples,
             ..
         } = &mut st.handle
@@ -4651,15 +5585,22 @@ impl PyVariantFile {
             ));
         };
         *fetched_any = true;
-        let mut rec = RecordBuf::default();
-        if io_detached(|| reader.read_record(raw_header, &mut rec))? {
-            register_record_fields(&mut lock_unpoison(&header_arc), &rec);
-            if let Some(keep) = subset_indices {
-                subset_record_samples(&mut rec, keep);
-            } else if *drop_samples {
-                subset_record_samples(&mut rec, &[]);
-            }
-            Ok(Some(PyVariantRecord::from_parts(header_arc, rec)))
+        let subset = if *drop_samples {
+            Some(Arc::clone(empty_subset))
+        } else {
+            subset_indices.clone()
+        };
+        let raw_opt = if self.is_regular_file {
+            reader
+                .read_raw_record(header_cache, subset)
+                .map_err(variant_io_err)?
+        } else {
+            py.detach(|| reader.read_raw_record(header_cache, subset))
+                .map_err(variant_io_err)?
+        };
+        if let Some(raw) = raw_opt {
+            register_raw_record_fields(py, &header_arc, &raw, Some(field_cache));
+            Ok(Some(PyVariantRecord::from_raw(header_arc, raw)))
         } else {
             Ok(None)
         }

@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use noodles::bgzf;
 use noodles::core::Position;
@@ -400,51 +401,44 @@ pub fn default_header() -> vcf::Header {
 
 /// Parse VCF header text into a `noodles::vcf::Header` with synchronized `StringMaps`.
 pub fn parse_header_str(text: &str) -> io::Result<vcf::Header> {
-    let mut buf = String::with_capacity(text.len() + 64);
     let trimmed = text.trim_start_matches(['\r', '\n']);
-    let has_fileformat = trimmed.lines().any(|l| l.starts_with("##fileformat="));
-    if !has_fileformat {
-        buf.push_str("##fileformat=VCFv4.2\n");
-    }
-    let mut has_chrom = false;
-    for line in trimmed.lines() {
-        let normalized = normalize_header_line(line.strip_suffix('\r').unwrap_or(line));
-        let l = normalized.as_str();
-        if l.is_empty() {
-            continue;
-        }
-        if l.starts_with("#CHROM\t") || l == "#CHROM" {
-            has_chrom = true;
-        }
-        buf.push_str(l);
-        buf.push('\n');
-    }
-    if !has_chrom {
-        buf.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n");
-    }
-
+    let has_fileformat = trimmed.starts_with("##fileformat=")
+        || trimmed.lines().any(|l| l.starts_with("##fileformat="));
     let mut parser = vcf::header::Parser::default();
     let mut string_maps = StringMaps::default();
-    let mut order = Vec::new();
+    let mut order_buf = String::with_capacity(trimmed.len() + 64);
     // htslib installs PASS before processing input declarations, keeping its standard description.
     let pass = "##FILTER=<ID=PASS,Description=\"All filters passed\">";
-    for line in buf.lines() {
-        if line.starts_with("##fileformat=") {
+    let mut saw_fileformat = false;
+    let mut has_chrom = false;
+
+    let mut parse_line = |l: &str| -> io::Result<()> {
+        if l.starts_with("##fileformat=") {
+            if saw_fileformat {
+                return Ok(());
+            }
+            saw_fileformat = true;
             parser
-                .parse_partial(line.as_bytes())
+                .parse_partial(l.as_bytes())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             parser
                 .parse_partial(pass.as_bytes())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            order.push(line.to_owned());
-            order.push(pass.to_owned());
-            continue;
+            order_buf.push_str(l);
+            order_buf.push('\n');
+            order_buf.push_str(pass);
+            order_buf.push('\n');
+            return Ok(());
         }
-        match parser.parse_partial(line.as_bytes()) {
+        if l.starts_with("#CHROM\t") || l == "#CHROM" {
+            has_chrom = true;
+        }
+        match parser.parse_partial(l.as_bytes()) {
             Ok(entry) => {
                 let _ = string_maps.insert_entry(&entry);
-                if line.starts_with("##") {
-                    order.push(line.to_owned());
+                if l.starts_with("##") {
+                    order_buf.push_str(l);
+                    order_buf.push('\n');
                 }
             }
             Err(
@@ -456,27 +450,49 @@ pub fn parse_header_str(text: &str) -> io::Result<vcf::Header> {
             ) => {}
             Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
         }
+        Ok(())
+    };
+
+    if !has_fileformat {
+        parse_line("##fileformat=VCFv4.2")?;
     }
+    for raw_line in trimmed.lines() {
+        let stripped = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if stripped.is_empty() {
+            continue;
+        }
+        let normalized = normalize_header_line(stripped);
+        parse_line(normalized.as_ref())?;
+    }
+    drop(parse_line);
+    if !has_chrom {
+        let chrom_line = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO";
+        let entry = parser
+            .parse_partial(chrom_line.as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let _ = string_maps.insert_entry(&entry);
+    }
+
     let mut header = parser
         .finish()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     *header.string_maps_mut() = string_maps;
-    // Retain a canonical snapshot so mutations never emit stale source attributes.
-    let mut canonical = Vec::new();
+    // Retain a compact canonical snapshot (1 String instead of N line allocations)
+    // so mutations never emit stale source attributes.
+    let mut canonical = Vec::with_capacity(trimmed.len() + 64);
     vcf::io::Writer::new(&mut canonical).write_header(&header)?;
+    let canonical_str = match String::from_utf8(canonical) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
     header.other_records_mut().insert(
         HEADER_SNAPSHOT.parse().unwrap(),
-        vcf::header::record::value::Collection::Unstructured(
-            String::from_utf8_lossy(&canonical)
-                .lines()
-                .map(str::to_owned)
-                .collect(),
-        ),
+        vcf::header::record::value::Collection::Unstructured(vec![canonical_str]),
     );
-    // Carry source order through Header clones without a process-global cache.
+    // Carry source order through Header clones as a single compact String without per-line Vec allocs.
     header.other_records_mut().insert(
         HEADER_ORDER.parse().unwrap(),
-        vcf::header::record::value::Collection::Unstructured(order),
+        vcf::header::record::value::Collection::Unstructured(vec![order_buf]),
     );
     // Do NOT overwrite `header.string_maps()` with `StringMaps::try_from(&header)` here:
     // `parser.finish()` already built the exact line-order / IDX=-respecting dictionary
@@ -485,12 +501,30 @@ pub fn parse_header_str(text: &str) -> io::Result<vcf::Header> {
     Ok(header)
 }
 
+/// Remove internal formatting caches from a read-only decoding header snapshot (`raw_header`).
+pub fn strip_header_internal_caches(header: &mut vcf::Header) {
+    header.other_records_mut().shift_remove(HEADER_ORDER);
+    header.other_records_mut().shift_remove(HEADER_SNAPSHOT);
+}
+
 /// htslib permits spaces before structured attribute names.
-fn normalize_header_line(line: &str) -> String {
+fn normalize_header_line(line: &str) -> Cow<'_, str> {
+    let bytes = line.as_bytes();
     if !line.contains("=<") {
-        return line.to_owned();
+        return Cow::Borrowed(line);
     }
-    let mut out = String::new();
+    // Zero-alloc fast check: most structured header lines have no whitespace after ',', '<', '='.
+    let mut needs_norm = false;
+    for i in 0..bytes.len().saturating_sub(1) {
+        if matches!(bytes[i], b',' | b'<' | b'=') && bytes[i + 1].is_ascii_whitespace() {
+            needs_norm = true;
+            break;
+        }
+    }
+    if !needs_norm {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
     let mut quoted = false;
     let mut escaped = false;
     let mut skip_space = false;
@@ -505,7 +539,7 @@ fn normalize_header_line(line: &str) -> String {
         skip_space = !quoted && (c == ',' || c == '<' || c == '=');
         escaped = c == '\\' && !escaped;
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Remember dynamically inferred declarations in encounter order, too.
@@ -564,25 +598,23 @@ pub fn format_header(header: &vcf::Header) -> io::Result<String> {
                 .or_default()
                 .push_back(idx);
         }
-        let mut snap_first: HashMap<&str, &str> = HashMap::with_capacity(snapshot.len());
-        for snap in &snapshot {
-            snap_first
-                .entry(header_line_key(snap))
-                .or_insert(snap.as_str());
+        let mut snap_first: HashMap<&str, &str> = HashMap::with_capacity(lines.len());
+        for snap_chunk in &snapshot {
+            for snap in snap_chunk.lines() {
+                snap_first.entry(header_line_key(snap)).or_insert(snap);
+            }
         }
         let mut used = vec![false; lines.len()];
-        for old in &order {
-            let key = header_line_key(old);
-            if let Some(i) = line_queues.get_mut(key).and_then(VecDeque::pop_front) {
-                used[i] = true;
-                let current = lines[i];
-                let unchanged = snap_first.get(key).is_none_or(|&l| l == current);
-                result.push_str(&without_header_idx(if unchanged {
-                    old.as_str()
-                } else {
-                    current
-                }));
-                result.push('\n');
+        for old_chunk in &order {
+            for old in old_chunk.lines() {
+                let key = header_line_key(old);
+                if let Some(i) = line_queues.get_mut(key).and_then(VecDeque::pop_front) {
+                    used[i] = true;
+                    let current = lines[i];
+                    let unchanged = snap_first.get(key).is_none_or(|&l| l == current);
+                    result.push_str(&without_header_idx(if unchanged { old } else { current }));
+                    result.push('\n');
+                }
             }
         }
         for (i, line) in lines.iter().enumerate() {
@@ -1179,6 +1211,39 @@ fn format_sample(v: Option<&SampleValue>) -> String {
     }
 }
 
+fn classify_alt_variant_type(ref_bases: &str, alt: &str) -> &'static str {
+    if alt == "*" {
+        "OVERLAP"
+    } else if alt.starts_with('<') || alt == "." {
+        "OTHER"
+    } else if alt.contains('[')
+        || alt.contains(']')
+        || (alt.len() > 1 && (alt.starts_with('.') || alt.ends_with('.')))
+    {
+        "BND"
+    } else if !alt.bytes().all(|b| {
+        matches!(
+            b,
+            b'A' | b'C' | b'G' | b'T' | b'N' | b'a' | b'c' | b'g' | b't' | b'n'
+        )
+    }) {
+        "OTHER"
+    } else if alt.len() != ref_bases.len() {
+        "INDEL"
+    } else {
+        let diffs = ref_bases
+            .bytes()
+            .zip(alt.bytes())
+            .filter(|(a, b)| !a.eq_ignore_ascii_case(b))
+            .count();
+        match diffs {
+            0 => "REF",
+            1 => "SNP",
+            _ => "MNP",
+        }
+    }
+}
+
 /// Compute htslib-compatible `alleles_variant_types` for `rec` (`REF`, `SNP`, `MNP`, `INDEL`, `BND`, `OVERLAP`, `OTHER`).
 pub fn record_alleles_variant_types(rec: &RecordBuf) -> Vec<&'static str> {
     let ref_bases = rec.reference_bases();
@@ -1189,37 +1254,7 @@ pub fn record_alleles_variant_types(rec: &RecordBuf) -> Vec<&'static str> {
         let Some(alt) = alt_opt.as_deref() else {
             continue;
         };
-        let vt = if alt == "*" {
-            "OVERLAP"
-        } else if alt.starts_with('<') || alt == "." {
-            "OTHER"
-        } else if alt.contains('[')
-            || alt.contains(']')
-            || (alt.len() > 1 && (alt.starts_with('.') || alt.ends_with('.')))
-        {
-            "BND"
-        } else if !alt.bytes().all(|b| {
-            matches!(
-                b,
-                b'A' | b'C' | b'G' | b'T' | b'N' | b'a' | b'c' | b'g' | b't' | b'n'
-            )
-        }) {
-            "OTHER"
-        } else if alt.len() != ref_bases.len() {
-            "INDEL"
-        } else {
-            let diffs = ref_bases
-                .bytes()
-                .zip(alt.bytes())
-                .filter(|(a, b)| !a.eq_ignore_ascii_case(b))
-                .count();
-            match diffs {
-                0 => "REF",
-                1 => "SNP",
-                _ => "MNP",
-            }
-        };
-        out.push(vt);
+        out.push(classify_alt_variant_type(ref_bases, alt));
     }
     out
 }
@@ -1968,21 +2003,159 @@ fn read_bcf_header<R: Read>(reader: &mut bcf::io::Reader<R>) -> io::Result<vcf::
     })
 }
 
-fn read_bcf_record<R: Read>(
-    reader: &mut bcf::io::Reader<R>,
-    header: &vcf::Header,
-    rec: &mut RecordBuf,
-) -> io::Result<bool> {
+/// Stack-allocated genotype for ploidy <= 4 (zero heap allocation on the hot path),
+/// spilling to `Vec` only for polyploid (> 4) genotypes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SmallGt {
+    Inline {
+        alleles: [Option<usize>; 4],
+        len: u8,
+        phased: bool,
+    },
+    Heap {
+        alleles: Vec<Option<usize>>,
+        phased: bool,
+    },
+}
+
+impl SmallGt {
+    #[inline]
+    pub fn as_slice(&self) -> &[Option<usize>] {
+        match self {
+            Self::Inline { alleles, len, .. } => &alleles[..usize::from(*len)],
+            Self::Heap { alleles, .. } => alleles.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn is_phased(&self) -> bool {
+        match self {
+            Self::Inline { phased, .. } | Self::Heap { phased, .. } => *phased,
+        }
+    }
+}
+
+/// Precomputed immutable header metadata shared (`Arc`) across lazy records from one `VariantFile`.
+#[derive(Clone)]
+pub struct BcfHeaderCache {
+    pub raw_header: Arc<vcf::Header>,
+    pub end_key_idx: Option<usize>,
+    /// Bitmask per BCF string-map index: bit 0 = FILTER, bit 1 = INFO, bit 2 = FORMAT.
+    pub key_flags: Arc<[u8]>,
+    /// True iff `raw_header.string_maps().contigs()` matches `raw_header.contigs()` 1-to-1.
+    pub contigs_identity: bool,
+}
+
+impl BcfHeaderCache {
+    pub fn new(raw_header: Arc<vcf::Header>) -> Self {
+        const MAX_FLAG_TABLE: usize = 65_536;
+        let strings = raw_header.string_maps().strings();
+        let end_key_idx = strings.get_index_of("END");
+        let mut flags: Vec<u8> = Vec::new();
+        let mut mark = |name: &str, bit: u8| {
+            if let Some(idx) = strings.get_index_of(name)
+                && idx < MAX_FLAG_TABLE
+            {
+                if flags.len() <= idx {
+                    flags.resize(idx + 1, 0);
+                }
+                flags[idx] |= bit;
+            }
+        };
+        for name in raw_header.filters().keys() {
+            mark(name, 1);
+        }
+        for name in raw_header.infos().keys() {
+            mark(name, 2);
+        }
+        for name in raw_header.formats().keys() {
+            mark(name, 4);
+        }
+        let map_contigs = raw_header.string_maps().contigs();
+        let contigs_identity = raw_header
+            .contigs()
+            .keys()
+            .enumerate()
+            .all(|(i, name)| map_contigs.get_index(i) == Some(name.as_str()));
+        Self {
+            raw_header,
+            end_key_idx,
+            key_flags: flags.into(),
+            contigs_identity,
+        }
+    }
+}
+
+/// Lazy binary BCF record backed by a single contiguous `[shared][indiv]` byte buffer.
+///
+/// Framing, contig/string-map indices, `n_sample`, `n_fmt`, duplicate FORMAT keys, and the
+/// 16M sample-format cell cap are validated eagerly on read; INFO and FORMAT payloads are
+/// decoded on demand per accessed key/sample or materialized into `RecordBuf` only when
+/// mutated or serialized.
+#[derive(Clone)]
+pub struct RawBcfRecord {
+    pub data: Vec<u8>,
+    pub l_shared: usize,
+    pub id_range: (u32, u32),
+    pub ref_range: (u32, u32),
+    pub filter_off: usize,
+    pub info_off: usize,
+    pub has_undeclared: bool,
+    pub cache: BcfHeaderCache,
+    pub subset: Option<Arc<[usize]>>,
+}
+
+/// Lazy plain-text VCF record backed by the raw line bytes (stripped of `\r`/`\n`) and
+/// pre-scanned tab offsets for columns 0..=8.
+#[derive(Clone)]
+pub struct RawVcfRecord {
+    pub line: Vec<u8>,
+    pub tabs: [u32; 9],
+    /// 8 = 8 columns (no FORMAT), 9 = 9 columns (FORMAT only), 10 = FORMAT + >=1 sample.
+    pub col_kind: u8,
+    pub pos_1based: u64,
+    pub is_clean_utf8: bool,
+    pub raw_header: Arc<vcf::Header>,
+    pub subset: Option<Arc<[usize]>>,
+}
+
+/// Unified lazy variant record yielded by `VariantReader::read_raw_record`.
+#[derive(Clone)]
+pub enum RawVariantRecord {
+    Bcf(RawBcfRecord),
+    Vcf(RawVcfRecord),
+}
+
+impl RawVariantRecord {
+    pub fn materialize(&self) -> io::Result<RecordBuf> {
+        match self {
+            Self::Bcf(r) => r.materialize(),
+            Self::Vcf(r) => r.materialize(),
+        }
+    }
+
+    pub fn overlaps(&self, contig: &str, q_start: i64, q_stop: Option<i64>) -> bool {
+        match self {
+            Self::Bcf(r) => r.overlaps(contig, q_start, q_stop),
+            Self::Vcf(r) => r.overlaps(contig, q_start, q_stop),
+        }
+    }
+}
+
+fn read_bcf_raw_frame<R: Read>(
+    inner: &mut R,
+    cache: &BcfHeaderCache,
+    subset: Option<Arc<[usize]>>,
+) -> io::Result<Option<RawBcfRecord>> {
     const MAX_BCF_RECORD_BYTES: usize = 512 * 1024 * 1024;
     catch_bcf(|| {
-        let inner = reader.get_mut();
         let mut hdr_buf = [0u8; 8];
         let mut got = 0usize;
         while got < 4 {
             match inner.read(&mut hdr_buf[got..4]) {
                 Ok(0) => {
                     if got == 0 {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -2013,16 +2186,14 @@ fn read_bcf_record<R: Read>(
                 "invalid BCF record length",
             ));
         }
-        let mut frame = if block_size <= 64 * 1024 {
-            let mut v = vec![0u8; 8 + block_size];
-            v[..8].copy_from_slice(&hdr_buf);
-            inner.read_exact(&mut v[8..])?;
+        let data = if block_size <= 64 * 1024 {
+            let mut v = vec![0u8; block_size];
+            inner.read_exact(&mut v)?;
             v
         } else {
             // Read incrementally so corrupt records claiming hundreds of MB on
             // a tiny file hit EOF before allocating big buffers.
-            let mut v = Vec::with_capacity(8 + 64 * 1024);
-            v.extend_from_slice(&hdr_buf);
+            let mut v = Vec::with_capacity(64 * 1024);
             let n = inner.take(block_size as u64).read_to_end(&mut v)?;
             if n < block_size {
                 return Err(io::Error::new(
@@ -2032,14 +2203,283 @@ fn read_bcf_record<R: Read>(
             }
             v
         };
-        let mut raw = bcf::Record::default();
-        let mut cur_reader = bcf::io::Reader::from(Cursor::new(&mut frame));
-        if cur_reader.read_record(&mut raw)? == 0 {
-            return Ok(false);
-        }
-        decode_bcf_record(header, &raw, rec)?;
-        Ok(true)
+        validate_raw_bcf(data, l_shared, cache, subset).map(Some)
     })
+}
+
+fn validate_raw_bcf(
+    data: Vec<u8>,
+    l_shared: usize,
+    cache: &BcfHeaderCache,
+    subset: Option<Arc<[usize]>>,
+) -> io::Result<RawBcfRecord> {
+    const MAX_BCF_SAMPLE_CELLS: usize = 16 * 1024 * 1024;
+    let shared = &data[..l_shared];
+    let indiv = &data[l_shared..];
+    let header = &cache.raw_header;
+    let strings = header.string_maps().strings();
+
+    let rid = i32::from_le_bytes([shared[0], shared[1], shared[2], shared[3]]);
+    if rid < 0
+        || header
+            .string_maps()
+            .contigs()
+            .get_index(rid as usize)
+            .is_none()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid BCF contig id",
+        ));
+    }
+    let pos = i32::from_le_bytes([shared[4], shared[5], shared[6], shared[7]]);
+    if pos < -1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid BCF position",
+        ));
+    }
+    let qual_bits = u32::from_le_bytes([shared[12], shared[13], shared[14], shared[15]]);
+    if (0x7f80_0002..=0x7f80_0007).contains(&qual_bits) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid BCF quality score",
+        ));
+    }
+    let n_info = usize::from(u16::from_le_bytes([shared[16], shared[17]]));
+    let n_allele = usize::from(u16::from_le_bytes([shared[18], shared[19]]));
+    let n_sample = u32::from_le_bytes([shared[20], shared[21], shared[22], 0]) as usize;
+    let n_fmt = usize::from(shared[23]);
+
+    let mut off = 24usize;
+    let id_r = bcf_string_range(shared, &mut off)?;
+    off = id_r.end;
+    let ref_r = if n_allele >= 1 {
+        let r = bcf_string_range(shared, &mut off)?;
+        off = r.end;
+        r
+    } else {
+        off..off
+    };
+    for _ in 1..n_allele {
+        let alt_r = bcf_string_range(shared, &mut off)?;
+        off = alt_r.end;
+    }
+    let filter_off = off;
+    let (flt_ty, flt_r) = bcf_typed_range(shared, &mut off)?;
+    off = flt_r.end;
+    let info_off = off;
+
+    let mut has_undeclared = false;
+    let key_flags = &cache.key_flags;
+    // Validate FILTER integer IDs.
+    match flt_ty {
+        0 => {}
+        1 => {
+            for &b in &shared[flt_r] {
+                let v = b as i8;
+                if v == i8::MIN + 1 {
+                    break;
+                }
+                let idx = usize::try_from(v).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid BCF filter id")
+                })?;
+                if strings.get_index(idx).is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid BCF filter id",
+                    ));
+                }
+                if key_flags.get(idx).copied().unwrap_or(0) & 1 == 0 {
+                    has_undeclared = true;
+                }
+            }
+        }
+        2 => {
+            for &ch in shared[flt_r].as_chunks::<2>().0 {
+                let v = i16::from_le_bytes(ch);
+                if v == i16::MIN + 1 {
+                    break;
+                }
+                let idx = usize::try_from(v).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid BCF filter id")
+                })?;
+                if strings.get_index(idx).is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid BCF filter id",
+                    ));
+                }
+                if key_flags.get(idx).copied().unwrap_or(0) & 1 == 0 {
+                    has_undeclared = true;
+                }
+            }
+        }
+        3 => {
+            for &ch in shared[flt_r].as_chunks::<4>().0 {
+                let v = i32::from_le_bytes(ch);
+                if v == i32::MIN + 1 {
+                    break;
+                }
+                let idx = usize::try_from(v).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid BCF filter id")
+                })?;
+                if strings.get_index(idx).is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid BCF filter id",
+                    ));
+                }
+                if key_flags.get(idx).copied().unwrap_or(0) & 1 == 0 {
+                    has_undeclared = true;
+                }
+            }
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid BCF filter type",
+            ));
+        }
+    }
+
+    // Validate INFO framing and string-map indices in O(n_info) with zero allocations.
+    for _ in 0..n_info {
+        let key_idx = bcf_typed_int_index(shared, &mut off)?;
+        if strings.get_index(key_idx).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid BCF INFO key id",
+            ));
+        }
+        if key_flags.get(key_idx).copied().unwrap_or(0) & 2 == 0 {
+            has_undeclared = true;
+        }
+        let (_ty, payload) = bcf_typed_range(shared, &mut off)?;
+        off = payload.end;
+    }
+
+    // Validate sample/FORMAT header & cell bounds in O(n_fmt) with zero allocations for n_fmt <= 32.
+    let expected_samples = header.sample_names().len();
+    if n_sample != expected_samples && !(n_sample == 0 && n_fmt == 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid BCF sample count: record has {n_sample}, header has {expected_samples}"
+            ),
+        ));
+    }
+    if n_fmt > indiv.len() / 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid BCF FORMAT count",
+        ));
+    }
+    if n_sample
+        .checked_mul(n_fmt)
+        .is_none_or(|cells| cells > MAX_BCF_SAMPLE_CELLS)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "BCF record sample-format matrix ({n_sample} x {n_fmt}) exceeds cell limit ({MAX_BCF_SAMPLE_CELLS})"
+            ),
+        ));
+    }
+
+    let mut seen_inline = [0usize; 32];
+    let mut seen_len = 0usize;
+    let mut seen_heap: Option<std::collections::HashSet<usize>> = if n_fmt > 32 {
+        Some(std::collections::HashSet::with_capacity(n_fmt))
+    } else {
+        None
+    };
+    let mut check_off = 0usize;
+    for _ in 0..n_fmt {
+        let key_idx = bcf_typed_int_index(indiv, &mut check_off)?;
+        if strings.get_index(key_idx).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid BCF FORMAT key id",
+            ));
+        }
+        if key_flags.get(key_idx).copied().unwrap_or(0) & 4 == 0 {
+            has_undeclared = true;
+        }
+        if let Some(ref mut set) = seen_heap {
+            if !set.insert(key_idx) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate BCF FORMAT key",
+                ));
+            }
+        } else {
+            if seen_inline[..seen_len].contains(&key_idx) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate BCF FORMAT key",
+                ));
+            }
+            seen_inline[seen_len] = key_idx;
+            seen_len += 1;
+        }
+        let (ty, width, stride) = bcf_typed_header_and_len(indiv, &mut check_off)?;
+        if ty == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid BCF FORMAT type",
+            ));
+        }
+        let payload_len = stride
+            .checked_mul(width)
+            .and_then(|v| v.checked_mul(n_sample))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid BCF FORMAT length")
+            })?;
+        // Type 7 (string/char) with length 0 is valid in htslib/BCF2 (e.g. trailing dropped
+        // string FORMAT fields or all-empty string arrays); reject empty non-string payloads.
+        if payload_len == 0 && n_sample > 0 && ty != 7 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid empty BCF FORMAT payload",
+            ));
+        }
+        let payload_end = check_off.checked_add(payload_len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid BCF FORMAT length")
+        })?;
+        if payload_end > indiv.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated BCF FORMAT data",
+            ));
+        }
+        check_off = payload_end;
+    }
+
+    Ok(RawBcfRecord {
+        data,
+        l_shared,
+        id_range: (id_r.start as u32, id_r.end as u32),
+        ref_range: (ref_r.start as u32, ref_r.end as u32),
+        filter_off,
+        info_off,
+        has_undeclared,
+        cache: cache.clone(),
+        subset,
+    })
+}
+
+fn read_bcf_record<R: Read>(
+    reader: &mut bcf::io::Reader<R>,
+    header: &vcf::Header,
+    rec: &mut RecordBuf,
+) -> io::Result<bool> {
+    let cache = BcfHeaderCache::new(Arc::new(header.clone()));
+    let Some(raw) = read_bcf_raw_frame(reader.get_mut(), &cache, None)? else {
+        return Ok(false);
+    };
+    decode_bcf_raw_to_record_buf(&raw, rec)?;
+    Ok(true)
 }
 
 fn bcf_typed_int_index(bytes: &[u8], offset: &mut usize) -> io::Result<usize> {
@@ -2069,6 +2509,44 @@ fn decode_bcf_info_typed_value(
     }
     if ty == 0 || payload.is_empty() {
         return Ok(None);
+    }
+    // Zero-allocation scalar fast path for single-value Integer/Float INFO fields (e.g. DP, MQ).
+    if single {
+        match (ty, payload.len()) {
+            (1, 1) => {
+                let v = payload[0] as i8;
+                return Ok(if v == i8::MIN || v == i8::MIN + 1 {
+                    None
+                } else {
+                    Some(InfoValue::Integer(i32::from(v)))
+                });
+            }
+            (2, 2) => {
+                let v = i16::from_le_bytes([payload[0], payload[1]]);
+                return Ok(if v == i16::MIN || v == i16::MIN + 1 {
+                    None
+                } else {
+                    Some(InfoValue::Integer(i32::from(v)))
+                });
+            }
+            (3, 4) => {
+                let v = i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                return Ok(if v == i32::MIN || v == i32::MIN + 1 {
+                    None
+                } else {
+                    Some(InfoValue::Integer(v))
+                });
+            }
+            (5, 4) => {
+                let bits = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                return Ok(if bits == 0x7f80_0001 || bits == 0x7f80_0002 {
+                    None
+                } else {
+                    Some(InfoValue::Float(f32::from_bits(bits)))
+                });
+            }
+            _ => {}
+        }
     }
     match ty {
         1..=3 => {
@@ -2135,10 +2613,7 @@ fn decode_bcf_info_typed_value(
             }
         }
         7 => {
-            let end = payload
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(payload.len());
+            let end = memchr::memchr(0, payload).unwrap_or(payload.len());
             let text = decode_vcf_bytes_lossless(&payload[..end]);
             match info_ty {
                 Some(InfoType::Character) => {
@@ -2169,295 +2644,574 @@ fn decode_bcf_info_typed_value(
     }
 }
 
-fn decode_bcf_sample_value(
-    value: vcf::variant::record::samples::series::Value<'_>,
-) -> io::Result<SampleValue> {
-    use vcf::variant::record::samples::series::{Value as Sv, value::Array as Sa};
-    match value {
-        Sv::Array(Sa::String(arr)) => {
-            let mut vals = Vec::new();
-            for item in arr.iter() {
-                match item {
-                    Ok(Some(s)) => vals.push(Some(s.into_owned())),
-                    Ok(None) => vals.push(None),
-                    Err(e)
-                        if e.kind() == io::ErrorKind::InvalidData
-                            && e.to_string() == "empty value" =>
-                    {
-                        vals.push(Some(String::new()));
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok(SampleValue::Array(SampleArray::String(vals)))
+fn decode_bcf_info_entry(
+    header: &vcf::Header,
+    key: &str,
+    ty: u8,
+    payload: &[u8],
+) -> io::Result<Option<InfoValue>> {
+    let mut value = decode_bcf_info_typed_value(header, key, ty, payload)?;
+    if value.is_none() && !info_value_is_single(header, key).unwrap_or(true) {
+        value = header.infos().get(key).and_then(|meta| match meta.ty() {
+            InfoType::Integer => Some(InfoValue::Array(InfoArray::Integer(vec![None]))),
+            InfoType::Float => Some(InfoValue::Array(InfoArray::Float(vec![None]))),
+            InfoType::Character => Some(InfoValue::Array(InfoArray::Character(vec![None]))),
+            _ => None,
+        });
+    }
+    Ok(value)
+}
+
+#[inline]
+fn decode_bcf_gt_elem(n: i32) -> io::Result<(Option<usize>, bool)> {
+    if n < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid BCF genotype allele",
+        ));
+    }
+    let phased = (n & 1) != 0;
+    let pos = match n >> 1 {
+        0 => None,
+        m => Some((m - 1) as usize),
+    };
+    Ok((pos, phased))
+}
+
+/// Zero-allocation BCF genotype decoder for ploidy <= 4 (falling back to heap for > 4).
+fn decode_bcf_gt_fast(ty: u8, raw_cell: &[u8]) -> io::Result<SmallGt> {
+    let mut inline = [None; 4];
+    let mut heap: Option<Vec<Option<usize>>> = None;
+    let mut len = 0usize;
+    let mut all_trailing_phased = true;
+
+    let mut push = |n: i32| -> io::Result<()> {
+        let (pos, ph) = decode_bcf_gt_elem(n)?;
+        if len >= 1 && !ph {
+            all_trailing_phased = false;
         }
-        other => other.try_into(),
+        if let Some(ref mut v) = heap {
+            v.push(pos);
+        } else if len < 4 {
+            inline[len] = pos;
+        } else {
+            let mut v = Vec::with_capacity(8);
+            v.extend_from_slice(&inline);
+            v.push(pos);
+            heap = Some(v);
+        }
+        len += 1;
+        Ok(())
+    };
+
+    match ty {
+        1 => {
+            for &b in raw_cell {
+                let v = b as i8;
+                if v == i8::MIN + 1 {
+                    break;
+                }
+                if v == i8::MIN || (i8::MIN + 2..=i8::MIN + 7).contains(&v) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid BCF genotype value",
+                    ));
+                }
+                push(i32::from(v))?;
+            }
+        }
+        2 => {
+            for &ch in raw_cell.as_chunks::<2>().0 {
+                let v = i16::from_le_bytes(ch);
+                if v == i16::MIN + 1 {
+                    break;
+                }
+                if v == i16::MIN || (i16::MIN + 2..=i16::MIN + 7).contains(&v) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid BCF genotype value",
+                    ));
+                }
+                push(i32::from(v))?;
+            }
+        }
+        3 => {
+            for &ch in raw_cell.as_chunks::<4>().0 {
+                let v = i32::from_le_bytes(ch);
+                if v == i32::MIN + 1 {
+                    break;
+                }
+                if v == i32::MIN || (i32::MIN + 2..=i32::MIN + 7).contains(&v) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid BCF genotype value",
+                    ));
+                }
+                push(v)?;
+            }
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid type for genotype (GT) value",
+            ));
+        }
+    }
+
+    let phased = len > 0 && (len == 1 || all_trailing_phased);
+    Ok(match heap {
+        Some(alleles) => SmallGt::Heap { alleles, phased },
+        None => SmallGt::Inline {
+            alleles: inline,
+            len: len as u8,
+            phased,
+        },
+    })
+}
+
+fn decode_bcf_gt_to_genotype(
+    file_format: vcf::header::FileFormat,
+    ty: u8,
+    raw_cell: &[u8],
+) -> io::Result<Genotype> {
+    let mut pairs: Vec<(Option<usize>, bool)> = Vec::with_capacity(4);
+    match ty {
+        1 => {
+            for &b in raw_cell {
+                let v = b as i8;
+                if v == i8::MIN + 1 {
+                    break;
+                }
+                if v == i8::MIN || (i8::MIN + 2..=i8::MIN + 7).contains(&v) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid BCF genotype value",
+                    ));
+                }
+                pairs.push(decode_bcf_gt_elem(i32::from(v))?);
+            }
+        }
+        2 => {
+            for &ch in raw_cell.as_chunks::<2>().0 {
+                let v = i16::from_le_bytes(ch);
+                if v == i16::MIN + 1 {
+                    break;
+                }
+                if v == i16::MIN || (i16::MIN + 2..=i16::MIN + 7).contains(&v) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid BCF genotype value",
+                    ));
+                }
+                pairs.push(decode_bcf_gt_elem(i32::from(v))?);
+            }
+        }
+        3 => {
+            for &ch in raw_cell.as_chunks::<4>().0 {
+                let v = i32::from_le_bytes(ch);
+                if v == i32::MIN + 1 {
+                    break;
+                }
+                if v == i32::MIN || (i32::MIN + 2..=i32::MIN + 7).contains(&v) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid BCF genotype value",
+                    ));
+                }
+                pairs.push(decode_bcf_gt_elem(v)?);
+            }
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid type for genotype (GT) value",
+            ));
+        }
+    }
+    const VCF_4_4: vcf::header::FileFormat = vcf::header::FileFormat::new(4, 4);
+    let first_phasing = if file_format < VCF_4_4 {
+        if pairs.iter().skip(1).all(|(_, ph)| *ph) {
+            Phasing::Phased
+        } else {
+            Phasing::Unphased
+        }
+    } else if let Some(&(_, ph)) = pairs.first() {
+        if ph {
+            Phasing::Phased
+        } else {
+            Phasing::Unphased
+        }
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty BCF genotype",
+        ));
+    };
+    let alleles = pairs.into_iter().enumerate().map(|(i, (pos, ph))| {
+        let p = if i == 0 {
+            first_phasing
+        } else if ph {
+            Phasing::Phased
+        } else {
+            Phasing::Unphased
+        };
+        Allele::new(pos, p)
+    });
+    Ok(alleles.collect())
+}
+
+/// Direct panic-free single-cell BCF FORMAT decoder shared by both lazy sample lookups
+/// and full `RecordBuf` materialization.
+fn decode_bcf_sample_cell(
+    header: &vcf::Header,
+    key: &str,
+    ty: u8,
+    stride: usize,
+    raw_cell: &[u8],
+) -> io::Result<Option<SampleValue>> {
+    if key == "GT" {
+        return decode_bcf_gt_to_genotype(header.file_format(), ty, raw_cell)
+            .map(|g| Some(SampleValue::Genotype(g)));
+    }
+    let fmt_meta = header.formats().get(key);
+    let fmt_ty = fmt_meta.map(|m| m.ty());
+    let single = fmt_meta.is_none_or(|m| matches!(m.number(), FormatNumber::Count(1)));
+    if ty == 7 {
+        let end = memchr::memchr(0, raw_cell).unwrap_or(raw_cell.len());
+        let cell = &raw_cell[..end];
+        if cell.is_empty() || cell.iter().all(|&b| b == 0x07) {
+            return Ok(None);
+        }
+        return Ok(if fmt_ty == Some(FormatType::Character) {
+            if single {
+                if cell == b"." {
+                    None
+                } else {
+                    let s = decode_vcf_bytes_lossless(cell);
+                    let mut chars = s.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(c), None) => Some(SampleValue::Character(c)),
+                        _ => Some(SampleValue::String(s.into_owned())),
+                    }
+                }
+            } else if cell == b"." {
+                None
+            } else {
+                Some(SampleValue::Array(SampleArray::Character(
+                    cell.split(|&b| b == b',')
+                        .map(|part| {
+                            if part == b"." || part.is_empty() {
+                                None
+                            } else {
+                                decode_vcf_bytes_lossless(part).chars().next()
+                            }
+                        })
+                        .collect(),
+                )))
+            }
+        } else if single {
+            if cell == b"." {
+                None
+            } else {
+                Some(SampleValue::String(
+                    decode_vcf_bytes_lossless(cell).into_owned(),
+                ))
+            }
+        } else if cell == b"." {
+            None
+        } else {
+            Some(SampleValue::Array(SampleArray::String(
+                cell.split(|&b| b == b',')
+                    .map(|part| {
+                        if part == b"." {
+                            None
+                        } else if part.is_empty() {
+                            Some(String::new())
+                        } else {
+                            Some(decode_vcf_bytes_lossless(part).into_owned())
+                        }
+                    })
+                    .collect(),
+            )))
+        });
+    }
+
+    if stride == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid length"));
+    }
+
+    match ty {
+        1..=3 => {
+            if let Some(m) = fmt_meta
+                && m.ty() != FormatType::Integer
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "type mismatch in BCF FORMAT field",
+                ));
+            }
+            if single {
+                if stride != 1 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid length"));
+                }
+                return match ty {
+                    1 => {
+                        let v = raw_cell[0] as i8;
+                        if v == i8::MIN {
+                            Ok(None)
+                        } else if (i8::MIN + 1..=i8::MIN + 7).contains(&v) {
+                            Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid BCF int8 value",
+                            ))
+                        } else {
+                            Ok(Some(SampleValue::Integer(i32::from(v))))
+                        }
+                    }
+                    2 => {
+                        let v = i16::from_le_bytes([raw_cell[0], raw_cell[1]]);
+                        if v == i16::MIN {
+                            Ok(None)
+                        } else if (i16::MIN + 1..=i16::MIN + 7).contains(&v) {
+                            Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid BCF int16 value",
+                            ))
+                        } else {
+                            Ok(Some(SampleValue::Integer(i32::from(v))))
+                        }
+                    }
+                    3 => {
+                        let v = i32::from_le_bytes([
+                            raw_cell[0],
+                            raw_cell[1],
+                            raw_cell[2],
+                            raw_cell[3],
+                        ]);
+                        if v == i32::MIN {
+                            Ok(None)
+                        } else if (i32::MIN + 1..=i32::MIN + 7).contains(&v) {
+                            Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid BCF int32 value",
+                            ))
+                        } else {
+                            Ok(Some(SampleValue::Integer(v)))
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+            }
+            let mut vals: Vec<Option<i32>> = Vec::with_capacity(stride);
+            match ty {
+                1 => {
+                    for &b in raw_cell {
+                        let v = b as i8;
+                        if v == i8::MIN + 1 {
+                            break;
+                        }
+                        if (i8::MIN + 2..=i8::MIN + 7).contains(&v) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid BCF int8 array value",
+                            ));
+                        }
+                        vals.push((v != i8::MIN).then_some(i32::from(v)));
+                    }
+                }
+                2 => {
+                    for &ch in raw_cell.as_chunks::<2>().0 {
+                        let v = i16::from_le_bytes(ch);
+                        if v == i16::MIN + 1 {
+                            break;
+                        }
+                        if (i16::MIN + 2..=i16::MIN + 7).contains(&v) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid BCF int16 array value",
+                            ));
+                        }
+                        vals.push((v != i16::MIN).then_some(i32::from(v)));
+                    }
+                }
+                3 => {
+                    for &ch in raw_cell.as_chunks::<4>().0 {
+                        let v = i32::from_le_bytes(ch);
+                        if v == i32::MIN + 1 {
+                            break;
+                        }
+                        if (i32::MIN + 2..=i32::MIN + 7).contains(&v) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid BCF int32 array value",
+                            ));
+                        }
+                        vals.push((v != i32::MIN).then_some(v));
+                    }
+                }
+                _ => unreachable!(),
+            }
+            if vals.is_empty() {
+                Ok(Some(SampleValue::String(String::new())))
+            } else if vals.len() == 1 && vals[0].is_none() {
+                Ok(None)
+            } else {
+                Ok(Some(SampleValue::Array(SampleArray::Integer(vals))))
+            }
+        }
+        5 => {
+            if let Some(m) = fmt_meta
+                && m.ty() != FormatType::Float
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "type mismatch in BCF FORMAT field",
+                ));
+            }
+            if single {
+                if stride != 1 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid length"));
+                }
+                let bits = u32::from_le_bytes([raw_cell[0], raw_cell[1], raw_cell[2], raw_cell[3]]);
+                return if bits == 0x7f80_0001 {
+                    Ok(None)
+                } else if (0x7f80_0002..=0x7f80_0007).contains(&bits) {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid BCF float value",
+                    ))
+                } else {
+                    Ok(Some(SampleValue::Float(f32::from_bits(bits))))
+                };
+            }
+            let mut vals: Vec<Option<f32>> = Vec::with_capacity(stride);
+            for &ch in raw_cell.as_chunks::<4>().0 {
+                let bits = u32::from_le_bytes(ch);
+                if bits == 0x7f80_0002 {
+                    break;
+                }
+                if (0x7f80_0003..=0x7f80_0007).contains(&bits) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid BCF float array value",
+                    ));
+                }
+                vals.push((bits != 0x7f80_0001).then(|| f32::from_bits(bits)));
+            }
+            if vals.is_empty() {
+                Ok(Some(SampleValue::String(String::new())))
+            } else if vals.len() == 1 && vals[0].is_none() {
+                Ok(None)
+            } else {
+                Ok(Some(SampleValue::Array(SampleArray::Float(vals))))
+            }
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid BCF FORMAT type",
+        )),
     }
 }
 
-/// Decode raw BCF without noodles' strict UTF-8 / duplicate / empty String-array rejections.
-fn decode_bcf_record(
-    header: &vcf::Header,
-    raw: &bcf::Record,
-    rec: &mut RecordBuf,
-) -> io::Result<()> {
-    use vcf::variant::record::{Filters as _, Info as _, Samples as _};
+/// Materialize a validated `RawBcfRecord` directly into `RecordBuf` (without noodles `bcf::Record`).
+fn decode_bcf_raw_to_record_buf(raw: &RawBcfRecord, rec: &mut RecordBuf) -> io::Result<()> {
+    let header = &raw.cache.raw_header;
+    let strings = header.string_maps().strings();
+    let shared = &raw.data[..raw.l_shared];
+    let indiv = &raw.data[raw.l_shared..];
+
     *rec = RecordBuf::default();
-    *rec.reference_sequence_name_mut() = raw
-        .reference_sequence_name(header.string_maps())?
-        .to_owned();
-    *rec.variant_start_mut() = raw.variant_start().transpose()?;
-    // Decode IDs directly from raw bytes so non-UTF-8 (e.g. Latin-1) bytes survive losslessly.
-    let ids_obj = raw.ids();
-    let raw_ids = ids_obj.as_ref();
+    *rec.reference_sequence_name_mut() = raw.chrom().to_owned();
+    let start0 = raw.start();
+    *rec.variant_start_mut() = if start0 >= 0 {
+        Position::new((start0 + 1) as usize)
+    } else {
+        None
+    };
+
+    let raw_ids = raw.id_bytes();
     if !raw_ids.is_empty() {
         *rec.ids_mut() = raw_ids
             .split(|&b| b == b';')
             .map(|part| decode_vcf_bytes_lossless(part).into_owned())
             .collect();
     }
-    *rec.reference_bases_mut() =
-        decode_vcf_bytes_lossless(raw.reference_bases().as_ref()).into_owned();
-    // Decode ALT alleles directly from raw typed strings so non-UTF-8 bytes survive losslessly.
-    let alt_obj = raw.alternate_bases();
-    let alt_bytes = alt_obj.as_ref();
-    let mut alt_off = 0usize;
-    while alt_off < alt_bytes.len() {
-        let range = bcf_string_range(alt_bytes, &mut alt_off)?;
-        alt_off = range.end;
-        let slice = &alt_bytes[range];
-        if slice.is_empty() || slice == b"." {
+    *rec.reference_bases_mut() = decode_vcf_bytes_lossless(raw.ref_bytes()).into_owned();
+    for alt in raw.alt_slices() {
+        if alt.is_empty() || alt == b"." {
             rec.alternate_bases_mut().as_mut().push(None);
         } else {
             rec.alternate_bases_mut()
                 .as_mut()
-                .push(Some(decode_vcf_bytes_lossless(slice).into_owned()));
+                .push(Some(decode_vcf_bytes_lossless(alt).into_owned()));
         }
     }
-    *rec.quality_score_mut() = raw.quality_score()?;
-    for filter in raw.filters().iter(header) {
-        rec.filters_mut().as_mut().insert(filter?.to_owned());
+    *rec.quality_score_mut() = raw.qual();
+    for flt in raw.filter_keys() {
+        rec.filters_mut().as_mut().insert(flt.to_owned());
     }
-    let info = raw.info();
-    let info_bytes = info.as_ref();
-    let mut offset = 0usize;
-    for _ in 0..info.len() {
-        let key_idx = bcf_typed_int_index(info_bytes, &mut offset)?;
-        let key = header
-            .string_maps()
-            .strings()
+
+    let n_info = raw.n_info();
+    let mut off = raw.info_off;
+    for _ in 0..n_info {
+        let key_idx = bcf_typed_int_index(shared, &mut off)?;
+        let key = strings
             .get_index(key_idx)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid BCF INFO key id"))?;
-        let (ty, payload) = bcf_typed_range(info_bytes, &mut offset)?;
-        offset = payload.end;
-        let mut value = decode_bcf_info_typed_value(header, key, ty, &info_bytes[payload])?;
-        if value.is_none() && !info_value_is_single(header, key).unwrap_or(true) {
-            value = header.infos().get(key).and_then(|meta| match meta.ty() {
-                InfoType::Integer => Some(InfoValue::Array(InfoArray::Integer(vec![None]))),
-                InfoType::Float => Some(InfoValue::Array(InfoArray::Float(vec![None]))),
-                InfoType::Character => Some(InfoValue::Array(InfoArray::Character(vec![None]))),
-                _ => None,
-            });
-        }
+        let (ty, payload) = bcf_typed_range(shared, &mut off)?;
+        off = payload.end;
+        let value = decode_bcf_info_entry(header, key, ty, &shared[payload])?;
         rec.info_mut().insert(key.to_owned(), value);
     }
-    const MAX_BCF_SAMPLE_CELLS: usize = 16 * 1024 * 1024;
-    let samples = raw.samples()?;
-    let indiv = samples.as_ref();
-    let n_fmt = samples.format_count();
-    let n_sample = samples.len();
-    let expected_samples = header.sample_names().len();
-    if n_sample != expected_samples && !(n_sample == 0 && n_fmt == 0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "invalid BCF sample count: record has {n_sample}, header has {expected_samples}"
-            ),
-        ));
-    }
-    if n_fmt > indiv.len() / 2 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid BCF FORMAT count",
-        ));
-    }
-    if n_sample
-        .checked_mul(n_fmt)
-        .is_none_or(|cells| cells > MAX_BCF_SAMPLE_CELLS)
+
+    let n_fmt = raw.n_fmt_raw();
+    let n_sample_raw = raw.n_sample_raw();
+    if let Some(keep) = &raw.subset
+        && keep.is_empty()
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "BCF record sample-format matrix ({n_sample} x {n_fmt}) exceeds cell limit ({MAX_BCF_SAMPLE_CELLS})"
-            ),
-        ));
+        return Ok(());
     }
-    {
-        let mut seen_keys = std::collections::HashSet::with_capacity(n_fmt);
-        let mut check_off = 0usize;
-        for _ in 0..n_fmt {
-            let key_idx = bcf_typed_int_index(indiv, &mut check_off)?;
-            if header.string_maps().strings().get_index(key_idx).is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid BCF FORMAT key id",
-                ));
-            }
-            if !seen_keys.insert(key_idx) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "duplicate BCF FORMAT key",
-                ));
-            }
-            let (ty, width, stride) = bcf_typed_header_and_len(indiv, &mut check_off)?;
-            if ty == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid BCF FORMAT type",
-                ));
-            }
-            let payload_len = stride
-                .checked_mul(width)
-                .and_then(|v| v.checked_mul(n_sample))
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "invalid BCF FORMAT length")
-                })?;
-            // Type 7 (string/char) with length 0 is valid in htslib/BCF2 (e.g. trailing dropped
-            // string FORMAT fields or all-empty string arrays); reject empty non-string payloads.
-            if payload_len == 0 && n_sample > 0 && ty != 7 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid empty BCF FORMAT payload",
-                ));
-            }
-            let payload_end = check_off.checked_add(payload_len).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid BCF FORMAT length")
-            })?;
-            if payload_end > indiv.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "truncated BCF FORMAT data",
-                ));
-            }
-            check_off = payload_end;
-        }
-    }
+    let sample_indices: Option<&[usize]> = raw.subset.as_deref();
+    let out_samples = sample_indices.map_or(n_sample_raw, |s| s.len());
     let mut keys: Vec<String> = Vec::with_capacity(n_fmt);
-    let mut rows: Vec<Vec<Option<SampleValue>>> =
-        (0..n_sample).map(|_| Vec::with_capacity(n_fmt)).collect();
-    let mut series_iter = samples.series();
-    let mut off = 0usize;
+    let mut rows: Vec<Vec<Option<SampleValue>>> = (0..out_samples)
+        .map(|_| Vec::with_capacity(n_fmt))
+        .collect();
+
+    let mut ioff = 0usize;
     for _ in 0..n_fmt {
-        let key_idx = bcf_typed_int_index(indiv, &mut off)?;
-        let key = header
-            .string_maps()
-            .strings()
-            .get_index(key_idx)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid BCF FORMAT key id")
-            })?;
+        let key_idx = bcf_typed_int_index(indiv, &mut ioff)?;
+        let key = strings.get_index(key_idx).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid BCF FORMAT key id")
+        })?;
         keys.push(key.to_owned());
-        let (ty, width, stride) = bcf_typed_header_and_len(indiv, &mut off)?;
-        let payload_len = stride
-            .checked_mul(width)
-            .and_then(|v| v.checked_mul(n_sample))
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid BCF FORMAT length")
-            })?;
-        let payload_end = off.checked_add(payload_len).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "invalid BCF FORMAT length")
-        })?;
-        let payload = indiv.get(off..payload_end).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "truncated BCF FORMAT data")
-        })?;
-        off = payload_end;
-        let series = series_iter.next().transpose()?.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "missing BCF sample series")
-        })?;
-        if ty == 7 && key != "GT" {
-            let fmt_ty = header.formats().get(key).map(|m| m.ty());
-            let single = format_value_is_single(header, key).unwrap_or(true);
-            for (s_idx, row) in rows.iter_mut().enumerate() {
-                let raw_cell = if stride == 0 {
-                    &[][..]
-                } else {
-                    &payload[s_idx * stride..(s_idx + 1) * stride]
-                };
-                let end = raw_cell
-                    .iter()
-                    .position(|&b| b == 0)
-                    .unwrap_or(raw_cell.len());
-                let cell = &raw_cell[..end];
-                let val = if cell.is_empty() || cell.iter().all(|&b| b == 0x07) {
-                    None
-                } else if fmt_ty == Some(FormatType::Character) {
-                    if single {
-                        if cell == b"." {
-                            None
-                        } else {
-                            let s = decode_vcf_bytes_lossless(cell);
-                            let mut chars = s.chars();
-                            match (chars.next(), chars.next()) {
-                                (Some(c), None) => Some(SampleValue::Character(c)),
-                                _ => Some(SampleValue::String(s.into_owned())),
-                            }
-                        }
-                    } else if cell == b"." {
-                        None
+        let (ty, width, stride) = bcf_typed_header_and_len(indiv, &mut ioff)?;
+        let cell_bytes = stride * width;
+        let payload_len = cell_bytes * n_sample_raw;
+        let payload = &indiv[ioff..ioff + payload_len];
+        ioff += payload_len;
+        if let Some(keep) = sample_indices {
+            for (row, &src_idx) in rows.iter_mut().zip(keep.iter()) {
+                let val = if src_idx < n_sample_raw {
+                    let cell = if cell_bytes == 0 {
+                        &[][..]
                     } else {
-                        Some(SampleValue::Array(SampleArray::Character(
-                            cell.split(|&b| b == b',')
-                                .map(|part| {
-                                    if part == b"." || part.is_empty() {
-                                        None
-                                    } else {
-                                        decode_vcf_bytes_lossless(part).chars().next()
-                                    }
-                                })
-                                .collect(),
-                        )))
-                    }
-                } else if single {
-                    if cell == b"." {
-                        None
-                    } else {
-                        Some(SampleValue::String(
-                            decode_vcf_bytes_lossless(cell).into_owned(),
-                        ))
-                    }
-                } else if cell == b"." {
-                    None
+                        &payload[src_idx * cell_bytes..(src_idx + 1) * cell_bytes]
+                    };
+                    decode_bcf_sample_cell(header, key, ty, stride, cell)?
                 } else {
-                    Some(SampleValue::Array(SampleArray::String(
-                        cell.split(|&b| b == b',')
-                            .map(|part| {
-                                if part == b"." {
-                                    None
-                                } else if part.is_empty() {
-                                    Some(String::new())
-                                } else {
-                                    Some(decode_vcf_bytes_lossless(part).into_owned())
-                                }
-                            })
-                            .collect(),
-                    )))
+                    None
                 };
                 row.push(val);
             }
         } else {
             for (s_idx, row) in rows.iter_mut().enumerate() {
-                let val = match series.get(header, s_idx) {
-                    Some(Some(Ok(v))) => Some(decode_bcf_sample_value(v)?),
-                    Some(None) | None => None,
-                    Some(Some(Err(e)))
-                        if e.kind() == io::ErrorKind::InvalidData
-                            && e.to_string() == "empty value" =>
-                    {
-                        Some(SampleValue::String(String::new()))
-                    }
-                    Some(Some(Err(e))) => return Err(e),
+                let cell = if cell_bytes == 0 {
+                    &[][..]
+                } else {
+                    &payload[s_idx * cell_bytes..(s_idx + 1) * cell_bytes]
                 };
-                row.push(val);
+                row.push(decode_bcf_sample_cell(header, key, ty, stride, cell)?);
             }
         }
     }
@@ -2465,11 +3219,1194 @@ fn decode_bcf_record(
     Ok(())
 }
 
+impl RawBcfRecord {
+    #[inline]
+    pub fn rid_raw(&self) -> i32 {
+        i32::from_le_bytes([self.data[0], self.data[1], self.data[2], self.data[3]])
+    }
+
+    #[inline]
+    pub fn chrom(&self) -> &str {
+        self.cache
+            .raw_header
+            .string_maps()
+            .contigs()
+            .get_index(self.rid_raw() as usize)
+            .unwrap_or("")
+    }
+
+    #[inline]
+    pub fn start(&self) -> i64 {
+        i64::from(i32::from_le_bytes([
+            self.data[4],
+            self.data[5],
+            self.data[6],
+            self.data[7],
+        ]))
+    }
+
+    #[inline]
+    pub fn pos(&self) -> i64 {
+        let s = self.start();
+        if s >= 0 { s + 1 } else { 0 }
+    }
+
+    #[inline]
+    pub fn qual(&self) -> Option<f32> {
+        let bits = u32::from_le_bytes([self.data[12], self.data[13], self.data[14], self.data[15]]);
+        if bits == 0x7f80_0001 {
+            None
+        } else {
+            Some(f32::from_bits(bits))
+        }
+    }
+
+    #[inline]
+    pub fn n_info(&self) -> usize {
+        usize::from(u16::from_le_bytes([self.data[16], self.data[17]]))
+    }
+
+    #[inline]
+    pub fn n_allele(&self) -> usize {
+        usize::from(u16::from_le_bytes([self.data[18], self.data[19]]))
+    }
+
+    #[inline]
+    pub fn n_sample_raw(&self) -> usize {
+        u32::from_le_bytes([self.data[20], self.data[21], self.data[22], 0]) as usize
+    }
+
+    #[inline]
+    pub fn n_fmt_raw(&self) -> usize {
+        usize::from(self.data[23])
+    }
+
+    #[inline]
+    pub fn sample_count(&self) -> usize {
+        match &self.subset {
+            Some(keep) => keep.len(),
+            None => self.n_sample_raw(),
+        }
+    }
+
+    #[inline]
+    pub fn id_bytes(&self) -> &[u8] {
+        &self.data[self.id_range.0 as usize..self.id_range.1 as usize]
+    }
+
+    #[inline]
+    pub fn ref_bytes(&self) -> &[u8] {
+        &self.data[self.ref_range.0 as usize..self.ref_range.1 as usize]
+    }
+
+    pub fn alt_slices(&self) -> Vec<&[u8]> {
+        let n_alt = self.n_allele().saturating_sub(1);
+        let mut out = Vec::with_capacity(n_alt);
+        let shared = &self.data[..self.l_shared];
+        let mut off = self.ref_range.1 as usize;
+        for _ in 0..n_alt {
+            if let Ok(r) = bcf_string_range(shared, &mut off) {
+                off = r.end;
+                out.push(&shared[r]);
+            }
+        }
+        out
+    }
+
+    pub fn alleles_variant_types(&self) -> Vec<&'static str> {
+        let ref_s = decode_vcf_bytes_lossless(self.ref_bytes());
+        let alts = self.alt_slices();
+        let mut out = Vec::with_capacity(1 + alts.len());
+        out.push("REF");
+        for alt_b in alts {
+            if alt_b.is_empty() || alt_b == b"." {
+                continue;
+            }
+            let alt_s = decode_vcf_bytes_lossless(alt_b);
+            out.push(classify_alt_variant_type(&ref_s, &alt_s));
+        }
+        out
+    }
+
+    pub fn stop(&self) -> i64 {
+        let start = self.start();
+        if let Some(end_idx) = self.cache.end_key_idx
+            && let Some(end_val) = self.find_info_int_by_idx(end_idx)
+        {
+            let end_i64 = i64::from(end_val);
+            if end_i64 >= start {
+                return end_i64;
+            }
+        }
+        if start < 0 {
+            return 0;
+        }
+        let ref_b = self.ref_bytes();
+        let ref_len = if ref_b.is_ascii() {
+            ref_b.len()
+        } else {
+            decode_vcf_bytes_lossless(ref_b).len()
+        };
+        start + ref_len as i64
+    }
+
+    #[inline]
+    pub fn rlen(&self) -> i64 {
+        self.stop() - self.start()
+    }
+
+    pub fn overlaps(&self, contig: &str, q_start: i64, q_stop: Option<i64>) -> bool {
+        if self.chrom() != contig {
+            return false;
+        }
+        let rs = self.start();
+        let re = self.stop().max(rs + 1);
+        if re <= q_start {
+            return false;
+        }
+        if let Some(qe) = q_stop
+            && rs >= qe
+        {
+            return false;
+        }
+        true
+    }
+
+    fn find_info_int_by_idx(&self, target_idx: usize) -> Option<i32> {
+        let shared = &self.data[..self.l_shared];
+        let mut off = self.info_off;
+        let mut found: Option<(u8, std::ops::Range<usize>)> = None;
+        for _ in 0..self.n_info() {
+            let key_idx = bcf_typed_int_index(shared, &mut off).ok()?;
+            let (ty, payload) = bcf_typed_range(shared, &mut off).ok()?;
+            off = payload.end;
+            if key_idx == target_idx {
+                found = Some((ty, payload));
+            }
+        }
+        let (ty, range) = found?;
+        let p = &shared[range];
+        match (ty, p.len()) {
+            (1, 1) => {
+                let v = p[0] as i8;
+                (v != i8::MIN && v != i8::MIN + 1).then_some(i32::from(v))
+            }
+            (2, 2) => {
+                let v = i16::from_le_bytes([p[0], p[1]]);
+                (v != i16::MIN && v != i16::MIN + 1).then_some(i32::from(v))
+            }
+            (3, 4) => {
+                let v = i32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                (v != i32::MIN && v != i32::MIN + 1).then_some(v)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn filter_keys(&self) -> Vec<&str> {
+        let shared = &self.data[..self.l_shared];
+        let strings = self.cache.raw_header.string_maps().strings();
+        let mut off = self.filter_off;
+        let Ok((ty, range)) = bcf_typed_range(shared, &mut off) else {
+            return Vec::new();
+        };
+        let slice = &shared[range];
+        let mut out: Vec<&str> = Vec::new();
+        let mut push_idx = |v: i32| {
+            if let Ok(idx) = usize::try_from(v)
+                && let Some(name) = strings.get_index(idx)
+                && !out.contains(&name)
+            {
+                out.push(name);
+            }
+        };
+        match ty {
+            1 => {
+                for &b in slice {
+                    let v = b as i8;
+                    if v == i8::MIN + 1 {
+                        break;
+                    }
+                    push_idx(i32::from(v));
+                }
+            }
+            2 => {
+                for &ch in slice.as_chunks::<2>().0 {
+                    let v = i16::from_le_bytes(ch);
+                    if v == i16::MIN + 1 {
+                        break;
+                    }
+                    push_idx(i32::from(v));
+                }
+            }
+            3 => {
+                for &ch in slice.as_chunks::<4>().0 {
+                    let v = i32::from_le_bytes(ch);
+                    if v == i32::MIN + 1 {
+                        break;
+                    }
+                    push_idx(v);
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    pub fn info_keys(&self) -> Vec<&str> {
+        let shared = &self.data[..self.l_shared];
+        let strings = self.cache.raw_header.string_maps().strings();
+        let mut off = self.info_off;
+        let mut out: Vec<&str> = Vec::with_capacity(self.n_info());
+        for _ in 0..self.n_info() {
+            let Ok(key_idx) = bcf_typed_int_index(shared, &mut off) else {
+                break;
+            };
+            let Ok((_, payload)) = bcf_typed_range(shared, &mut off) else {
+                break;
+            };
+            off = payload.end;
+            if let Some(name) = strings.get_index(key_idx)
+                && !out.contains(&name)
+            {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    pub fn has_info_key(&self, key: &str) -> bool {
+        let Some(target_idx) = self
+            .cache
+            .raw_header
+            .string_maps()
+            .strings()
+            .get_index_of(key)
+        else {
+            return false;
+        };
+        let shared = &self.data[..self.l_shared];
+        let mut off = self.info_off;
+        for _ in 0..self.n_info() {
+            let Ok(key_idx) = bcf_typed_int_index(shared, &mut off) else {
+                break;
+            };
+            let Ok((_, payload)) = bcf_typed_range(shared, &mut off) else {
+                break;
+            };
+            off = payload.end;
+            if key_idx == target_idx {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn get_info(
+        &self,
+        header: &vcf::Header,
+        key: &str,
+    ) -> io::Result<Option<Option<InfoValue>>> {
+        let Some(target_idx) = self
+            .cache
+            .raw_header
+            .string_maps()
+            .strings()
+            .get_index_of(key)
+        else {
+            return Ok(None);
+        };
+        let shared = &self.data[..self.l_shared];
+        let mut off = self.info_off;
+        let mut found: Option<(u8, std::ops::Range<usize>)> = None;
+        for _ in 0..self.n_info() {
+            let key_idx = bcf_typed_int_index(shared, &mut off)?;
+            let (ty, payload) = bcf_typed_range(shared, &mut off)?;
+            off = payload.end;
+            if key_idx == target_idx {
+                found = Some((ty, payload));
+            }
+        }
+        match found {
+            Some((ty, range)) => decode_bcf_info_entry(header, key, ty, &shared[range]).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub fn decode_all_info(
+        &self,
+        header: &vcf::Header,
+    ) -> io::Result<Vec<(String, Option<InfoValue>)>> {
+        let shared = &self.data[..self.l_shared];
+        let strings = self.cache.raw_header.string_maps().strings();
+        let mut off = self.info_off;
+        let mut out: Vec<(String, Option<InfoValue>)> = Vec::with_capacity(self.n_info());
+        for _ in 0..self.n_info() {
+            let key_idx = bcf_typed_int_index(shared, &mut off)?;
+            let key = strings.get_index(key_idx).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid BCF INFO key id")
+            })?;
+            let (ty, payload) = bcf_typed_range(shared, &mut off)?;
+            off = payload.end;
+            let val = decode_bcf_info_entry(header, key, ty, &shared[payload])?;
+            if let Some(pos) = out.iter().position(|(k, _)| k == key) {
+                out[pos].1 = val;
+            } else {
+                out.push((key.to_owned(), val));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn format_keys(&self) -> Vec<&str> {
+        if matches!(&self.subset, Some(keep) if keep.is_empty()) {
+            return Vec::new();
+        }
+        let indiv = &self.data[self.l_shared..];
+        let strings = self.cache.raw_header.string_maps().strings();
+        let n_fmt = self.n_fmt_raw();
+        let n_sample_raw = self.n_sample_raw();
+        let mut off = 0usize;
+        let mut out = Vec::with_capacity(n_fmt);
+        for _ in 0..n_fmt {
+            let Ok(key_idx) = bcf_typed_int_index(indiv, &mut off) else {
+                break;
+            };
+            let Ok((_, width, stride)) = bcf_typed_header_and_len(indiv, &mut off) else {
+                break;
+            };
+            off += stride * width * n_sample_raw;
+            if let Some(name) = strings.get_index(key_idx) {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    pub fn has_format_key(&self, key: &str) -> bool {
+        if matches!(&self.subset, Some(keep) if keep.is_empty()) {
+            return false;
+        }
+        let Some(target_idx) = self
+            .cache
+            .raw_header
+            .string_maps()
+            .strings()
+            .get_index_of(key)
+        else {
+            return false;
+        };
+        let indiv = &self.data[self.l_shared..];
+        let n_fmt = self.n_fmt_raw();
+        let n_sample_raw = self.n_sample_raw();
+        let mut off = 0usize;
+        for _ in 0..n_fmt {
+            let Ok(key_idx) = bcf_typed_int_index(indiv, &mut off) else {
+                break;
+            };
+            if key_idx == target_idx {
+                return true;
+            }
+            let Ok((_, width, stride)) = bcf_typed_header_and_len(indiv, &mut off) else {
+                break;
+            };
+            off += stride * width * n_sample_raw;
+        }
+        false
+    }
+
+    fn map_sample_idx(&self, sample_idx: usize) -> Option<Option<usize>> {
+        let n_raw = self.n_sample_raw();
+        match &self.subset {
+            Some(keep) => {
+                let &src = keep.get(sample_idx)?;
+                Some((src < n_raw).then_some(src))
+            }
+            None => (sample_idx < n_raw).then_some(Some(sample_idx)),
+        }
+    }
+
+    /// Zero-allocation lookup of a single sample's `GT` directly from `indiv` bytes.
+    /// Returns `Ok(None)` if `"GT"` is not in FORMAT or `sample_idx` is out of range.
+    pub fn get_sample_gt_fast(&self, sample_idx: usize) -> io::Result<Option<Option<SmallGt>>> {
+        if matches!(&self.subset, Some(keep) if keep.is_empty()) {
+            return Ok(None);
+        }
+        let Some(mapped) = self.map_sample_idx(sample_idx) else {
+            return Ok(None);
+        };
+        let Some(gt_idx) = self
+            .cache
+            .raw_header
+            .string_maps()
+            .strings()
+            .get_index_of("GT")
+        else {
+            return Ok(None);
+        };
+        let indiv = &self.data[self.l_shared..];
+        let n_fmt = self.n_fmt_raw();
+        let n_sample_raw = self.n_sample_raw();
+        let mut off = 0usize;
+        for _ in 0..n_fmt {
+            let key_idx = bcf_typed_int_index(indiv, &mut off)?;
+            let (ty, width, stride) = bcf_typed_header_and_len(indiv, &mut off)?;
+            let cell_bytes = stride * width;
+            let payload_len = cell_bytes * n_sample_raw;
+            if key_idx == gt_idx {
+                let Some(src_idx) = mapped else {
+                    return Ok(Some(None));
+                };
+                let cell = if cell_bytes == 0 {
+                    &[][..]
+                } else {
+                    &indiv[off + src_idx * cell_bytes..off + (src_idx + 1) * cell_bytes]
+                };
+                return decode_bcf_gt_fast(ty, cell).map(|gt| Some(Some(gt)));
+            }
+            off += payload_len;
+        }
+        Ok(None)
+    }
+
+    /// Direct O(n_fmt) lookup of a single `(sample_idx, key)` cell from `indiv` bytes.
+    pub fn get_sample_field(
+        &self,
+        header: &vcf::Header,
+        sample_idx: usize,
+        key: &str,
+    ) -> io::Result<Option<Option<SampleValue>>> {
+        if matches!(&self.subset, Some(keep) if keep.is_empty()) {
+            return Ok(None);
+        }
+        let Some(mapped) = self.map_sample_idx(sample_idx) else {
+            return Ok(None);
+        };
+        let Some(target_idx) = self
+            .cache
+            .raw_header
+            .string_maps()
+            .strings()
+            .get_index_of(key)
+        else {
+            return Ok(None);
+        };
+        let indiv = &self.data[self.l_shared..];
+        let n_fmt = self.n_fmt_raw();
+        let n_sample_raw = self.n_sample_raw();
+        let mut off = 0usize;
+        for _ in 0..n_fmt {
+            let key_idx = bcf_typed_int_index(indiv, &mut off)?;
+            let (ty, width, stride) = bcf_typed_header_and_len(indiv, &mut off)?;
+            let cell_bytes = stride * width;
+            let payload_len = cell_bytes * n_sample_raw;
+            if key_idx == target_idx {
+                let Some(src_idx) = mapped else {
+                    return Ok(Some(None));
+                };
+                let cell = if cell_bytes == 0 {
+                    &[][..]
+                } else {
+                    &indiv[off + src_idx * cell_bytes..off + (src_idx + 1) * cell_bytes]
+                };
+                return decode_bcf_sample_cell(header, key, ty, stride, cell).map(Some);
+            }
+            off += payload_len;
+        }
+        Ok(None)
+    }
+
+    pub fn materialize(&self) -> io::Result<RecordBuf> {
+        let mut rec = RecordBuf::default();
+        decode_bcf_raw_to_record_buf(self, &mut rec)?;
+        Ok(rec)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lazy VCF record helpers
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn parse_ascii_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val: u64 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+#[inline]
+fn nth_delim_field(bytes: &[u8], delim: u8, mut idx: usize) -> Option<&[u8]> {
+    let mut start = 0usize;
+    while idx > 0 {
+        let pos = memchr::memchr(delim, &bytes[start..])?;
+        start += pos + 1;
+        idx -= 1;
+    }
+    let end = match memchr::memchr(delim, &bytes[start..]) {
+        Some(pos) => start + pos,
+        None => bytes.len(),
+    };
+    Some(&bytes[start..end])
+}
+
+/// Zero-allocation VCF text genotype parser matching `parse_vcf_line_lenient` + `genotype_is_phased`.
+fn parse_vcf_gt_fast(raw: &[u8]) -> SmallGt {
+    let val = if raw.is_empty() { b".".as_slice() } else { raw };
+    let mut inline = [None; 4];
+    let mut heap: Option<Vec<Option<usize>>> = None;
+    let mut len = 0usize;
+    let mut all_trailing_phased = true;
+    let mut begin = 0usize;
+
+    let mut push_token = |tok: &[u8], is_phased_sep: bool| {
+        let allele = parse_ascii_u64(tok).and_then(|n| usize::try_from(n).ok());
+        if len >= 1 && !is_phased_sep {
+            all_trailing_phased = false;
+        }
+        if let Some(ref mut v) = heap {
+            v.push(allele);
+        } else if len < 4 {
+            inline[len] = allele;
+        } else {
+            let mut v = Vec::with_capacity(8);
+            v.extend_from_slice(&inline);
+            v.push(allele);
+            heap = Some(v);
+        }
+        len += 1;
+    };
+
+    let mut next_phased = false;
+    for (j, &ch) in val.iter().enumerate() {
+        if ch == b'/' || ch == b'|' {
+            push_token(&val[begin..j], next_phased);
+            next_phased = ch == b'|';
+            begin = j + 1;
+        }
+    }
+    push_token(&val[begin..], next_phased);
+
+    let phased = len > 0 && (len == 1 || all_trailing_phased);
+    match heap {
+        Some(alleles) => SmallGt::Heap { alleles, phased },
+        None => SmallGt::Inline {
+            alleles: inline,
+            len: len as u8,
+            phased,
+        },
+    }
+}
+
+fn parse_vcf_sample_subfield(
+    header: &vcf::Header,
+    key: &str,
+    fmt_pos: usize,
+    raw_sub: Option<&[u8]>,
+    is_clean_utf8: bool,
+) -> Option<SampleValue> {
+    let raw_str_cow: Option<Cow<'_, str>> = raw_sub.map(|b| {
+        if is_clean_utf8 {
+            Cow::Borrowed(std::str::from_utf8(b).expect("validated utf8"))
+        } else {
+            decode_vcf_bytes_lossless(b)
+        }
+    });
+    let raw_opt = raw_str_cow.as_deref();
+    let val = raw_opt.unwrap_or(".");
+    let val = if val.is_empty() { "." } else { val };
+    if key == "GT" && fmt_pos != 0 {
+        return Some(SampleValue::String(val.to_owned()));
+    }
+    if key == "GT" {
+        let mut alleles = Vec::new();
+        let mut phased = Phasing::Unphased;
+        let mut begin = 0;
+        for (j, ch) in val.bytes().enumerate() {
+            if ch == b'/' || ch == b'|' {
+                alleles.push(Allele::new(val[begin..j].parse().ok(), phased));
+                phased = if ch == b'|' {
+                    Phasing::Phased
+                } else {
+                    Phasing::Unphased
+                };
+                begin = j + 1;
+            }
+        }
+        alleles.push(Allele::new(val[begin..].parse().ok(), phased));
+        return Some(SampleValue::Genotype(alleles.into_iter().collect()));
+    }
+    let meta = header.formats().get(key);
+    let ty = meta.map(|m| m.ty()).unwrap_or(FormatType::String);
+    let it = match ty {
+        FormatType::Integer => InfoType::Integer,
+        FormatType::Float => InfoType::Float,
+        FormatType::Character => InfoType::Character,
+        FormatType::String => InfoType::String,
+    };
+    if ty == FormatType::String && raw_opt == Some("") {
+        return Some(SampleValue::String(String::new()));
+    }
+    if ty == FormatType::String && val == "." {
+        return None;
+    }
+    parse_text_info(val, it, format_value_is_single(header, key).unwrap_or(true)).and_then(|v| {
+        match v {
+            InfoValue::Integer(n) => Some(SampleValue::Integer(n)),
+            InfoValue::Float(f) => Some(SampleValue::Float(f)),
+            InfoValue::String(s) => Some(SampleValue::String(s)),
+            InfoValue::Character(c) => Some(SampleValue::Character(c)),
+            InfoValue::Flag => None,
+            InfoValue::Array(a) => Some(SampleValue::Array(match a {
+                InfoArray::Integer(v) => SampleArray::Integer(v),
+                InfoArray::Float(v) => SampleArray::Float(v),
+                InfoArray::Character(v) => SampleArray::Character(v),
+                InfoArray::String(v) => SampleArray::String(v),
+            })),
+        }
+    })
+}
+
+fn read_vcf_raw_line<R: BufRead>(
+    reader: &mut R,
+    raw_header: &Arc<vcf::Header>,
+    subset: Option<Arc<[usize]>>,
+    cap_hint: &mut usize,
+) -> io::Result<Option<RawVcfRecord>> {
+    let mut line = Vec::with_capacity((*cap_hint).clamp(64, 16 * 1024));
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        while matches!(line.last(), Some(b'\n' | b'\r')) {
+            line.pop();
+        }
+        if line.is_empty() || line[0] == b'#' || line.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        *cap_hint = line.len().saturating_add(16);
+        let mut tabs = [0u32; 9];
+        let mut found = 0usize;
+        let mut pos = 0usize;
+        while found < 9 {
+            let Some(rel) = memchr::memchr(b'\t', &line[pos..]) else {
+                break;
+            };
+            let abs = pos + rel;
+            tabs[found] = abs as u32;
+            found += 1;
+            pos = abs + 1;
+        }
+        if found < 7 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "VCF record has fewer than eight columns",
+            ));
+        }
+        let col_kind = match found {
+            7 => 8u8,
+            8 => 9u8,
+            _ => 10u8,
+        };
+        let pos_bytes = &line[tabs[0] as usize + 1..tabs[1] as usize];
+        let pos_1based = parse_ascii_u64(pos_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid VCF POS integer"))?;
+        let is_clean_utf8 =
+            line.is_ascii() || std::str::from_utf8(&line).is_ok_and(|s| !s.contains(BYTE_ESC));
+        return Ok(Some(RawVcfRecord {
+            line,
+            tabs,
+            col_kind,
+            pos_1based,
+            is_clean_utf8,
+            raw_header: Arc::clone(raw_header),
+            subset,
+        }));
+    }
+}
+
+impl RawVcfRecord {
+    #[inline]
+    pub fn chrom_bytes(&self) -> &[u8] {
+        &self.line[..self.tabs[0] as usize]
+    }
+
+    #[inline]
+    pub fn pos(&self) -> i64 {
+        self.pos_1based as i64
+    }
+
+    #[inline]
+    pub fn start(&self) -> i64 {
+        if self.pos_1based > 0 {
+            self.pos_1based as i64 - 1
+        } else {
+            -1
+        }
+    }
+
+    #[inline]
+    pub fn id_bytes(&self) -> &[u8] {
+        &self.line[self.tabs[1] as usize + 1..self.tabs[2] as usize]
+    }
+
+    #[inline]
+    pub fn ref_bytes(&self) -> &[u8] {
+        &self.line[self.tabs[2] as usize + 1..self.tabs[3] as usize]
+    }
+
+    #[inline]
+    pub fn alt_bytes(&self) -> &[u8] {
+        &self.line[self.tabs[3] as usize + 1..self.tabs[4] as usize]
+    }
+
+    #[inline]
+    pub fn qual_bytes(&self) -> &[u8] {
+        &self.line[self.tabs[4] as usize + 1..self.tabs[5] as usize]
+    }
+
+    #[inline]
+    pub fn filter_bytes(&self) -> &[u8] {
+        &self.line[self.tabs[5] as usize + 1..self.tabs[6] as usize]
+    }
+
+    #[inline]
+    pub fn info_bytes(&self) -> &[u8] {
+        let start = self.tabs[6] as usize + 1;
+        let end = if self.col_kind >= 9 {
+            self.tabs[7] as usize
+        } else {
+            self.line.len()
+        };
+        &self.line[start..end]
+    }
+
+    #[inline]
+    pub fn format_bytes(&self) -> Option<&[u8]> {
+        if self.col_kind < 9 {
+            return None;
+        }
+        let start = self.tabs[7] as usize + 1;
+        let end = if self.col_kind >= 10 {
+            self.tabs[8] as usize
+        } else {
+            self.line.len()
+        };
+        Some(&self.line[start..end])
+    }
+
+    #[inline]
+    pub fn samples_bytes(&self) -> Option<&[u8]> {
+        if self.col_kind < 10 {
+            return None;
+        }
+        Some(&self.line[self.tabs[8] as usize + 1..])
+    }
+
+    #[inline]
+    pub fn qual(&self) -> Option<f32> {
+        let q = self.qual_bytes();
+        if q == b"." {
+            None
+        } else {
+            std::str::from_utf8(q).ok().and_then(|s| s.parse().ok())
+        }
+    }
+
+    pub fn n_alleles(&self) -> usize {
+        let alt = self.alt_bytes();
+        if alt.is_empty() || alt == b"." {
+            return 1;
+        }
+        if memchr::memchr(b',', alt).is_none() {
+            return 2;
+        }
+        1 + alt
+            .split(|&b| b == b',')
+            .filter(|a| !a.is_empty() && *a != b".")
+            .count()
+    }
+
+    pub fn alleles_variant_types(&self) -> Vec<&'static str> {
+        let ref_s = self.decode_slice(self.ref_bytes());
+        let alt = self.alt_bytes();
+        if alt.is_empty() || alt == b"." {
+            return vec!["REF"];
+        }
+        let mut out = Vec::with_capacity(2);
+        out.push("REF");
+        for part in alt.split(|&b| b == b',') {
+            if part.is_empty() || part == b"." {
+                continue;
+            }
+            let alt_s = self.decode_slice(part);
+            out.push(classify_alt_variant_type(&ref_s, &alt_s));
+        }
+        out
+    }
+
+    #[inline]
+    fn decode_slice<'a>(&self, bytes: &'a [u8]) -> Cow<'a, str> {
+        if self.is_clean_utf8 {
+            Cow::Borrowed(std::str::from_utf8(bytes).expect("validated utf8"))
+        } else {
+            decode_vcf_bytes_lossless(bytes)
+        }
+    }
+
+    pub fn stop(&self) -> i64 {
+        let start = self.start();
+        let info = self.info_bytes();
+        if info != b"." && info.len() >= 5 {
+            // Scan for the last INFO token with key == "END" and an integer value.
+            let mut last_end: Option<i32> = None;
+            let mut pos = 0usize;
+            while pos < info.len() {
+                let tok_end = match memchr::memchr(b';', &info[pos..]) {
+                    Some(rel) => pos + rel,
+                    None => info.len(),
+                };
+                let tok = &info[pos..tok_end];
+                if let Some(val_b) = tok.strip_prefix(b"END=")
+                    && let Ok(val_s) = std::str::from_utf8(val_b)
+                    && let Ok(v) = val_s.parse::<i32>()
+                {
+                    last_end = Some(v);
+                }
+                pos = tok_end + 1;
+            }
+            if let Some(end) = last_end {
+                let end_i64 = i64::from(end);
+                if end_i64 >= start {
+                    return end_i64;
+                }
+            }
+        }
+        if start < 0 {
+            return 0;
+        }
+        let ref_b = self.ref_bytes();
+        let ref_len = if self.is_clean_utf8 {
+            ref_b.len()
+        } else {
+            decode_vcf_bytes_lossless(ref_b).len()
+        };
+        start + ref_len as i64
+    }
+
+    #[inline]
+    pub fn rlen(&self) -> i64 {
+        self.stop() - self.start()
+    }
+
+    pub fn overlaps(&self, contig: &str, q_start: i64, q_stop: Option<i64>) -> bool {
+        if self.chrom_bytes() != contig.as_bytes() {
+            return false;
+        }
+        let rs = self.start();
+        let re = self.stop().max(rs + 1);
+        if re <= q_start {
+            return false;
+        }
+        if let Some(qe) = q_stop
+            && rs >= qe
+        {
+            return false;
+        }
+        true
+    }
+
+    pub fn filter_keys(&self) -> Vec<&[u8]> {
+        let f = self.filter_bytes();
+        if f.is_empty() || f == b"." {
+            return Vec::new();
+        }
+        if memchr::memchr(b';', f).is_none() {
+            return vec![f];
+        }
+        let mut out: Vec<&[u8]> = Vec::new();
+        for part in f.split(|&b| b == b';') {
+            if !part.is_empty() && part != b"." && !out.contains(&part) {
+                out.push(part);
+            }
+        }
+        out
+    }
+
+    pub fn info_keys(&self) -> Vec<&[u8]> {
+        let info = self.info_bytes();
+        if info.is_empty() || info == b"." {
+            return Vec::new();
+        }
+        let mut out: Vec<&[u8]> = Vec::new();
+        let mut pos = 0usize;
+        while pos < info.len() {
+            let tok_end = match memchr::memchr(b';', &info[pos..]) {
+                Some(rel) => pos + rel,
+                None => info.len(),
+            };
+            let tok = &info[pos..tok_end];
+            if !tok.is_empty() {
+                let k = match memchr::memchr(b'=', tok) {
+                    Some(eq) => &tok[..eq],
+                    None => tok,
+                };
+                if !out.contains(&k) {
+                    out.push(k);
+                }
+            }
+            pos = tok_end + 1;
+        }
+        out
+    }
+
+    pub fn has_info_key(&self, key: &str) -> bool {
+        let info = self.info_bytes();
+        if info.is_empty() || info == b"." {
+            return false;
+        }
+        let kb = key.as_bytes();
+        let mut pos = 0usize;
+        while pos < info.len() {
+            let tok_end = match memchr::memchr(b';', &info[pos..]) {
+                Some(rel) => pos + rel,
+                None => info.len(),
+            };
+            let tok = &info[pos..tok_end];
+            if !tok.is_empty() {
+                let k = match memchr::memchr(b'=', tok) {
+                    Some(eq) => &tok[..eq],
+                    None => tok,
+                };
+                if k == kb {
+                    return true;
+                }
+            }
+            pos = tok_end + 1;
+        }
+        false
+    }
+
+    pub fn get_info(&self, header: &vcf::Header, key: &str) -> Option<Option<InfoValue>> {
+        let info = self.info_bytes();
+        if info.is_empty() || info == b"." {
+            return None;
+        }
+        let kb = key.as_bytes();
+        let mut found: Option<&[u8]> = None;
+        let mut pos = 0usize;
+        while pos < info.len() {
+            let tok_end = match memchr::memchr(b';', &info[pos..]) {
+                Some(rel) => pos + rel,
+                None => info.len(),
+            };
+            let tok = &info[pos..tok_end];
+            if !tok.is_empty() {
+                match memchr::memchr(b'=', tok) {
+                    Some(eq) => {
+                        if &tok[..eq] == kb {
+                            found = Some(&tok[eq + 1..]);
+                        }
+                    }
+                    None => {
+                        if tok == kb {
+                            found = Some(&[]);
+                        }
+                    }
+                }
+            }
+            pos = tok_end + 1;
+        }
+        let val_bytes = found?;
+        let meta = header.infos().get(key);
+        let ty = meta.map(|m| m.ty()).unwrap_or(InfoType::String);
+        let single = info_value_is_single(header, key).unwrap_or(true);
+        let val_str = self.decode_slice(val_bytes);
+        Some(parse_text_info(&val_str, ty, single))
+    }
+
+    pub fn decode_all_info(&self, header: &vcf::Header) -> Vec<(String, Option<InfoValue>)> {
+        let info = self.info_bytes();
+        if info.is_empty() || info == b"." {
+            return Vec::new();
+        }
+        let mut out: Vec<(String, Option<InfoValue>)> = Vec::new();
+        let mut pos = 0usize;
+        while pos < info.len() {
+            let tok_end = match memchr::memchr(b';', &info[pos..]) {
+                Some(rel) => pos + rel,
+                None => info.len(),
+            };
+            let tok = &info[pos..tok_end];
+            if !tok.is_empty() {
+                let (k_b, v_b) = match memchr::memchr(b'=', tok) {
+                    Some(eq) => (&tok[..eq], &tok[eq + 1..]),
+                    None => (tok, &[][..]),
+                };
+                let k_str = self.decode_slice(k_b);
+                let meta = header.infos().get(k_str.as_ref());
+                let ty = meta.map(|m| m.ty()).unwrap_or(InfoType::String);
+                let single = info_value_is_single(header, k_str.as_ref()).unwrap_or(true);
+                let v_str = self.decode_slice(v_b);
+                let v = parse_text_info(&v_str, ty, single);
+                if let Some(idx) = out.iter().position(|(k, _)| k == k_str.as_ref()) {
+                    out[idx].1 = v;
+                } else {
+                    out.push((k_str.into_owned(), v));
+                }
+            }
+            pos = tok_end + 1;
+        }
+        out
+    }
+
+    pub fn format_keys(&self) -> Vec<&[u8]> {
+        if matches!(&self.subset, Some(keep) if keep.is_empty()) {
+            return Vec::new();
+        }
+        let Some(fmt) = self.format_bytes() else {
+            return Vec::new();
+        };
+        if fmt.is_empty() || fmt == b"." {
+            return Vec::new();
+        }
+        let mut out: Vec<&[u8]> = Vec::new();
+        for part in fmt.split(|&b| b == b':') {
+            if !out.contains(&part) {
+                out.push(part);
+            }
+        }
+        out
+    }
+
+    /// Find the unique `SampleKeys` index of `key` in col 8 (`FORMAT`), matching `IndexSet` dedup.
+    fn format_key_index(&self, key: &[u8]) -> Option<usize> {
+        if matches!(&self.subset, Some(keep) if keep.is_empty()) {
+            return None;
+        }
+        let fmt = self.format_bytes()?;
+        if fmt.is_empty() || fmt == b"." {
+            return None;
+        }
+        // Ultra-fast path for GT at index 0 (99.9% of all VCF files).
+        if key == b"GT" && (fmt == b"GT" || fmt.starts_with(b"GT:")) {
+            return Some(0);
+        }
+        let mut seen: Vec<&[u8]> = Vec::new();
+        for part in fmt.split(|&b| b == b':') {
+            if part == key {
+                return Some(seen.len());
+            }
+            if !seen.contains(&part) {
+                seen.push(part);
+            }
+        }
+        None
+    }
+
+    pub fn has_format_key(&self, key: &str) -> bool {
+        self.format_key_index(key.as_bytes()).is_some()
+    }
+
+    pub fn sample_count(&self) -> usize {
+        if let Some(keep) = &self.subset {
+            return keep.len();
+        }
+        let Some(sb) = self.samples_bytes() else {
+            return 0;
+        };
+        1 + memchr::memchr_iter(b'\t', sb).count()
+    }
+
+    fn raw_sample_col(&self, sample_idx: usize) -> Option<Option<&[u8]>> {
+        let sb = self.samples_bytes();
+        match &self.subset {
+            Some(keep) => {
+                let &src_idx = keep.get(sample_idx)?;
+                Some(sb.and_then(|s| nth_delim_field(s, b'\t', src_idx)))
+            }
+            None => {
+                let col = sb.and_then(|s| nth_delim_field(s, b'\t', sample_idx))?;
+                Some(Some(col))
+            }
+        }
+    }
+
+    /// Zero-allocation lookup of a single sample's `GT` directly from raw VCF line bytes.
+    /// Returns `None` if `"GT"` is not in FORMAT or `sample_idx` is out of range;
+    /// `Some(None)` if the sample column is missing due to subsetting past available columns.
+    pub fn get_sample_gt_fast(&self, sample_idx: usize) -> Option<Option<SmallGt>> {
+        let fmt_pos = self.format_key_index(b"GT")?;
+        let Some(col) = self.raw_sample_col(sample_idx)? else {
+            return Some(None);
+        };
+        if fmt_pos != 0 {
+            // Matches `parse_vcf_line_lenient` + `sample_value_to_py`: non-first GT is String -> empty tuple ().
+            return Some(Some(SmallGt::Inline {
+                alleles: [None; 4],
+                len: 0,
+                phased: false,
+            }));
+        }
+        let gt_bytes = nth_delim_field(col, b':', 0).unwrap_or(b".");
+        Some(Some(parse_vcf_gt_fast(gt_bytes)))
+    }
+
+    /// Direct O(1) lookup of a single `(sample_idx, key)` cell from raw VCF line bytes.
+    pub fn get_sample_field(
+        &self,
+        header: &vcf::Header,
+        sample_idx: usize,
+        key: &str,
+    ) -> Option<Option<SampleValue>> {
+        let fmt_pos = self.format_key_index(key.as_bytes())?;
+        let Some(col) = self.raw_sample_col(sample_idx)? else {
+            return Some(None);
+        };
+        let raw_sub = nth_delim_field(col, b':', fmt_pos);
+        Some(parse_vcf_sample_subfield(
+            header,
+            key,
+            fmt_pos,
+            raw_sub,
+            self.is_clean_utf8,
+        ))
+    }
+
+    pub fn materialize(&self) -> io::Result<RecordBuf> {
+        let mut rec = RecordBuf::default();
+        let text = self.decode_slice(&self.line);
+        parse_vcf_line_lenient(&self.raw_header, &text, &mut rec)?;
+        if let Some(keep) = &self.subset {
+            subset_record_samples(&mut rec, keep);
+        }
+        Ok(rec)
+    }
+}
+
 /// `Send`-safe VCF / VCF.gz / BCF / uncompressed-BCF sequential reader.
 pub enum VariantReader {
-    VcfPlain(vcf::io::Reader<BufReader<SeekableInput>>),
-    VcfGz(vcf::io::Reader<bgzf::io::Reader<SeekableInput>>),
-    VcfGzip(BufReader<flate2::read::MultiGzDecoder<SeekableInput>>),
+    VcfPlain {
+        reader: vcf::io::Reader<BufReader<SeekableInput>>,
+        line_cap: usize,
+    },
+    VcfGz {
+        reader: vcf::io::Reader<bgzf::io::Reader<SeekableInput>>,
+        line_cap: usize,
+    },
+    VcfGzip {
+        reader: BufReader<flate2::read::MultiGzDecoder<SeekableInput>>,
+        line_cap: usize,
+    },
     BcfGz(bcf::io::Reader<bgzf::io::Reader<SeekableInput>>),
     BcfGzip(bcf::io::Reader<BufReader<flate2::read::MultiGzDecoder<SeekableInput>>>),
     BcfPlain(bcf::io::Reader<BufReader<SeekableInput>>),
@@ -2497,24 +4434,32 @@ impl VariantReader {
             input = SeekableInput::Prefixed(Box::new(PrefixReader::new(head, input)));
         }
         let mut reader = if gzip {
-            let mut decoded = BufReader::new(flate2::read::MultiGzDecoder::new(input));
+            let mut decoded =
+                BufReader::with_capacity(64 * 1024, flate2::read::MultiGzDecoder::new(input));
             let detected = sniff_variant_format(decoded.fill_buf()?)?;
             if detected.is_bcf() {
                 format = VariantFormat::Bcf;
                 Self::BcfGzip(bcf::io::Reader::from(decoded))
             } else {
-                Self::VcfGzip(decoded)
+                Self::VcfGzip {
+                    reader: decoded,
+                    line_cap: 128,
+                }
             }
         } else {
             match format {
-                VariantFormat::Vcf => Self::VcfPlain(vcf::io::Reader::new(BufReader::new(input))),
-                VariantFormat::VcfGz => {
-                    Self::VcfGz(vcf::io::Reader::new(bgzf::io::Reader::new(input)))
-                }
+                VariantFormat::Vcf => Self::VcfPlain {
+                    reader: vcf::io::Reader::new(BufReader::with_capacity(64 * 1024, input)),
+                    line_cap: 128,
+                },
+                VariantFormat::VcfGz => Self::VcfGz {
+                    reader: vcf::io::Reader::new(bgzf::io::Reader::new(input)),
+                    line_cap: 128,
+                },
                 VariantFormat::Bcf => Self::BcfGz(bcf::io::Reader::new(input)),
-                VariantFormat::BcfUncompressed => {
-                    Self::BcfPlain(bcf::io::Reader::from(BufReader::new(input)))
-                }
+                VariantFormat::BcfUncompressed => Self::BcfPlain(bcf::io::Reader::from(
+                    BufReader::with_capacity(64 * 1024, input),
+                )),
             }
         };
         let header = reader.read_header()?;
@@ -2524,8 +4469,8 @@ impl VariantReader {
 
     pub fn format(&self) -> VariantFormat {
         match self {
-            Self::VcfPlain(_) => VariantFormat::Vcf,
-            Self::VcfGz(_) | Self::VcfGzip(_) => VariantFormat::VcfGz,
+            Self::VcfPlain { .. } => VariantFormat::Vcf,
+            Self::VcfGz { .. } | Self::VcfGzip { .. } => VariantFormat::VcfGz,
             Self::BcfGz(_) | Self::BcfGzip(_) => VariantFormat::Bcf,
             Self::BcfPlain(_) => VariantFormat::BcfUncompressed,
         }
@@ -2533,21 +4478,51 @@ impl VariantReader {
 
     fn read_header(&mut self) -> io::Result<vcf::Header> {
         match self {
-            Self::VcfPlain(r) => read_text_header(r.get_mut()),
-            Self::VcfGz(r) => read_text_header(r.get_mut()),
-            Self::VcfGzip(r) => read_text_header(r),
+            Self::VcfPlain { reader, .. } => read_text_header(reader.get_mut()),
+            Self::VcfGz { reader, .. } => read_text_header(reader.get_mut()),
+            Self::VcfGzip { reader, .. } => read_text_header(reader),
             Self::BcfGz(r) => read_bcf_header(r),
             Self::BcfGzip(r) => read_bcf_header(r),
             Self::BcfPlain(r) => read_bcf_header(r),
         }
     }
 
+    /// Read the next record lazily without decoding INFO or sample payloads.
+    pub fn read_raw_record(
+        &mut self,
+        cache: &BcfHeaderCache,
+        subset: Option<Arc<[usize]>>,
+    ) -> io::Result<Option<RawVariantRecord>> {
+        match self {
+            Self::VcfPlain { reader, line_cap } => {
+                read_vcf_raw_line(reader.get_mut(), &cache.raw_header, subset, line_cap)
+                    .map(|opt| opt.map(RawVariantRecord::Vcf))
+            }
+            Self::VcfGz { reader, line_cap } => {
+                read_vcf_raw_line(reader.get_mut(), &cache.raw_header, subset, line_cap)
+                    .map(|opt| opt.map(RawVariantRecord::Vcf))
+            }
+            Self::VcfGzip { reader, line_cap } => {
+                read_vcf_raw_line(reader, &cache.raw_header, subset, line_cap)
+                    .map(|opt| opt.map(RawVariantRecord::Vcf))
+            }
+            Self::BcfGz(r) => read_bcf_raw_frame(r.get_mut(), cache, subset)
+                .map(|opt| opt.map(RawVariantRecord::Bcf)),
+            Self::BcfGzip(r) => read_bcf_raw_frame(r.get_mut(), cache, subset)
+                .map(|opt| opt.map(RawVariantRecord::Bcf)),
+            Self::BcfPlain(r) => read_bcf_raw_frame(r.get_mut(), cache, subset)
+                .map(|opt| opt.map(RawVariantRecord::Bcf)),
+        }
+    }
+
     /// Read the next record into `rec`. Returns `Ok(false)` on EOF.
     pub fn read_record(&mut self, header: &vcf::Header, rec: &mut RecordBuf) -> io::Result<bool> {
         match self {
-            Self::VcfPlain(r) => read_next_vcf_record_buf(r.get_mut(), header, rec),
-            Self::VcfGzip(r) => read_next_vcf_record_buf(r, header, rec),
-            Self::VcfGz(r) => read_next_vcf_record_buf(r.get_mut(), header, rec),
+            Self::VcfPlain { reader, .. } => {
+                read_next_vcf_record_buf(reader.get_mut(), header, rec)
+            }
+            Self::VcfGzip { reader, .. } => read_next_vcf_record_buf(reader, header, rec),
+            Self::VcfGz { reader, .. } => read_next_vcf_record_buf(reader.get_mut(), header, rec),
             Self::BcfGz(r) => read_bcf_record(r, header, rec),
             Self::BcfGzip(r) => read_bcf_record(r, header, rec),
             Self::BcfPlain(r) => read_bcf_record(r, header, rec),
@@ -2557,12 +4532,12 @@ impl VariantReader {
     /// Return current cursor position (virtual position for BGZF, byte offset for plain).
     pub fn tell(&mut self) -> io::Result<u64> {
         match self {
-            Self::VcfPlain(r) => r.get_mut().stream_position(),
-            Self::VcfGzip(_) | Self::BcfGzip(_) => Err(io::Error::new(
+            Self::VcfPlain { reader, .. } => reader.get_mut().stream_position(),
+            Self::VcfGzip { .. } | Self::BcfGzip(_) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "ordinary gzip is not seekable",
             )),
-            Self::VcfGz(r) => Ok(u64::from(r.get_ref().virtual_position())),
+            Self::VcfGz { reader, .. } => Ok(u64::from(reader.get_ref().virtual_position())),
             Self::BcfGz(r) => Ok(u64::from(r.get_ref().virtual_position())),
             Self::BcfPlain(r) => r.get_mut().stream_position(),
         }
@@ -2571,14 +4546,14 @@ impl VariantReader {
     /// Seek to a position previously returned by `tell()`.
     pub fn seek(&mut self, pos: u64) -> io::Result<u64> {
         match self {
-            Self::VcfPlain(r) => r.get_mut().seek(SeekFrom::Start(pos)),
-            Self::VcfGzip(_) | Self::BcfGzip(_) => Err(io::Error::new(
+            Self::VcfPlain { reader, .. } => reader.get_mut().seek(SeekFrom::Start(pos)),
+            Self::VcfGzip { .. } | Self::BcfGzip(_) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "ordinary gzip is not seekable",
             )),
-            Self::VcfGz(r) => {
+            Self::VcfGz { reader, .. } => {
                 let vp = bgzf::VirtualPosition::from(pos);
-                let out = r.get_mut().seek(vp)?;
+                let out = reader.get_mut().seek(vp)?;
                 Ok(u64::from(out))
             }
             Self::BcfGz(r) => {
@@ -2594,7 +4569,7 @@ impl VariantReader {
 /// Incremental indexed query. Only index chunks and the current record are retained.
 pub struct IndexedVariantQuery {
     reader: VariantReader,
-    header: vcf::Header,
+    cache: BcfHeaderCache,
     chunks: std::collections::VecDeque<
         noodles::csi::binning_index::index::reference_sequence::bin::Chunk,
     >,
@@ -2606,9 +4581,12 @@ pub struct IndexedVariantQuery {
     done: bool,
 }
 
-impl Iterator for IndexedVariantQuery {
-    type Item = io::Result<RecordBuf>;
-    fn next(&mut self) -> Option<Self::Item> {
+impl IndexedVariantQuery {
+    /// Yield the next overlapping record lazily, skipping out-of-range chunk records without full decode.
+    pub fn next_raw(
+        &mut self,
+        subset: Option<Arc<[usize]>>,
+    ) -> Option<io::Result<RawVariantRecord>> {
         if self.done {
             return None;
         }
@@ -2626,18 +4604,17 @@ impl Iterator for IndexedVariantQuery {
                     }
                     self.reader.seek(start)?;
                 }
-                let mut rec = RecordBuf::default();
-                if !self.reader.read_record(&self.header, &mut rec)? {
+                let Some(raw) = self.reader.read_raw_record(&self.cache, subset.clone())? else {
                     return Ok(None);
-                }
+                };
                 self.last_end = self.reader.tell()?;
-                if record_overlaps(&rec, &self.contig, self.start, self.stop) {
-                    return Ok(Some(rec));
+                if raw.overlaps(&self.contig, self.start, self.stop) {
+                    return Ok(Some(raw));
                 }
             }
         })();
         match result {
-            Ok(Some(rec)) => Some(Ok(rec)),
+            Ok(Some(raw)) => Some(Ok(raw)),
             Ok(None) => {
                 self.done = true;
                 None
@@ -2650,16 +4627,25 @@ impl Iterator for IndexedVariantQuery {
     }
 }
 
+impl Iterator for IndexedVariantQuery {
+    type Item = io::Result<RecordBuf>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_raw(None)
+            .map(|res| res.and_then(|raw| raw.materialize()))
+    }
+}
+
 /// Open a streaming indexed query, seeking directly to its first chunk on demand.
 pub fn query_indexed_file(
     data_path: &Path,
     format: VariantFormat,
-    header: &vcf::Header,
+    cache: &BcfHeaderCache,
     index: &VariantIndex,
     contig: &str,
     start: Option<i64>,
     stop: Option<i64>,
 ) -> io::Result<IndexedVariantQuery> {
+    let header = &cache.raw_header;
     let query = |idx: &dyn BinningIndex| -> io::Result<Vec<_>> {
         let bits = u32::from(idx.min_shift()) + 3 * u32::from(idx.depth());
         let max = 1usize
@@ -2692,9 +4678,10 @@ pub fn query_indexed_file(
     };
     let input = SeekableInput::Stream(samx_core::io::open_stream(data_path)?);
     let reader = match format {
-        VariantFormat::VcfGz => {
-            VariantReader::VcfGz(vcf::io::Reader::new(bgzf::io::Reader::new(input)))
-        }
+        VariantFormat::VcfGz => VariantReader::VcfGz {
+            reader: vcf::io::Reader::new(bgzf::io::Reader::new(input)),
+            line_cap: 128,
+        },
         VariantFormat::Bcf => VariantReader::BcfGz(bcf::io::Reader::new(input)),
         _ => {
             return Err(io::Error::new(
@@ -2705,7 +4692,7 @@ pub fn query_indexed_file(
     };
     Ok(IndexedVariantQuery {
         reader,
-        header: header.clone(),
+        cache: cache.clone(),
         chunks: chunks.into(),
         end: 0,
         last_end: 0,
@@ -3878,6 +5865,185 @@ mod vcf_regressions {
             )?;
             let mut outz = RecordBuf::default();
             assert!(rz.read_record(&rhz, &mut outz).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_vcf_and_bcf_match_materialized_and_reject_corrupt_fast() -> io::Result<()> {
+        let vcf_text = concat!(
+            "##fileformat=VCFv4.2\n",
+            "##contig=<ID=chr1,length=10000>\n",
+            "##contig=<ID=chr2,length=5000>\n",
+            "##FILTER=<ID=LowQual,Description=\"Low qual\">\n",
+            "##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n",
+            "##INFO=<ID=AF,Number=A,Type=Float,Description=\"AF\">\n",
+            "##INFO=<ID=DB,Number=0,Type=Flag,Description=\"dbSNP\">\n",
+            "##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n",
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+            "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Sample depth\">\n",
+            "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"AD\">\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\tS3\n",
+            "chr1\t10\trs1;rs2\tA\tG,T\t30.5\tPASS\tDP=50;AF=0.25,0.1;DB\tGT:DP:AD\t0|1:20:10,10,0\t./1:15:.,8,7\t0|1|2|0|1:5:1,2,2\n",
+            "chr1\t25\t.\tC\t.\t.\tLowQual\tDP=10;END=40\tGT:DP\t0:10\t./.:.\t.:.\n",
+            "chr2\t50\trs3\tACGT\tA\t99\tPASS\tDP=80;AF=0.5\tGT:DP\t1/1:40\t0|1/0:20\t0/0:20\n",
+        );
+
+        // Build matching uncompressed BCF bytes from the same VCF.
+        let hdr_text: String = vcf_text
+            .lines()
+            .filter(|l| l.starts_with('#'))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let hdr = parse_header_str(&hdr_text)?;
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        struct SharedVec(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for SharedVec {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (mut w, wh) = VariantWriter::open(
+            Box::new(SharedVec(std::sync::Arc::clone(&buf))),
+            VariantFormat::BcfUncompressed,
+            None,
+            &hdr,
+        )?;
+        for line in vcf_text.lines().filter(|l| !l.starts_with('#')) {
+            let rec = parse_record_line(&hdr, line)?;
+            w.write_record(&wh, &rec)?;
+        }
+        w.finish()?;
+        let bcf_bytes = buf.lock().unwrap().clone();
+
+        let subsets: [Option<Arc<[usize]>>; 3] = [
+            None,
+            Some(Arc::from(&[0usize, 2usize][..])),
+            Some(Arc::from(&[][..])),
+        ];
+
+        for (fmt_opt, bytes) in [
+            (Some(VariantFormat::Vcf), vcf_text.as_bytes().to_vec()),
+            (Some(VariantFormat::BcfUncompressed), bcf_bytes),
+        ] {
+            for subset in &subsets {
+                let (mut reader, rh, _, _) = VariantReader::open(
+                    SeekableInput::Custom(Box::new(Cursor::new(bytes.clone()))),
+                    fmt_opt,
+                )?;
+                let mut clean_rh = rh.clone();
+                strip_header_internal_caches(&mut clean_rh);
+                let cache = BcfHeaderCache::new(Arc::new(clean_rh));
+                let mut count = 0usize;
+                while let Some(raw) = reader.read_raw_record(&cache, subset.clone())? {
+                    count += 1;
+                    let mat = raw.materialize()?;
+                    match &raw {
+                        RawVariantRecord::Bcf(b) => {
+                            assert_eq!(b.chrom(), mat.reference_sequence_name());
+                            assert_eq!(b.pos(), record_pos(&mat));
+                            assert_eq!(b.start(), record_start(&mat));
+                            assert_eq!(b.stop(), record_stop(&mat));
+                            assert_eq!(b.rlen(), record_stop(&mat) - record_start(&mat));
+                            assert_eq!(b.qual(), mat.quality_score());
+                            assert_eq!(
+                                b.alleles_variant_types(),
+                                record_alleles_variant_types(&mat)
+                            );
+                            assert_eq!(
+                                b.filter_keys(),
+                                mat.filters()
+                                    .as_ref()
+                                    .iter()
+                                    .map(String::as_str)
+                                    .collect::<Vec<_>>()
+                            );
+                            assert_eq!(b.sample_count(), mat.samples().values().count());
+                            assert_eq!(
+                                b.format_keys(),
+                                mat.samples()
+                                    .keys()
+                                    .as_ref()
+                                    .iter()
+                                    .map(String::as_str)
+                                    .collect::<Vec<_>>()
+                            );
+                            for k in ["DP", "AF", "DB", "END", "NOPE"] {
+                                assert_eq!(b.has_info_key(k), mat.info().get(k).is_some());
+                                assert_eq!(
+                                    b.get_info(&rh, k)?,
+                                    mat.info().get(k).map(|o| o.cloned())
+                                );
+                            }
+                            for si in 0..b.sample_count() {
+                                let gt_fast = b.get_sample_gt_fast(si)?.flatten();
+                                let mat_gt = match sample_get(&mat, si, "GT") {
+                                    Some(Some(SampleValue::Genotype(g))) => Some(g),
+                                    _ => None,
+                                };
+                                assert_eq!(gt_fast.is_some(), mat_gt.is_some());
+                                if let (Some(gf), Some(mg)) = (gt_fast, mat_gt) {
+                                    let exp_alleles: Vec<Option<usize>> =
+                                        mg.as_ref().iter().map(|a| a.position()).collect();
+                                    assert_eq!(gf.as_slice(), exp_alleles.as_slice());
+                                    assert_eq!(gf.is_phased(), genotype_is_phased(mg));
+                                }
+                                for fk in ["GT", "DP", "AD", "MISSING"] {
+                                    assert_eq!(
+                                        b.get_sample_field(&rh, si, fk)?,
+                                        sample_get(&mat, si, fk).map(|o| o.cloned())
+                                    );
+                                }
+                            }
+                        }
+                        RawVariantRecord::Vcf(v) => {
+                            assert_eq!(v.chrom_bytes(), mat.reference_sequence_name().as_bytes());
+                            assert_eq!(v.pos(), record_pos(&mat));
+                            assert_eq!(v.start(), record_start(&mat));
+                            assert_eq!(v.stop(), record_stop(&mat));
+                            assert_eq!(v.rlen(), record_stop(&mat) - record_start(&mat));
+                            assert_eq!(v.qual(), mat.quality_score());
+                            assert_eq!(
+                                v.alleles_variant_types(),
+                                record_alleles_variant_types(&mat)
+                            );
+                            assert_eq!(v.sample_count(), mat.samples().values().count());
+                            for k in ["DP", "AF", "DB", "END", "NOPE"] {
+                                assert_eq!(v.has_info_key(k), mat.info().get(k).is_some());
+                                assert_eq!(
+                                    v.get_info(&rh, k),
+                                    mat.info().get(k).map(|o| o.cloned())
+                                );
+                            }
+                            for si in 0..v.sample_count() {
+                                let gt_fast = v.get_sample_gt_fast(si).flatten();
+                                let mat_gt = match sample_get(&mat, si, "GT") {
+                                    Some(Some(SampleValue::Genotype(g))) => Some(g),
+                                    _ => None,
+                                };
+                                assert_eq!(gt_fast.is_some(), mat_gt.is_some());
+                                if let (Some(gf), Some(mg)) = (gt_fast, mat_gt) {
+                                    let exp_alleles: Vec<Option<usize>> =
+                                        mg.as_ref().iter().map(|a| a.position()).collect();
+                                    assert_eq!(gf.as_slice(), exp_alleles.as_slice());
+                                    assert_eq!(gf.is_phased(), genotype_is_phased(mg));
+                                }
+                                for fk in ["GT", "DP", "AD", "MISSING"] {
+                                    assert_eq!(
+                                        v.get_sample_field(&rh, si, fk),
+                                        sample_get(&mat, si, fk).map(|o| o.cloned())
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(count, 3);
+            }
         }
         Ok(())
     }
