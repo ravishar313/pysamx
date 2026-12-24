@@ -2783,14 +2783,14 @@ impl PyVariantRecordInfo {
                 .map(|(k, v)| info_value_to_py(py, &h, k, v.as_ref()))
                 .collect(),
             RecordStorage::RawBcf(raw) => raw
-                .decode_all_info(&h)
+                .decode_all_info(&raw.cache.raw_header)
                 .map_err(io_err)?
                 .into_iter()
                 .filter(|(k, _)| k.as_str() != "END")
                 .map(|(k, v)| info_value_to_py(py, &h, &k, v.as_ref()))
                 .collect(),
             RecordStorage::RawVcf(raw) => raw
-                .decode_all_info(&h)
+                .decode_all_info(&raw.raw_header)
                 .into_iter()
                 .filter(|(k, _)| k.as_str() != "END")
                 .map(|(k, v)| info_value_to_py(py, &h, &k, v.as_ref()))
@@ -2810,7 +2810,7 @@ impl PyVariantRecordInfo {
                 .map(|(k, v)| Ok((k.clone(), info_value_to_py(py, &h, k, v.as_ref())?)))
                 .collect(),
             RecordStorage::RawBcf(raw) => raw
-                .decode_all_info(&h)
+                .decode_all_info(&raw.cache.raw_header)
                 .map_err(io_err)?
                 .into_iter()
                 .filter(|(k, _)| k.as_str() != "END")
@@ -2820,7 +2820,7 @@ impl PyVariantRecordInfo {
                 })
                 .collect(),
             RecordStorage::RawVcf(raw) => raw
-                .decode_all_info(&h)
+                .decode_all_info(&raw.raw_header)
                 .into_iter()
                 .filter(|(k, _)| k.as_str() != "END")
                 .map(|(k, v)| {
@@ -2851,14 +2851,16 @@ impl PyVariantRecordInfo {
                 }
                 None => Ok(default.unwrap_or_else(|| py.None())),
             },
-            RecordStorage::RawBcf(raw) => match raw.get_info(&h, key).map_err(io_err)? {
-                Some(v) => info_value_to_py(py, &h, key, v.as_ref()),
-                None if meta.ty() == InfoType::Flag => {
-                    Ok(false.into_pyobject(py)?.to_owned().into_any().unbind())
+            RecordStorage::RawBcf(raw) => {
+                match raw.get_info(&raw.cache.raw_header, key).map_err(io_err)? {
+                    Some(v) => info_value_to_py(py, &h, key, v.as_ref()),
+                    None if meta.ty() == InfoType::Flag => {
+                        Ok(false.into_pyobject(py)?.to_owned().into_any().unbind())
+                    }
+                    None => Ok(default.unwrap_or_else(|| py.None())),
                 }
-                None => Ok(default.unwrap_or_else(|| py.None())),
-            },
-            RecordStorage::RawVcf(raw) => match raw.get_info(&h, key) {
+            }
+            RecordStorage::RawVcf(raw) => match raw.get_info(&raw.raw_header, key) {
                 Some(v) => info_value_to_py(py, &h, key, v.as_ref()),
                 None if meta.ty() == InfoType::Flag => {
                     Ok(false.into_pyobject(py)?.to_owned().into_any().unbind())
@@ -2887,14 +2889,16 @@ impl PyVariantRecordInfo {
                 }
                 None => Err(PyKeyError::new_err(format!("Invalid INFO field: {key}"))),
             },
-            RecordStorage::RawBcf(raw) => match raw.get_info(&h, key).map_err(io_err)? {
-                Some(v) => info_value_to_py(py, &h, key, v.as_ref()),
-                None if meta.ty() == InfoType::Flag => {
-                    Ok(false.into_pyobject(py)?.to_owned().into_any().unbind())
+            RecordStorage::RawBcf(raw) => {
+                match raw.get_info(&raw.cache.raw_header, key).map_err(io_err)? {
+                    Some(v) => info_value_to_py(py, &h, key, v.as_ref()),
+                    None if meta.ty() == InfoType::Flag => {
+                        Ok(false.into_pyobject(py)?.to_owned().into_any().unbind())
+                    }
+                    None => Err(PyKeyError::new_err(format!("Invalid INFO field: {key}"))),
                 }
-                None => Err(PyKeyError::new_err(format!("Invalid INFO field: {key}"))),
-            },
-            RecordStorage::RawVcf(raw) => match raw.get_info(&h, key) {
+            }
+            RecordStorage::RawVcf(raw) => match raw.get_info(&raw.raw_header, key) {
                 Some(v) => info_value_to_py(py, &h, key, v.as_ref()),
                 None if meta.ty() == InfoType::Flag => {
                     Ok(false.into_pyobject(py)?.to_owned().into_any().unbind())
@@ -3254,12 +3258,12 @@ impl PyVariantRecordSample {
                 if self.sample_idx >= raw.sample_count() {
                     return Ok(Vec::new());
                 }
-                let n_alleles = raw.n_allele();
+                let n_alleles = raw.n_allele().max(1);
                 raw.format_keys()
                     .into_iter()
                     .map(|k| {
                         let v = raw
-                            .get_sample_field(&h, self.sample_idx, k)
+                            .get_sample_field(&raw.cache.raw_header, self.sample_idx, k)
                             .map_err(io_err)?
                             .flatten();
                         sample_value_to_py(py, &h, k, v.as_ref(), n_alleles)
@@ -3276,7 +3280,7 @@ impl PyVariantRecordSample {
                     .map(|kb| {
                         let k = decode_vcf_bytes_lossless(kb);
                         let v = raw
-                            .get_sample_field(&h, self.sample_idx, k.as_ref())
+                            .get_sample_field(&raw.raw_header, self.sample_idx, k.as_ref())
                             .flatten();
                         sample_value_to_py(py, &h, k.as_ref(), v.as_ref(), n_alleles)
                     })
@@ -3318,12 +3322,12 @@ impl PyVariantRecordSample {
                 if self.sample_idx >= raw.sample_count() {
                     return Ok(Vec::new());
                 }
-                let n_alleles = raw.n_allele();
+                let n_alleles = raw.n_allele().max(1);
                 raw.format_keys()
                     .into_iter()
                     .map(|k| {
                         let v = raw
-                            .get_sample_field(&h, self.sample_idx, k)
+                            .get_sample_field(&raw.cache.raw_header, self.sample_idx, k)
                             .map_err(io_err)?
                             .flatten();
                         Ok((
@@ -3342,7 +3346,9 @@ impl PyVariantRecordSample {
                     .into_iter()
                     .map(|kb| {
                         let k = decode_vcf_bytes_lossless(kb).into_owned();
-                        let v = raw.get_sample_field(&h, self.sample_idx, &k).flatten();
+                        let v = raw
+                            .get_sample_field(&raw.raw_header, self.sample_idx, &k)
+                            .flatten();
                         let pv = sample_value_to_py(py, &h, &k, v.as_ref(), n_alleles)?;
                         Ok((k, pv))
                     })
@@ -3398,19 +3404,20 @@ impl PyVariantRecordSample {
                 }
             }
             RecordStorage::RawBcf(raw) => {
+                let n_alleles = raw.n_allele().max(1);
                 if key == "GT" {
                     return match raw.get_sample_gt_fast(self.sample_idx).map_err(io_err)? {
-                        Some(Some(gt)) => small_gt_to_py(py, &gt, raw.n_allele()),
+                        Some(Some(gt)) => small_gt_to_py(py, &gt, n_alleles),
                         Some(None) => Ok(py.None()),
                         None => Ok(default.unwrap_or_else(|| py.None())),
                     };
                 }
                 let h = lock_py(&guard.header, py);
                 match raw
-                    .get_sample_field(&h, self.sample_idx, key)
+                    .get_sample_field(&raw.cache.raw_header, self.sample_idx, key)
                     .map_err(io_err)?
                 {
-                    Some(v) => sample_value_to_py(py, &h, key, v.as_ref(), raw.n_allele()),
+                    Some(v) => sample_value_to_py(py, &h, key, v.as_ref(), n_alleles),
                     None => Ok(default.unwrap_or_else(|| py.None())),
                 }
             }
@@ -3423,7 +3430,7 @@ impl PyVariantRecordSample {
                     };
                 }
                 let h = lock_py(&guard.header, py);
-                match raw.get_sample_field(&h, self.sample_idx, key) {
+                match raw.get_sample_field(&raw.raw_header, self.sample_idx, key) {
                     Some(v) => sample_value_to_py(py, &h, key, v.as_ref(), raw.n_alleles()),
                     None => Ok(default.unwrap_or_else(|| py.None())),
                 }
@@ -3628,9 +3635,10 @@ impl PyVariantRecordSample {
                 }
             }
             RecordStorage::RawBcf(raw) => {
+                let n_alleles = raw.n_allele().max(1);
                 if key == "GT" {
                     return match raw.get_sample_gt_fast(self.sample_idx).map_err(io_err)? {
-                        Some(Some(gt)) => small_gt_to_py(py, &gt, raw.n_allele()),
+                        Some(Some(gt)) => small_gt_to_py(py, &gt, n_alleles),
                         Some(None) => Ok(py.None()),
                         None => Err(PyKeyError::new_err(format!(
                             "FORMAT field {key:?} not found"
@@ -3639,10 +3647,10 @@ impl PyVariantRecordSample {
                 }
                 let h = lock_py(&guard.header, py);
                 match raw
-                    .get_sample_field(&h, self.sample_idx, key)
+                    .get_sample_field(&raw.cache.raw_header, self.sample_idx, key)
                     .map_err(io_err)?
                 {
-                    Some(v) => sample_value_to_py(py, &h, key, v.as_ref(), raw.n_allele()),
+                    Some(v) => sample_value_to_py(py, &h, key, v.as_ref(), n_alleles),
                     None => Err(PyKeyError::new_err(format!(
                         "FORMAT field {key:?} not found"
                     ))),
@@ -3659,7 +3667,7 @@ impl PyVariantRecordSample {
                     };
                 }
                 let h = lock_py(&guard.header, py);
-                match raw.get_sample_field(&h, self.sample_idx, key) {
+                match raw.get_sample_field(&raw.raw_header, self.sample_idx, key) {
                     Some(v) => sample_value_to_py(py, &h, key, v.as_ref(), raw.n_alleles()),
                     None => Err(PyKeyError::new_err(format!(
                         "FORMAT field {key:?} not found"

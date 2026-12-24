@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "pysamx"
-version = "0.1.0"
+version = "0.1.1"
 description = "Fast, memory-safe Rust/PyO3 replacement for pysam built on samx-core"
 readme = "README.md"
 requires-python = ">=3.9"

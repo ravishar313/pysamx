@@ -386,8 +386,55 @@ fn catch_index<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
 // Header helpers
 // ---------------------------------------------------------------------------
 
+/// Maximum explicit `IDX=` accepted on VCF/BCF header records.
+///
+/// `noodles::vcf::header::StringMap` stores entries in a dense `Vec<Option<String>>`
+/// indexed by `IDX`, so an unvalidated `IDX=2_000_000_000` allocates ~48 GiB per map.
+/// Capping at 1,048,576 matches our ~1M header-line budget (<=24 MiB worst case per map).
+const MAX_HEADER_IDX: usize = 1_048_576;
+
+fn validate_header_idx(idx: Option<usize>) -> io::Result<()> {
+    if let Some(i) = idx
+        && i >= MAX_HEADER_IDX
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("VCF/BCF header IDX={i} exceeds safety limit ({MAX_HEADER_IDX})"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_entry_idx(entry: &vcf::header::parser::Entry<'_>) -> io::Result<()> {
+    let idx = match entry {
+        vcf::header::parser::Entry::Contig(_, m) => m.idx(),
+        vcf::header::parser::Entry::Filter(_, m) => m.idx(),
+        vcf::header::parser::Entry::Format(_, m) => m.idx(),
+        vcf::header::parser::Entry::Info(_, m) => m.idx(),
+        _ => None,
+    };
+    validate_header_idx(idx)
+}
+
+fn validate_header_indices(header: &vcf::Header) -> io::Result<()> {
+    for m in header.contigs().values() {
+        validate_header_idx(m.idx())?;
+    }
+    for m in header.filters().values() {
+        validate_header_idx(m.idx())?;
+    }
+    for m in header.infos().values() {
+        validate_header_idx(m.idx())?;
+    }
+    for m in header.formats().values() {
+        validate_header_idx(m.idx())?;
+    }
+    Ok(())
+}
+
 /// Ensure `header.string_maps` is synchronized with contigs, INFO, FILTER, and FORMAT maps.
 pub fn sync_string_maps(header: &mut vcf::Header) -> io::Result<()> {
+    validate_header_indices(header)?;
     let maps = StringMaps::try_from(&*header)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     *header.string_maps_mut() = maps;
@@ -435,6 +482,7 @@ pub fn parse_header_str(text: &str) -> io::Result<vcf::Header> {
         }
         match parser.parse_partial(l.as_bytes()) {
             Ok(entry) => {
+                validate_entry_idx(&entry)?;
                 let _ = string_maps.insert_entry(&entry);
                 if l.starts_with("##") {
                     order_buf.push_str(l);
@@ -3133,6 +3181,7 @@ fn decode_bcf_raw_to_record_buf(raw: &RawBcfRecord, rec: &mut RecordBuf) -> io::
     if !raw_ids.is_empty() {
         *rec.ids_mut() = raw_ids
             .split(|&b| b == b';')
+            .filter(|part| !part.is_empty())
             .map(|part| decode_vcf_bytes_lossless(part).into_owned())
             .collect();
     }
@@ -6046,5 +6095,26 @@ mod vcf_regressions {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn huge_header_idx_rejected_without_allocating() {
+        for line in [
+            "##contig=<ID=chrX,length=100,IDX=2000000000>\n",
+            "##INFO=<ID=SP,Number=1,Type=Integer,Description=\"d\",IDX=2000000000>\n",
+            "##FORMAT=<ID=SP,Number=1,Type=Integer,Description=\"d\",IDX=2000000000>\n",
+            "##FILTER=<ID=SP,Description=\"d\",IDX=2000000000>\n",
+            "##contig=<ID=chrY,length=100,IDX=18446744073709551615>\n",
+        ] {
+            let hdr = format!(
+                "##fileformat=VCFv4.2\n{line}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+            );
+            let err = parse_header_str(&hdr).expect_err("expected huge IDX rejection");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                err.to_string().contains("exceeds safety limit"),
+                "unexpected error for {line}: {err}"
+            );
+        }
     }
 }

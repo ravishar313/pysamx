@@ -11,7 +11,7 @@ import pysamx
 
 
 def test_version_and_constants() -> None:
-    assert pysamx.__version__ == "0.1.0"
+    assert pysamx.__version__ == "0.1.1"
     assert pysamx.__samtools_version__ == "1.25"
     assert pysamx.__htslib_version__ == "1.25"
     assert pysamx.CMATCH == 0
@@ -67,9 +67,9 @@ def test_shim_version_and_module_restoration() -> None:
     try:
         pysamx.install_as_pysam(compat_version=True)
         assert sys.modules["pysam"].__version__ == "0.24.1"
-        assert pysamx.__version__ == "0.1.0"
+        assert pysamx.__version__ == "0.1.1"
         pysamx.install_as_pysam()
-        assert sys.modules["pysam"].__version__ == "0.1.0"
+        assert sys.modules["pysam"].__version__ == "0.1.1"
         pysamx.uninstall_as_pysam()
         assert all(sys.modules[name] is value for name, value in sentinels.items())
     finally:

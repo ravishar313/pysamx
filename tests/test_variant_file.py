@@ -647,3 +647,19 @@ def test_lazy_record_read_mutate_undeclared_and_concurrent(tmp_path: Path):
             assert list(rec.format.keys()) == []
             assert rec.info["DP"] == 50
             assert "\tGT" not in str(rec)
+
+
+def test_huge_header_idx_rejected_fast(tmp_path: Path) -> None:
+    for name, line in [
+        ("contig", "##contig=<ID=chrX,length=100,IDX=2000000000>\n"),
+        ("info", '##INFO=<ID=SP,Number=1,Type=Integer,Description="d",IDX=2000000000>\n'),
+        ("format", '##FORMAT=<ID=SP,Number=1,Type=Integer,Description="d",IDX=2000000000>\n'),
+        ("filter", '##FILTER=<ID=SP,Description="d",IDX=2000000000>\n'),
+    ]:
+        p = tmp_path / f"huge_idx_{name}.vcf"
+        p.write_text(
+            f"##fileformat=VCFv4.2\n{line}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="exceeds safety limit"):
+            VariantFile(p, "r")
