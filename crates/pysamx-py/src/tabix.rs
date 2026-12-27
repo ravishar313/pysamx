@@ -46,8 +46,7 @@ fn closed_err() -> PyErr {
 }
 
 fn decode_bytes(bytes: &[u8], encoding: &str, py: Python<'_>) -> PyResult<String> {
-    let enc_lower = encoding.to_ascii_lowercase();
-    if enc_lower == "utf-8" || enc_lower == "utf8" {
+    if encoding.eq_ignore_ascii_case("utf-8") || encoding.eq_ignore_ascii_case("utf8") {
         if let Ok(s) = std::str::from_utf8(bytes) {
             return Ok(s.to_owned());
         }
@@ -55,13 +54,33 @@ fn decode_bytes(bytes: &[u8], encoding: &str, py: Python<'_>) -> PyResult<String
             .call_method1("decode", (encoding,))?
             .extract::<String>();
     }
-    if enc_lower == "ascii" && bytes.is_ascii() {
+    if encoding.eq_ignore_ascii_case("ascii") && bytes.is_ascii() {
         // SAFETY: validated ASCII is valid UTF-8.
         return Ok(unsafe { std::str::from_utf8_unchecked(bytes) }.to_owned());
     }
     PyBytes::new(py, bytes)
         .call_method1("decode", (encoding,))?
         .extract::<String>()
+}
+
+fn decode_bytes_pystr<'py>(
+    bytes: &[u8],
+    encoding: &str,
+    py: Python<'py>,
+) -> PyResult<Bound<'py, PyString>> {
+    if encoding.eq_ignore_ascii_case("ascii") && bytes.is_ascii() {
+        // SAFETY: validated ASCII is valid UTF-8.
+        let s = unsafe { std::str::from_utf8_unchecked(bytes) };
+        return Ok(PyString::new(py, s));
+    }
+    if (encoding.eq_ignore_ascii_case("utf-8") || encoding.eq_ignore_ascii_case("utf8"))
+        && let Ok(s) = std::str::from_utf8(bytes)
+    {
+        return Ok(PyString::new(py, s));
+    }
+    Ok(PyBytes::new(py, bytes)
+        .call_method1("decode", (encoding,))?
+        .cast_into::<PyString>()?)
 }
 
 fn encode_value(obj: &Bound<'_, PyAny>, encoding: &str) -> PyResult<Option<Vec<u8>>> {
@@ -1996,10 +2015,7 @@ fn wrap_raw_row(
     kind: ParserKind,
 ) -> PyResult<Py<PyAny>> {
     match kind {
-        ParserKind::Raw => Ok(decode_bytes(raw, encoding, py)?
-            .into_pyobject(py)?
-            .into_any()
-            .unbind()),
+        ParserKind::Raw => Ok(decode_bytes_pystr(raw, encoding, py)?.into_any().unbind()),
         ParserKind::Tuple => Ok(Py::new(py, PyTupleProxy::from_raw(raw, encoding))?.into_any()),
         ParserKind::Bed => Ok(Py::new(py, PyBedProxy::from_raw(raw, encoding)?)?.into_any()),
         ParserKind::Gtf => Ok(Py::new(py, PyGTFProxy::from_raw(raw, encoding)?)?.into_any()),
@@ -2039,6 +2055,29 @@ impl PyTabixIterator {
         let Some(it) = guard.as_mut() else {
             return Ok(None);
         };
+        if self.parser == ParserKind::Raw {
+            // Fast path: zero-copy slice from cached BGZF block straight to PyString.
+            // Safe under free-threaded 3.14t: PyTabixIterator holds no Py<T> references
+            // so GC never acquires `self.iter`, and ASCII/UTF-8 PyString::new cannot run Python.
+            let Some(raw) = it.next_line_ref().map_err(io_err)? else {
+                return Ok(None);
+            };
+            if self.encoding.eq_ignore_ascii_case("ascii") && raw.is_ascii() {
+                // SAFETY: validated ASCII is valid UTF-8.
+                let s = unsafe { std::str::from_utf8_unchecked(raw) };
+                return Ok(Some(PyString::new(py, s).into_any().unbind()));
+            }
+            if (self.encoding.eq_ignore_ascii_case("utf-8")
+                || self.encoding.eq_ignore_ascii_case("utf8"))
+                && let Ok(s) = std::str::from_utf8(raw)
+            {
+                return Ok(Some(PyString::new(py, s).into_any().unbind()));
+            }
+            let owned = raw.to_vec();
+            drop(guard);
+            return decode_bytes_pystr(&owned, &self.encoding, py)
+                .map(|s| Some(s.into_any().unbind()));
+        }
         let next = it.next_line().map_err(io_err)?;
         drop(guard);
         let Some(raw) = next else {

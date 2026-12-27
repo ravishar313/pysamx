@@ -1,11 +1,11 @@
 //! Tabix (`.tbi` / `.csi`) indexed tabular readers, index builders, and row parsers.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Cursor, Read};
+use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once};
 
 use noodles::bcf;
 use noodles::bgzf;
@@ -27,6 +27,506 @@ const DEFAULT_MIN_SHIFT: i32 = 14;
 const DEFAULT_DEPTH: i32 = 5;
 const MAX_DEPTH: i32 = 9;
 const BGZF_HEADER_LEN: usize = 18;
+const BGZF_MAX_BLOCK_SIZE: usize = 65_536;
+const BGZF_CACHE_BLOCKS: usize = 64;
+
+/// RAII wrapper around `libdeflate_decompressor` guarded by `Mutex` inside `BgzfBlockCache`.
+struct LibdeflateDecompressor(*mut libdeflate_sys::libdeflate_decompressor);
+
+// SAFETY: libdeflate_decompressor holds only independent scratch memory with no thread affinity;
+// all access is serialized through the enclosing Mutex.
+unsafe impl Send for LibdeflateDecompressor {}
+
+impl LibdeflateDecompressor {
+    fn new() -> io::Result<Self> {
+        // SAFETY: plain allocator call; null return is checked immediately.
+        let ptr = unsafe { libdeflate_sys::libdeflate_alloc_decompressor() };
+        if ptr.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "libdeflate_alloc_decompressor failed",
+            ));
+        }
+        Ok(Self(ptr))
+    }
+
+    fn deflate_decompress(&mut self, input: &[u8], out: &mut [u8]) -> io::Result<usize> {
+        let mut actual = 0usize;
+        // SAFETY: `input` and `out` are valid live slices; libdeflate writes at most `out.len()`
+        // bytes and stores the actual uncompressed size in `actual`.
+        let rc = unsafe {
+            libdeflate_sys::libdeflate_deflate_decompress(
+                self.0,
+                input.as_ptr().cast(),
+                input.len(),
+                out.as_mut_ptr().cast(),
+                out.len(),
+                &mut actual,
+            )
+        };
+        if rc == libdeflate_sys::libdeflate_result_LIBDEFLATE_SUCCESS {
+            Ok(actual)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("corrupt BGZF deflate stream (libdeflate error {rc})"),
+            ))
+        }
+    }
+}
+
+impl Drop for LibdeflateDecompressor {
+    fn drop(&mut self) {
+        // SAFETY: pointer was allocated by `libdeflate_alloc_decompressor` and never freed.
+        unsafe { libdeflate_sys::libdeflate_free_decompressor(self.0) };
+    }
+}
+
+struct CachedBgzfBlock {
+    cpos: u64,
+    next_cpos: u64,
+    data: Arc<[u8]>,
+}
+
+struct BgzfCacheState {
+    file: File,
+    file_pos: u64,
+    decompressor: LibdeflateDecompressor,
+    raw_buf: Vec<u8>,
+    blocks: VecDeque<Arc<CachedBgzfBlock>>,
+}
+
+/// Bounded LRU cache of decompressed BGZF blocks shared across `TabixFile.fetch()` calls.
+struct BgzfBlockCache {
+    state: Mutex<BgzfCacheState>,
+}
+
+impl BgzfBlockCache {
+    fn new(file: File) -> io::Result<Self> {
+        Ok(Self {
+            state: Mutex::new(BgzfCacheState {
+                file,
+                file_pos: 0,
+                decompressor: LibdeflateDecompressor::new()?,
+                raw_buf: vec![0u8; BGZF_MAX_BLOCK_SIZE],
+                blocks: VecDeque::with_capacity(BGZF_CACHE_BLOCKS),
+            }),
+        })
+    }
+
+    fn get_block(&self, cpos: u64) -> io::Result<Option<Arc<CachedBgzfBlock>>> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let st = &mut *guard;
+        if let Some(pos) = st.blocks.iter().position(|b| b.cpos == cpos) {
+            let blk = st.blocks.remove(pos).unwrap();
+            st.blocks.push_back(Arc::clone(&blk));
+            return Ok(Some(blk));
+        }
+
+        if st.file_pos != cpos {
+            st.file.seek(SeekFrom::Start(cpos))?;
+            st.file_pos = cpos;
+        }
+
+        // Read the 12-byte RFC 1952 header + XLEN.
+        let mut hdr = [0u8; 12];
+        let mut got = 0;
+        while got < hdr.len() {
+            match st.file.read(&mut hdr[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        st.file_pos += got as u64;
+        if got == 0 {
+            return Ok(None);
+        }
+        if got < hdr.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated BGZF block header",
+            ));
+        }
+        let flg = hdr[3];
+        if hdr[0] != 31 || hdr[1] != 139 || hdr[2] != 8 || (flg & 4) == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid BGZF block header",
+            ));
+        }
+        let xlen = u16::from_le_bytes([hdr[10], hdr[11]]) as usize;
+        if 12 + xlen + 8 > BGZF_MAX_BLOCK_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid BGZF XLEN",
+            ));
+        }
+        st.raw_buf[..12].copy_from_slice(&hdr);
+        st.file.read_exact(&mut st.raw_buf[12..12 + xlen])?;
+        st.file_pos += xlen as u64;
+
+        // Parse extra subfields for BC (BSIZE).
+        let mut bsize: Option<usize> = None;
+        let mut off = 12usize;
+        let extra_end = 12 + xlen;
+        while off + 4 <= extra_end {
+            let si1 = st.raw_buf[off];
+            let si2 = st.raw_buf[off + 1];
+            let slen = u16::from_le_bytes([st.raw_buf[off + 2], st.raw_buf[off + 3]]) as usize;
+            off += 4;
+            if off + slen > extra_end {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated BGZF extra subfield",
+                ));
+            }
+            if si1 == b'B' && si2 == b'C' && slen == 2 {
+                bsize =
+                    Some(u16::from_le_bytes([st.raw_buf[off], st.raw_buf[off + 1]]) as usize + 1);
+            }
+            off += slen;
+        }
+        let Some(bsize) = bsize else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing BGZF BC subfield",
+            ));
+        };
+        if bsize < extra_end + 8 || bsize > BGZF_MAX_BLOCK_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid BGZF BSIZE",
+            ));
+        }
+        st.file.read_exact(&mut st.raw_buf[extra_end..bsize])?;
+        st.file_pos += (bsize - extra_end) as u64;
+
+        // Skip optional RFC 1952 FNAME/FCOMMENT/FHCRC fields if present.
+        let mut deflate_start = extra_end;
+        let payload_end = bsize - 8;
+        if (flg & 8) != 0 {
+            let Some(rel) = memchr::memchr(0, &st.raw_buf[deflate_start..payload_end]) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unterminated BGZF FNAME",
+                ));
+            };
+            deflate_start += rel + 1;
+        }
+        if (flg & 16) != 0 {
+            let Some(rel) = memchr::memchr(0, &st.raw_buf[deflate_start..payload_end]) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unterminated BGZF FCOMMENT",
+                ));
+            };
+            deflate_start += rel + 1;
+        }
+        if (flg & 2) != 0 {
+            deflate_start = deflate_start
+                .checked_add(2)
+                .filter(|&p| p <= payload_end)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "truncated BGZF FHCRC")
+                })?;
+        }
+
+        let expected_crc = u32::from_le_bytes([
+            st.raw_buf[payload_end],
+            st.raw_buf[payload_end + 1],
+            st.raw_buf[payload_end + 2],
+            st.raw_buf[payload_end + 3],
+        ]);
+        let expected_isize = u32::from_le_bytes([
+            st.raw_buf[payload_end + 4],
+            st.raw_buf[payload_end + 5],
+            st.raw_buf[payload_end + 6],
+            st.raw_buf[payload_end + 7],
+        ]) as usize;
+        if expected_isize > BGZF_MAX_BLOCK_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "BGZF ISIZE exceeds 64 KiB",
+            ));
+        }
+
+        let mut out = vec![0u8; expected_isize];
+        let actual = st
+            .decompressor
+            .deflate_decompress(&st.raw_buf[deflate_start..payload_end], &mut out)?;
+        if actual != expected_isize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "BGZF ISIZE mismatch",
+            ));
+        }
+        // SAFETY: `out` is a live buffer of length `out.len()`.
+        let actual_crc =
+            unsafe { libdeflate_sys::libdeflate_crc32(0, out.as_ptr().cast(), out.len()) };
+        if actual_crc != expected_crc {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "BGZF CRC32 mismatch",
+            ));
+        }
+
+        let blk = Arc::new(CachedBgzfBlock {
+            cpos,
+            next_cpos: cpos + bsize as u64,
+            data: Arc::from(out),
+        });
+        if st.blocks.len() == BGZF_CACHE_BLOCKS {
+            st.blocks.pop_front();
+        }
+        st.blocks.push_back(Arc::clone(&blk));
+        Ok(Some(blk))
+    }
+}
+
+struct CachedBgzfReader {
+    cache: Arc<BgzfBlockCache>,
+    cur_block: Option<Arc<CachedBgzfBlock>>,
+    cur_cpos: u64,
+    cur_upos: usize,
+    eof_position: Option<u64>,
+}
+
+impl CachedBgzfReader {
+    fn new(cache: Arc<BgzfBlockCache>) -> Self {
+        Self {
+            cache,
+            cur_block: None,
+            cur_cpos: 0,
+            cur_upos: 0,
+            eof_position: None,
+        }
+    }
+
+    #[inline]
+    fn virtual_position(&self) -> u64 {
+        if let Some(eof) = self.eof_position {
+            return eof;
+        }
+        if let Some(ref blk) = self.cur_block {
+            if self.cur_upos < blk.data.len() {
+                (blk.cpos << 16) | (self.cur_upos as u64)
+            } else {
+                blk.next_cpos << 16
+            }
+        } else {
+            (self.cur_cpos << 16) | (self.cur_upos as u64)
+        }
+    }
+
+    fn seek(&mut self, vpos: bgzf::VirtualPosition) -> io::Result<()> {
+        let raw = u64::from(vpos);
+        let target_cpos = raw >> 16;
+        let target_upos = (raw & 0xffff) as usize;
+        self.eof_position = None;
+        if let Some(ref blk) = self.cur_block
+            && blk.cpos == target_cpos
+        {
+            if target_upos > blk.data.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid BGZF uncompressed offset",
+                ));
+            }
+            self.cur_upos = target_upos;
+            return Ok(());
+        }
+        match self.cache.get_block(target_cpos)? {
+            Some(blk) => {
+                if target_upos > blk.data.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid BGZF uncompressed offset",
+                    ));
+                }
+                self.cur_block = if blk.data.is_empty() { None } else { Some(blk) };
+                self.cur_cpos = target_cpos;
+                self.cur_upos = target_upos;
+                Ok(())
+            }
+            None => {
+                if target_upos != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid BGZF virtual position past EOF",
+                    ));
+                }
+                self.cur_block = None;
+                self.cur_cpos = target_cpos;
+                self.cur_upos = 0;
+                Ok(())
+            }
+        }
+    }
+
+    fn ensure_available(&mut self) -> io::Result<bool> {
+        if self.eof_position.is_some() {
+            return Ok(false);
+        }
+        loop {
+            if let Some(ref blk) = self.cur_block {
+                if self.cur_upos < blk.data.len() {
+                    return Ok(true);
+                }
+                self.cur_cpos = blk.next_cpos;
+                self.cur_upos = 0;
+                self.cur_block = None;
+            }
+            let before_cpos = self.cur_cpos;
+            match self.cache.get_block(before_cpos)? {
+                None => {
+                    self.eof_position = Some(before_cpos << 16);
+                    return Ok(false);
+                }
+                Some(blk) => {
+                    if blk.data.is_empty() {
+                        // Preserve htslib's EOF tell() position at the start of the trailing
+                        // empty BGZF EOF block while still advancing past interior empty blocks.
+                        let next_cpos = blk.next_cpos;
+                        match self.cache.get_block(next_cpos)? {
+                            None => {
+                                self.eof_position = Some(before_cpos << 16);
+                                return Ok(false);
+                            }
+                            Some(next_blk) => {
+                                self.cur_cpos = next_blk.cpos;
+                                self.cur_upos = 0;
+                                self.cur_block = Some(next_blk);
+                            }
+                        }
+                    } else {
+                        if self.cur_upos > blk.data.len() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid BGZF uncompressed offset",
+                            ));
+                        }
+                        self.cur_block = Some(blk);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Read the next line (with trailing `\r\n` stripped). Fast path returns an in-block
+    /// `(start, end)` range with zero copy; lines crossing a block boundary copy into `buf`.
+    fn read_line_span(&mut self, buf: &mut Vec<u8>) -> io::Result<Option<LineSpan>> {
+        if !self.ensure_available()? {
+            return Ok(None);
+        }
+        let blk = self.cur_block.as_ref().unwrap();
+        let rem = &blk.data[self.cur_upos..];
+        if let Some(nl) = memchr::memchr(b'\n', rem) {
+            let start = self.cur_upos;
+            let mut end = start + nl;
+            self.cur_upos = start + nl + 1;
+            if end > start && blk.data[end - 1] == b'\r' {
+                end -= 1;
+            }
+            return Ok(Some(LineSpan::InBlock(start, end)));
+        }
+
+        buf.clear();
+        buf.extend_from_slice(rem);
+        self.cur_upos = blk.data.len();
+        loop {
+            if !self.ensure_available()? {
+                break;
+            }
+            let blk = self.cur_block.as_ref().unwrap();
+            let rem = &blk.data[self.cur_upos..];
+            if let Some(nl) = memchr::memchr(b'\n', rem) {
+                buf.extend_from_slice(&rem[..nl]);
+                self.cur_upos += nl + 1;
+                break;
+            }
+            buf.extend_from_slice(rem);
+            self.cur_upos = blk.data.len();
+        }
+        strip_line_ending(buf);
+        Ok(Some(LineSpan::Buffered))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LineSpan {
+    InBlock(usize, usize),
+    Buffered,
+}
+
+enum TabixReader {
+    Cached(CachedBgzfReader),
+    Remote {
+        reader: bgzf::io::Reader<SeekableInput>,
+        eof_position: Option<u64>,
+    },
+}
+
+impl TabixReader {
+    #[inline]
+    fn virtual_position(&self) -> u64 {
+        match self {
+            Self::Cached(r) => r.virtual_position(),
+            Self::Remote {
+                reader,
+                eof_position,
+            } => eof_position.unwrap_or_else(|| u64::from(reader.virtual_position())),
+        }
+    }
+
+    fn seek(&mut self, vpos: bgzf::VirtualPosition) -> io::Result<()> {
+        match self {
+            Self::Cached(r) => r.seek(vpos),
+            Self::Remote {
+                reader,
+                eof_position,
+            } => {
+                reader.seek(vpos)?;
+                *eof_position = None;
+                Ok(())
+            }
+        }
+    }
+
+    fn read_line_span(&mut self, buf: &mut Vec<u8>) -> io::Result<Option<LineSpan>> {
+        match self {
+            Self::Cached(r) => r.read_line_span(buf),
+            Self::Remote {
+                reader,
+                eof_position,
+            } => {
+                buf.clear();
+                let n = read_tabix_line(reader, buf, eof_position)?;
+                if n == 0 {
+                    Ok(None)
+                } else {
+                    strip_line_ending(buf);
+                    Ok(Some(LineSpan::Buffered))
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn span_slice<'a>(&'a self, span: LineSpan, buf: &'a [u8]) -> &'a [u8] {
+        match span {
+            LineSpan::InBlock(s, e) => match self {
+                Self::Cached(r) => &r.cur_block.as_ref().unwrap().data[s..e],
+                Self::Remote { .. } => unreachable!(),
+            },
+            LineSpan::Buffered => buf,
+        }
+    }
+}
 
 fn open_input(path: &str) -> io::Result<SeekableInput> {
     if samx_core::remote::is_url(path) {
@@ -220,7 +720,37 @@ impl TabixMeta {
     }
 
     /// Parse `(contig_bytes, beg_0based, end_0based_excl)` from a record line (without trailing `\r\n`).
+    #[inline]
     pub fn parse_interval<'a>(&self, line: &'a [u8]) -> io::Result<(&'a [u8], i64, i64)> {
+        // Fast path for standard BED (col 0 = contig, col 1 = start, col 2 = end).
+        if self.format == IndexFormat::Generic(CoordinateSystem::Bed)
+            && self.seq_col == 0
+            && self.start_col == 1
+            && self.end_col == Some(2)
+        {
+            let t1 = memchr::memchr(b'\t', line).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "missing start column")
+            })?;
+            let contig = &line[..t1];
+            let rest1 = &line[t1 + 1..];
+            let (raw_start, rest2) = match memchr::memchr(b'\t', rest1) {
+                Some(t2) => (&rest1[..t2], Some(&rest1[t2 + 1..])),
+                None => (rest1, None),
+            };
+            let beg = parse_i64_ascii(raw_start)?;
+            let end = if let Some(r2) = rest2 {
+                let raw_end = match memchr::memchr(b'\t', r2) {
+                    Some(t3) => &r2[..t3],
+                    None => r2,
+                };
+                let ev = parse_i64_ascii(raw_end)?;
+                if ev > beg { ev } else { beg + 1 }
+            } else {
+                beg + 1
+            };
+            return Ok((contig, beg, end));
+        }
+
         let mut contig: Option<&'a [u8]> = None;
         let mut raw_start: Option<&'a [u8]> = None;
         let mut raw_end: Option<&'a [u8]> = None;
@@ -321,7 +851,23 @@ impl TabixMeta {
     }
 }
 
+#[inline]
 fn parse_i64_ascii(bytes: &[u8]) -> io::Result<i64> {
+    if !bytes.is_empty() && bytes.len() <= 18 {
+        let mut acc: i64 = 0;
+        let mut ok = true;
+        for &b in bytes {
+            let d = b.wrapping_sub(b'0');
+            if d > 9 {
+                ok = false;
+                break;
+            }
+            acc = acc * 10 + i64::from(d);
+        }
+        if ok {
+            return Ok(acc);
+        }
+    }
     let s = std::str::from_utf8(bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 coordinate"))?;
     s.trim().parse::<i64>().map_err(|e| {
@@ -983,10 +1529,27 @@ impl LoadedIndex {
         let end =
             Position::try_from(end).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let interval = noodles::core::region::Interval::from(start..=end);
-        catch_index(|| match self {
+        let mut chunks = catch_index(|| match self {
             Self::Tbi(i) => i.query(tid, interval),
             Self::Csi(i) => i.query(tid, interval),
-        })
+        })?;
+        // noodles-csi's `optimize_chunks` drops chunks with `end <= min_offset` but does not
+        // clamp `start` to the TBI linear-index `min_offset`, causing parent-bin chunks to
+        // rescan from the first boundary-crossing record. For TBI, every record overlapping
+        // `[start, end]` is guaranteed to begin at or after `min_offset` (matching htslib).
+        if let Self::Tbi(tbi) = self
+            && let Some(rs) = tbi.reference_sequences().get(tid)
+        {
+            let min_offset = rs.min_offset(14, 5, start);
+            if u64::from(min_offset) > 0 {
+                for chunk in &mut chunks {
+                    if chunk.start() < min_offset {
+                        *chunk = Chunk::new(min_offset, chunk.end());
+                    }
+                }
+            }
+        }
+        Ok(chunks)
     }
 }
 
@@ -998,6 +1561,7 @@ pub struct TabixHandle {
     contigs: Vec<String>,
     contig_ids: HashMap<String, usize>,
     index: Arc<LoadedIndex>,
+    bgzf_cache: Option<Arc<BgzfBlockCache>>,
     is_legacy_tbi: bool,
 }
 
@@ -1114,13 +1678,26 @@ impl TabixHandle {
             LoadedIndex::Csi(_) => false,
         };
 
-        // Verify data file is BGZF readable.
-        if !is_bgzf_input(&path_str)? {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("'{path_str}' is not BGZF compressed"),
-            ));
-        }
+        // Verify data file is BGZF readable and retain a shared cached handle for local files.
+        let bgzf_cache = if is_remote {
+            if !is_bgzf_input(&path_str)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("'{path_str}' is not BGZF compressed"),
+                ));
+            }
+            None
+        } else {
+            let mut f = File::open(&path_str)?;
+            if !is_bgzf_reader(&mut f)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("'{path_str}' is not BGZF compressed"),
+                ));
+            }
+            f.seek(SeekFrom::Start(0))?;
+            Some(Arc::new(BgzfBlockCache::new(f)?))
+        };
 
         Ok(Self {
             path: path_str,
@@ -1129,8 +1706,22 @@ impl TabixHandle {
             contigs,
             contig_ids,
             index: Arc::new(index),
+            bgzf_cache,
             is_legacy_tbi,
         })
+    }
+
+    fn open_reader(&self) -> io::Result<TabixReader> {
+        if let Some(ref cache) = self.bgzf_cache {
+            Ok(TabixReader::Cached(CachedBgzfReader::new(Arc::clone(
+                cache,
+            ))))
+        } else {
+            Ok(TabixReader::Remote {
+                reader: bgzf::io::Reader::new(open_input(&self.path)?),
+                eof_position: None,
+            })
+        }
     }
 
     pub fn path(&self) -> &str {
@@ -1156,18 +1747,13 @@ impl TabixHandle {
     /// Read leading comment/meta lines matching `meta_char` without trailing `\r\n`
     /// (matches `pysam.TabixFile.header`, which stops at the first non-meta line).
     pub fn read_header_lines(&self) -> io::Result<Vec<Vec<u8>>> {
-        let mut reader = bgzf::io::Reader::new(open_input(&self.path)?);
+        let mut reader = self.open_reader()?;
         let mut out = Vec::new();
         let mut buf = Vec::with_capacity(1024);
-        loop {
-            buf.clear();
-            let n = reader.read_until(b'\n', &mut buf)?;
-            if n == 0 {
-                break;
-            }
-            strip_line_ending(&mut buf);
-            if self.meta.is_meta_line(&buf) {
-                out.push(buf.clone());
+        while let Some(span) = reader.read_line_span(&mut buf)? {
+            let line = reader.span_slice(span, &buf);
+            if self.meta.is_meta_line(line) {
+                out.push(line.to_vec());
             } else {
                 break;
             }
@@ -1273,16 +1859,14 @@ impl TabixHandle {
                     "could not create iterator, possible tabix version mismatch",
                 ));
             }
-            let reader = bgzf::io::Reader::new(open_input(&self.path)?);
+            let reader = self.open_reader()?;
             return Ok(TabixRecordIter {
                 reader,
-                eof_position: None,
                 meta: self.meta.clone(),
                 mode: IterMode::FullScan { lineno: 0 },
-                buf: Vec::with_capacity(1024),
+                buf: Vec::with_capacity(256),
             });
         };
-        let reader = bgzf::io::Reader::new(open_input(&self.path)?);
 
         let s = start.unwrap_or(0);
         if s < 0 {
@@ -1313,11 +1897,12 @@ impl TabixHandle {
             ));
         };
 
+        let reader = self.open_reader()?;
+
         // Empty half-open interval [s, s).
         if end == Some(s) {
             return Ok(TabixRecordIter {
                 reader,
-                eof_position: None,
                 meta: self.meta.clone(),
                 mode: IterMode::Done,
                 buf: Vec::new(),
@@ -1355,7 +1940,6 @@ impl TabixHandle {
 
         Ok(TabixRecordIter {
             reader,
-            eof_position: None,
             meta: self.meta.clone(),
             mode: IterMode::Region {
                 target_contig: contig.as_bytes().to_vec(),
@@ -1365,7 +1949,7 @@ impl TabixHandle {
                 chunk_idx: 0,
                 seeked: false,
             },
-            buf: Vec::with_capacity(1024),
+            buf: Vec::with_capacity(256),
         })
     }
 }
@@ -1387,8 +1971,7 @@ enum IterMode {
 
 /// Streaming line iterator over a `TabixHandle`.
 pub struct TabixRecordIter {
-    reader: bgzf::io::Reader<SeekableInput>,
-    eof_position: Option<u64>,
+    reader: TabixReader,
     meta: TabixMeta,
     mode: IterMode,
     buf: Vec<u8>,
@@ -1426,41 +2009,35 @@ fn read_tabix_line(
 impl TabixRecordIter {
     /// Current BGZF virtual offset, including the position after exhaustion.
     pub fn tell(&self) -> u64 {
-        self.eof_position
-            .unwrap_or_else(|| u64::from(self.reader.virtual_position()))
+        self.reader.virtual_position()
     }
 
     /// Resume an unfiltered scan at a BGZF virtual offset.
     pub fn seek(&mut self, offset: u64) -> io::Result<()> {
         self.reader.seek(bgzf::VirtualPosition::from(offset))?;
         self.mode = IterMode::FullScan { lineno: 0 };
-        self.eof_position = None;
         self.buf.clear();
         Ok(())
     }
 
-    /// Advance to the next record line (without trailing `\r\n`).
-    pub fn next_line(&mut self) -> io::Result<Option<Vec<u8>>> {
+    fn next_line_span(&mut self) -> io::Result<Option<LineSpan>> {
         loop {
             match &mut self.mode {
                 IterMode::Done => return Ok(None),
                 IterMode::FullScan { lineno } => {
-                    self.buf.clear();
-                    let n =
-                        read_tabix_line(&mut self.reader, &mut self.buf, &mut self.eof_position)?;
-                    if n == 0 {
+                    let Some(span) = self.reader.read_line_span(&mut self.buf)? else {
                         self.mode = IterMode::Done;
                         return Ok(None);
-                    }
+                    };
                     *lineno += 1;
-                    strip_line_ending(&mut self.buf);
+                    let line = self.reader.span_slice(span, &self.buf);
                     if *lineno <= u64::from(self.meta.line_skip)
-                        || self.buf.is_empty()
-                        || self.meta.is_meta_line(&self.buf)
+                        || line.is_empty()
+                        || self.meta.is_meta_line(line)
                     {
                         continue;
                     }
-                    return Ok(Some(self.buf.clone()));
+                    return Ok(Some(span));
                 }
                 IterMode::Region {
                     target_contig,
@@ -1479,25 +2056,21 @@ impl TabixRecordIter {
                         self.reader.seek(chunk.start())?;
                         *seeked = true;
                     }
-                    let vpos = self.reader.virtual_position();
-                    if vpos >= chunk.end() {
+                    if self.reader.virtual_position() >= u64::from(chunk.end()) {
                         *chunk_idx += 1;
                         *seeked = false;
                         continue;
                     }
-                    self.buf.clear();
-                    let n =
-                        read_tabix_line(&mut self.reader, &mut self.buf, &mut self.eof_position)?;
-                    if n == 0 {
+                    let Some(span) = self.reader.read_line_span(&mut self.buf)? else {
                         *chunk_idx += 1;
                         *seeked = false;
                         continue;
-                    }
-                    strip_line_ending(&mut self.buf);
-                    if self.buf.is_empty() || self.meta.is_meta_line(&self.buf) {
+                    };
+                    let line = self.reader.span_slice(span, &self.buf);
+                    if line.is_empty() || self.meta.is_meta_line(line) {
                         continue;
                     }
-                    let Ok((contig, beg, end)) = self.meta.parse_interval(&self.buf) else {
+                    let Ok((contig, beg, end)) = self.meta.parse_interval(line) else {
                         continue;
                     };
                     if contig != target_contig.as_slice() {
@@ -1513,10 +2086,23 @@ impl TabixRecordIter {
                         self.mode = IterMode::Done;
                         return Ok(None);
                     }
-                    return Ok(Some(self.buf.clone()));
+                    return Ok(Some(span));
                 }
             }
         }
+    }
+
+    /// Advance to the next record line as a zero-copy slice (without trailing `\r\n`).
+    pub fn next_line_ref(&mut self) -> io::Result<Option<&[u8]>> {
+        let Some(span) = self.next_line_span()? else {
+            return Ok(None);
+        };
+        Ok(Some(self.reader.span_slice(span, &self.buf)))
+    }
+
+    /// Advance to the next record line (without trailing `\r\n`).
+    pub fn next_line(&mut self) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.next_line_ref()?.map(<[u8]>::to_vec))
     }
 }
 

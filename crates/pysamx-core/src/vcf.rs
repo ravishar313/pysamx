@@ -509,6 +509,10 @@ pub fn parse_header_str(text: &str) -> io::Result<vcf::Header> {
         if stripped.is_empty() {
             continue;
         }
+        // htslib ignores malformed `##key` meta lines missing `=` (e.g., `##empty`).
+        if stripped.starts_with("##") && !stripped.contains('=') {
+            continue;
+        }
         let normalized = normalize_header_line(stripped);
         parse_line(normalized.as_ref())?;
     }
@@ -555,19 +559,19 @@ pub fn strip_header_internal_caches(header: &mut vcf::Header) {
     header.other_records_mut().shift_remove(HEADER_SNAPSHOT);
 }
 
-/// htslib permits spaces before structured attribute names, and permits omitting
-/// `Description=` on `##INFO`/`##FORMAT`/`##FILTER`/`##ALT` declarations.
+/// htslib permits spaces before structured attribute names, omitting `Description=` on
+/// `##INFO`/`##FORMAT`/`##FILTER`/`##ALT` declarations, negative `Number=` (e.g., `-1`),
+/// and non-canonical/lowercase `Type=` values (coerced to `String`).
 fn normalize_header_line(line: &str) -> Cow<'_, str> {
     let bytes = line.as_bytes();
     if !line.contains("=<") {
         return Cow::Borrowed(line);
     }
-    let needs_desc = (line.starts_with("##INFO=<")
-        || line.starts_with("##FORMAT=<")
-        || line.starts_with("##FILTER=<")
-        || line.starts_with("##ALT=<"))
-        && line.ends_with('>')
-        && !structured_has_attr(line, "Description");
+    let is_info_or_fmt = line.starts_with("##INFO=<") || line.starts_with("##FORMAT=<");
+    let needs_desc =
+        (is_info_or_fmt || line.starts_with("##FILTER=<") || line.starts_with("##ALT=<"))
+            && line.ends_with('>')
+            && !structured_has_attr(line, "Description");
     // Zero-alloc fast check: most structured header lines have no whitespace after ',', '<', '='.
     let mut needs_ws_norm = false;
     for i in 0..bytes.len().saturating_sub(1) {
@@ -576,7 +580,9 @@ fn normalize_header_line(line: &str) -> Cow<'_, str> {
             break;
         }
     }
-    if !needs_ws_norm && !needs_desc {
+    let needs_type_or_num =
+        is_info_or_fmt && line.ends_with('>') && structured_needs_type_or_number_norm(line);
+    if !needs_ws_norm && !needs_desc && !needs_type_or_num {
         return Cow::Borrowed(line);
     }
     let mut out = if needs_ws_norm {
@@ -601,6 +607,9 @@ fn normalize_header_line(line: &str) -> Cow<'_, str> {
         s.push_str(line);
         s
     };
+    if needs_type_or_num {
+        out = normalize_structured_type_and_number(&out);
+    }
     if needs_desc && out.ends_with('>') {
         out.pop();
         if !out.ends_with('<') {
@@ -609,6 +618,165 @@ fn normalize_header_line(line: &str) -> Cow<'_, str> {
         out.push_str("Description=\"\">");
     }
     Cow::Owned(out)
+}
+
+fn is_canonical_vcf_type(val: &str) -> bool {
+    matches!(val, "Integer" | "Float" | "Flag" | "Character" | "String")
+}
+
+fn is_negative_number(val: &str) -> bool {
+    val.strip_prefix('-')
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn structured_needs_type_or_number_norm(line: &str) -> bool {
+    let Some((_, rest)) = line.split_once("=<") else {
+        return false;
+    };
+    let Some(body) = rest.strip_suffix('>') else {
+        return false;
+    };
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b',' {
+            i += 1;
+        }
+        let key = body[key_start..i].trim();
+        if i >= bytes.len() || bytes[i] != b'=' {
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1; // skip '='
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let mut esc = false;
+            while i < bytes.len() {
+                if esc {
+                    esc = false;
+                } else if bytes[i] == b'\\' {
+                    esc = true;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != b',' {
+            i += 1;
+        }
+        let val = body[val_start..i].trim();
+        if (key == "Type" && !is_canonical_vcf_type(val))
+            || (key == "Number" && is_negative_number(val))
+        {
+            return true;
+        }
+        if i < bytes.len() {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn normalize_structured_type_and_number(line: &str) -> String {
+    let Some((prefix, rest)) = line.split_once("=<") else {
+        return line.to_owned();
+    };
+    let Some(body) = rest.strip_suffix('>') else {
+        return line.to_owned();
+    };
+    let mut out = String::with_capacity(line.len() + 8);
+    out.push_str(prefix);
+    out.push_str("=<");
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    let mut first = true;
+    while i < bytes.len() {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        let seg_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b',' {
+            i += 1;
+        }
+        let key = body[seg_start..i].trim();
+        if i >= bytes.len() || bytes[i] != b'=' {
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            out.push_str(&body[seg_start..i]);
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        let eq_pos = i;
+        i += 1;
+        if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let mut esc = false;
+            while i < bytes.len() {
+                if esc {
+                    esc = false;
+                } else if bytes[i] == b'\\' {
+                    esc = true;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            out.push_str(&body[seg_start..i]);
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != b',' {
+            i += 1;
+        }
+        let val = body[val_start..i].trim();
+        if key == "Type" && !is_canonical_vcf_type(val) {
+            out.push_str(&body[seg_start..=eq_pos]);
+            out.push_str("String");
+        } else if key == "Number" && is_negative_number(val) {
+            out.push_str(&body[seg_start..=eq_pos]);
+            out.push('.');
+        } else {
+            out.push_str(&body[seg_start..i]);
+        }
+        if i < bytes.len() {
+            i += 1;
+        }
+    }
+    out.push('>');
+    out
 }
 
 fn structured_has_attr(line: &str, target: &str) -> bool {
@@ -1958,6 +2126,14 @@ fn is_valid_vcf_header_prefix(line: &[u8]) -> bool {
         if let Some(eq) = scan.iter().position(|&b| b == b'=') {
             return eq > 0
                 && scan[..eq]
+                    .iter()
+                    .all(|&b| b > 0x20 && b < 0x7f && b != b'#');
+        }
+        // Accept short bare `##key` lines (e.g., `##empty`) that htslib ignores leniently,
+        // while still rejecting `###...` bombs and unbounded non-VCF lines within 256 bytes.
+        if let Some(nl) = scan.iter().position(|&b| matches!(b, b'\r' | b'\n')) {
+            return nl > 0
+                && scan[..nl]
                     .iter()
                     .all(|&b| b > 0x20 && b < 0x7f && b != b'#');
         }

@@ -1,4 +1,4 @@
-"""Complete PEP 484 type stubs for pysamx (v0.1.2 core API)."""
+"""Complete PEP 484 type stubs for pysamx (v0.1.3 core API)."""
 
 from __future__ import annotations
 

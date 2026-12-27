@@ -224,3 +224,68 @@ def test_variant_file_parity_fixes(tmp_path: Path) -> None:
     # Explicit index_filename= still raises loudly
     with pytest.raises((ValueError, OSError)):
         pysamx.VariantFile(bcf, index_filename=corrupt_csi)
+
+
+def test_vcf_malformed_header_leniency_and_tabix_cached_fetch(tmp_path: Path) -> None:
+    # 1) Lenient malformed VCF headers matching htslib: bare ##key, lowercase Type=,
+    #    negative Number=-1, duplicate ##fileformat=.
+    vcf = tmp_path / "lenient.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##fileformat=VCFv4.2\n"
+        "##empty\n"
+        "##contig=<ID=chr1,length=1000>\n"
+        "##INFO=<ID=FOO,Number=1,Type=string,Description=\"x\">\n"
+        "##INFO=<ID=NEG,Number=-1,Type=Integer,Description=\"y\">\n"
+        "##FORMAT=<ID=BAR,Number=1,Type=integer,Description=\"z\">\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n"
+        "chr1\t10\t.\tA\tG\t.\tPASS\tFOO=hi;NEG=1,2\tBAR\thello\n",
+        encoding="utf-8",
+    )
+    with pysamx.VariantFile(vcf) as vf:
+        assert vf.header.info["FOO"].type == "String"
+        assert vf.header.info["NEG"].number == "."
+        assert vf.header.formats["BAR"].type == "String"
+        assert "##empty" not in str(vf.header)
+        recs = list(vf)
+        assert len(recs) == 1
+        assert recs[0].info["FOO"] == "hi"
+        assert recs[0].info["NEG"] == (1, 2)
+        assert recs[0].samples["S1"]["BAR"] == "hello"
+
+    # 2) Multi-block TabixFile cached BGZF reads, spanning lines, repeated overlapping windows,
+    #    and tell()/seek() cursor parity.
+    bed = tmp_path / "multi_block.bed"
+    pad = "x" * 100
+    with open(bed, "w", encoding="utf-8") as fh:
+        fh.write("#header comment\n")
+        for i in range(2500):
+            s = i * 50
+            fh.write(f"chr1\t{s}\t{s + 40}\tr{i}_{pad}\n")
+    bed_gz = pysamx.tabix_index(str(bed), preset="bed", force=True)
+    with pysamx.TabixFile(bed_gz) as tbx:
+        assert list(tbx.header) == ["#header comment"]
+        # Repeated overlapping windows hit the BGZF block cache
+        for i in range(40):
+            w_start = i * 500
+            w_end = w_start + 1200
+            rows = list(tbx.fetch("chr1", w_start, w_end))
+            assert len(rows) > 0
+            for row in rows:
+                parts = row.split("\t")
+                assert parts[0] == "chr1"
+                assert int(parts[2]) > w_start and int(parts[1]) < w_end
+        # Full scan + tell()/seek() roundtrip
+        it = tbx.fetch()
+        first = next(it)
+        assert first.startswith("chr1\t0\t40\tr0_")
+        pos = tbx.tell()
+        second = next(it)
+        tbx.seek(pos)
+        assert next(it) == second
+        rest = list(it)
+        assert len(rest) == 2498
+        eof_pos = tbx.tell()
+        tbx.seek(eof_pos)
+        assert list(tbx.fetch()) == []
+
