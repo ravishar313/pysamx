@@ -229,6 +229,7 @@ def cmd_platform_check(args: argparse.Namespace) -> int:
                 "tests/test_variant_file.py",
                 "tests/test_v01_integration.py",
                 "tests/test_audit_regressions.py",
+                "tests/test_parity_completion.py",
             ],
             cwd=REPO_ROOT,
             capture_output=True,

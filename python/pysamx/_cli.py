@@ -8,9 +8,6 @@ import shutil
 import subprocess
 import sys
 import sysconfig
-import tempfile
-import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -95,6 +92,8 @@ _MAX_HTTP_INDEX_BYTES = 64 << 20
 def _download_capped(
     url: str, dst: Path, limit: int, headers: builtins.dict[str, str] | None = None
 ) -> int | None:
+    import urllib.request
+
     req = urllib.request.Request(url, headers=headers or {})
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -119,6 +118,8 @@ def _download_capped(
 def _stage_non_range_http_args(str_args: list[str], tmp_dir: Path) -> list[str] | None:
     """If any HTTP(S) argument is served without byte-Range support (returns 200 to a
     Range request), stage it and any sibling index locally (bounded to 256 MiB)."""
+    import urllib.parse
+
     rewritten = list(str_args)
     staged_any = False
     for idx, arg in enumerate(str_args):
@@ -176,6 +177,8 @@ def _run_samtools(
 
     proc = _exec(str_args)
     if proc.returncode != 0 and any(a.startswith(("http://", "https://")) for a in str_args):
+        import tempfile
+
         with tempfile.TemporaryDirectory(prefix="pysamx-http-") as td:
             staged = _stage_non_range_http_args(str_args, Path(td))
             if staged is not None:
