@@ -555,39 +555,112 @@ pub fn strip_header_internal_caches(header: &mut vcf::Header) {
     header.other_records_mut().shift_remove(HEADER_SNAPSHOT);
 }
 
-/// htslib permits spaces before structured attribute names.
+/// htslib permits spaces before structured attribute names, and permits omitting
+/// `Description=` on `##INFO`/`##FORMAT`/`##FILTER`/`##ALT` declarations.
 fn normalize_header_line(line: &str) -> Cow<'_, str> {
     let bytes = line.as_bytes();
     if !line.contains("=<") {
         return Cow::Borrowed(line);
     }
+    let needs_desc = (line.starts_with("##INFO=<")
+        || line.starts_with("##FORMAT=<")
+        || line.starts_with("##FILTER=<")
+        || line.starts_with("##ALT=<"))
+        && line.ends_with('>')
+        && !structured_has_attr(line, "Description");
     // Zero-alloc fast check: most structured header lines have no whitespace after ',', '<', '='.
-    let mut needs_norm = false;
+    let mut needs_ws_norm = false;
     for i in 0..bytes.len().saturating_sub(1) {
         if matches!(bytes[i], b',' | b'<' | b'=') && bytes[i + 1].is_ascii_whitespace() {
-            needs_norm = true;
+            needs_ws_norm = true;
             break;
         }
     }
-    if !needs_norm {
+    if !needs_ws_norm && !needs_desc {
         return Cow::Borrowed(line);
     }
-    let mut out = String::with_capacity(line.len());
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut skip_space = false;
-    for c in line.chars() {
-        if skip_space && c.is_ascii_whitespace() {
-            continue;
+    let mut out = if needs_ws_norm {
+        let mut s = String::with_capacity(line.len() + 20);
+        let mut quoted = false;
+        let mut escaped = false;
+        let mut skip_space = false;
+        for c in line.chars() {
+            if skip_space && c.is_ascii_whitespace() {
+                continue;
+            }
+            if c == '"' && !escaped {
+                quoted = !quoted;
+            }
+            s.push(c);
+            skip_space = !quoted && (c == ',' || c == '<' || c == '=');
+            escaped = c == '\\' && !escaped;
         }
-        if c == '"' && !escaped {
-            quoted = !quoted;
+        s
+    } else {
+        let mut s = String::with_capacity(line.len() + 20);
+        s.push_str(line);
+        s
+    };
+    if needs_desc && out.ends_with('>') {
+        out.pop();
+        if !out.ends_with('<') {
+            out.push(',');
         }
-        out.push(c);
-        skip_space = !quoted && (c == ',' || c == '<' || c == '=');
-        escaped = c == '\\' && !escaped;
+        out.push_str("Description=\"\">");
     }
     Cow::Owned(out)
+}
+
+fn structured_has_attr(line: &str, target: &str) -> bool {
+    let Some((_, rest)) = line.split_once("=<") else {
+        return false;
+    };
+    let Some(body) = rest.strip_suffix('>') else {
+        return false;
+    };
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut at_key_start = true;
+    let bytes = body.as_bytes();
+    let tbytes = target.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                quoted = false;
+            }
+            i += 1;
+            continue;
+        }
+        if at_key_start {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if bytes[i..].starts_with(tbytes) {
+                let mut j = i + tbytes.len();
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'=' {
+                    return true;
+                }
+            }
+            at_key_start = false;
+            continue;
+        }
+        if b == b'"' {
+            quoted = true;
+        } else if b == b',' {
+            at_key_start = true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Remember dynamically inferred declarations in encounter order, too.
@@ -1262,6 +1335,8 @@ fn format_sample(v: Option<&SampleValue>) -> String {
 fn classify_alt_variant_type(ref_bases: &str, alt: &str) -> &'static str {
     if alt == "*" {
         "OVERLAP"
+    } else if alt == "<NON_REF>" || alt == "<*>" {
+        "REF"
     } else if alt.starts_with('<') || alt == "." {
         "OTHER"
     } else if alt.contains('[')
@@ -1771,10 +1846,6 @@ fn parse_vcf_line_lenient(header: &vcf::Header, line: &str, rec: &mut RecordBuf)
                         row.push(Some(SampleValue::String(String::new())));
                         continue;
                     }
-                    if ty == FormatType::String && val == "." {
-                        row.push(None);
-                        continue;
-                    }
                     parse_text_info(val, it, format_value_is_single(header, key).unwrap_or(true))
                         .and_then(|v| match v {
                             InfoValue::Integer(n) => Some(SampleValue::Integer(n)),
@@ -1823,13 +1894,16 @@ fn parse_text_info(s: &str, ty: InfoType, single: bool) -> Option<InfoValue> {
         }));
     }
     if single && !s.contains(',') {
+        if ty == InfoType::Character {
+            return s.chars().next().map(InfoValue::Character);
+        }
         if s == "." {
             return None;
         }
         return match ty {
             InfoType::Integer => s.parse().ok().map(InfoValue::Integer),
             InfoType::Float => s.parse().ok().map(InfoValue::Float),
-            InfoType::Character => s.chars().next().map(InfoValue::Character),
+            InfoType::Character => unreachable!(),
             _ => Some(InfoValue::String(s.into())),
         };
     }
@@ -1838,7 +1912,7 @@ fn parse_text_info(s: &str, ty: InfoType, single: bool) -> Option<InfoValue> {
         InfoType::Float => InfoArray::Float(s.split(',').map(|v| v.parse().ok()).collect()),
         InfoType::Character => InfoArray::Character(
             s.split(',')
-                .map(|v| if v == "." { None } else { v.chars().next() })
+                .map(|v| if v.is_empty() { None } else { v.chars().next() })
                 .collect(),
         ),
         _ => InfoArray::String(
@@ -2670,14 +2744,13 @@ fn decode_bcf_info_typed_value(
                     } else if single {
                         let mut chars = text.chars();
                         match (chars.next(), chars.next()) {
-                            (Some('.'), None) => Ok(None),
                             (Some(c), None) => Ok(Some(InfoValue::Character(c))),
                             _ => Ok(Some(InfoValue::String(text.into_owned()))),
                         }
                     } else {
                         Ok(Some(InfoValue::Array(InfoArray::Character(
                             text.split(',')
-                                .map(|v| if v == "." { None } else { v.chars().next() })
+                                .map(|v| if v.is_empty() { None } else { v.chars().next() })
                                 .collect(),
                         ))))
                     }
@@ -2925,30 +2998,30 @@ fn decode_bcf_sample_cell(
     let fmt_ty = fmt_meta.map(|m| m.ty());
     let single = fmt_meta.is_none_or(|m| matches!(m.number(), FormatNumber::Count(1)));
     if ty == 7 {
+        if raw_cell.is_empty() {
+            return Ok(None);
+        }
         let end = memchr::memchr(0, raw_cell).unwrap_or(raw_cell.len());
         let cell = &raw_cell[..end];
-        if cell.is_empty() || cell.iter().all(|&b| b == 0x07) {
+        if cell.is_empty() {
+            return Ok(Some(SampleValue::String(String::new())));
+        }
+        if cell.iter().all(|&b| b == 0x07) {
             return Ok(None);
         }
         return Ok(if fmt_ty == Some(FormatType::Character) {
             if single {
-                if cell == b"." {
-                    None
-                } else {
-                    let s = decode_vcf_bytes_lossless(cell);
-                    let mut chars = s.chars();
-                    match (chars.next(), chars.next()) {
-                        (Some(c), None) => Some(SampleValue::Character(c)),
-                        _ => Some(SampleValue::String(s.into_owned())),
-                    }
+                let s = decode_vcf_bytes_lossless(cell);
+                let mut chars = s.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => Some(SampleValue::Character(c)),
+                    _ => Some(SampleValue::String(s.into_owned())),
                 }
-            } else if cell == b"." {
-                None
             } else {
                 Some(SampleValue::Array(SampleArray::Character(
                     cell.split(|&b| b == b',')
                         .map(|part| {
-                            if part == b"." || part.is_empty() {
+                            if part.is_empty() {
                                 None
                             } else {
                                 decode_vcf_bytes_lossless(part).chars().next()
@@ -2958,22 +3031,14 @@ fn decode_bcf_sample_cell(
                 )))
             }
         } else if single {
-            if cell == b"." {
-                None
-            } else {
-                Some(SampleValue::String(
-                    decode_vcf_bytes_lossless(cell).into_owned(),
-                ))
-            }
-        } else if cell == b"." {
-            None
+            Some(SampleValue::String(
+                decode_vcf_bytes_lossless(cell).into_owned(),
+            ))
         } else {
             Some(SampleValue::Array(SampleArray::String(
                 cell.split(|&b| b == b',')
                     .map(|part| {
-                        if part == b"." {
-                            None
-                        } else if part.is_empty() {
+                        if part.is_empty() {
                             Some(String::new())
                         } else {
                             Some(decode_vcf_bytes_lossless(part).into_owned())
@@ -3902,9 +3967,6 @@ fn parse_vcf_sample_subfield(
     };
     if ty == FormatType::String && raw_opt == Some("") {
         return Some(SampleValue::String(String::new()));
-    }
-    if ty == FormatType::String && val == "." {
-        return None;
     }
     parse_text_info(val, it, format_value_is_single(header, key).unwrap_or(true)).and_then(|v| {
         match v {
@@ -5111,10 +5173,12 @@ fn write_bcf_record<W: Write>(
     });
     let needs_sample_fix = rec.samples().values().any(|row| {
         row.values().iter().any(|v| match v {
-            Some(SampleValue::String(s)) => s.is_empty(),
+            Some(SampleValue::String(s)) => s.is_empty() || s == ".",
+            Some(SampleValue::Character('.')) => true,
             Some(SampleValue::Array(SampleArray::String(vs))) => {
                 vs.iter().any(|s| matches!(s.as_deref(), Some("" | ".")))
             }
+            Some(SampleValue::Array(SampleArray::Character(vs))) => vs.contains(&Some('.')),
             _ => false,
         })
     });
@@ -5179,6 +5243,13 @@ fn write_bcf_record<W: Write>(
             for value in row {
                 match value {
                     Some(SampleValue::String(s)) if s.is_empty() => {
+                        *value = Some(SampleValue::String(EMPTY_ELEM_MARK.to_owned()));
+                        has_empty_elem_marker = true;
+                    }
+                    Some(SampleValue::String(s)) if s == "." => {
+                        *value = None;
+                    }
+                    Some(SampleValue::Character('.')) => {
                         *value = None;
                     }
                     Some(SampleValue::Array(SampleArray::String(values))) => {
@@ -5190,6 +5261,13 @@ fn write_bcf_record<W: Write>(
                                     has_empty_elem_marker = true;
                                 }
                                 _ => {}
+                            }
+                        }
+                    }
+                    Some(SampleValue::Array(SampleArray::Character(values))) => {
+                        for elem in values.iter_mut() {
+                            if *elem == Some('.') {
+                                *elem = None;
                             }
                         }
                     }

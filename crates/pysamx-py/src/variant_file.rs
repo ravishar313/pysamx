@@ -81,6 +81,21 @@ fn allele_opt_to_py(py: Python<'_>, pos: Option<usize>, n_alleles: usize) -> PyR
     }
 }
 
+/// Optional `default` argument for `pop(key, default=...)` that distinguishes an omitted
+/// argument from an explicit `default=None` while accepting both positional and keyword forms.
+enum PopArg {
+    Missing,
+    Value(Py<PyAny>),
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for PopArg {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        Ok(Self::Value(obj.to_owned().unbind()))
+    }
+}
+
 /// Convert a zero-alloc `SmallGt` directly into a Python tuple of `int | None`.
 #[inline]
 fn small_gt_to_py(py: Python<'_>, gt: &SmallGt, n_alleles: usize) -> PyResult<Py<PyAny>> {
@@ -378,7 +393,17 @@ fn info_value_to_py(
             if single && values.len() == 1 {
                 Ok(PyString::new(py, &decoded).into_any().unbind())
             } else {
-                Ok(PyTuple::new(py, values)?.into_any().unbind())
+                let elems: Vec<Py<PyAny>> = values
+                    .into_iter()
+                    .map(|v| {
+                        if v.is_empty() {
+                            py.None()
+                        } else {
+                            PyString::new(py, v).into_any().unbind()
+                        }
+                    })
+                    .collect();
+                Ok(PyTuple::new(py, elems)?.into_any().unbind())
             }
         }
         InfoValue::Array(arr) => match arr {
@@ -443,21 +468,21 @@ fn info_value_to_py(
             InfoArray::String(vs) => {
                 if single && vs.len() == 1 {
                     return Ok(match &vs[0] {
-                        Some(s) => {
+                        Some(s) if !s.is_empty() => {
                             let decoded = unescape_vcf_string(py, s)?;
                             PyString::new(py, &decoded).into_any().unbind()
                         }
-                        None => py.None(),
+                        _ => py.None(),
                     });
                 }
                 let elems: Vec<Py<PyAny>> = vs
                     .iter()
                     .map(|x| match x {
-                        Some(s) => {
+                        Some(s) if !s.is_empty() => {
                             let decoded = unescape_vcf_string(py, s)?;
                             Ok(PyString::new(py, &decoded).into_any().unbind())
                         }
-                        None => Ok(py.None()),
+                        _ => Ok(py.None()),
                     })
                     .collect::<PyResult<_>>()?;
                 Ok(PyTuple::new(py, elems)?.into_any().unbind())
@@ -641,15 +666,28 @@ fn sample_value_to_py(
             }
         }
         SampleValue::String(s) => {
-            if s.is_empty() || s == "." {
-                return Ok(py.None());
+            if s.is_empty() {
+                if single {
+                    return Ok(py.None());
+                }
+                return Ok(PyTuple::new(py, [py.None()])?.into_any().unbind());
             }
             let decoded = unescape_vcf_string(py, s)?;
             let values: Vec<&str> = decoded.split(',').collect();
             if single && values.len() == 1 {
                 Ok(PyString::new(py, &decoded).into_any().unbind())
             } else {
-                Ok(PyTuple::new(py, values)?.into_any().unbind())
+                let elems: Vec<Py<PyAny>> = values
+                    .into_iter()
+                    .map(|v| {
+                        if v.is_empty() {
+                            py.None()
+                        } else {
+                            PyString::new(py, v).into_any().unbind()
+                        }
+                    })
+                    .collect();
+                Ok(PyTuple::new(py, elems)?.into_any().unbind())
             }
         }
         SampleValue::Array(arr) => match arr {
@@ -714,7 +752,7 @@ fn sample_value_to_py(
             SampleArray::String(vs) => {
                 if single && vs.len() == 1 {
                     return Ok(match &vs[0] {
-                        Some(s) if !s.is_empty() && s != "." => {
+                        Some(s) if !s.is_empty() => {
                             let decoded = unescape_vcf_string(py, s)?;
                             PyString::new(py, &decoded).into_any().unbind()
                         }
@@ -724,7 +762,7 @@ fn sample_value_to_py(
                 let elems: Vec<Py<PyAny>> = vs
                     .iter()
                     .map(|x| match x {
-                        Some(s) if !s.is_empty() && s != "." => {
+                        Some(s) if !s.is_empty() => {
                             let decoded = unescape_vcf_string(py, s)?;
                             Ok(PyString::new(py, &decoded).into_any().unbind())
                         }
@@ -931,7 +969,15 @@ fn build_new_record(
     }
 
     if let Some(s) = stop {
-        set_record_stop(&mut rec, s);
+        let is_symbolic = rec.alternate_bases().as_ref().is_empty()
+            || rec.alternate_bases().as_ref().iter().any(|a| {
+                a.as_deref().is_some_and(|al| {
+                    al.starts_with('<') || al == "*" || al.contains('[') || al.contains(']')
+                })
+            });
+        if is_symbolic {
+            set_record_stop(&mut rec, s);
+        }
     }
     if let Some(id_str) = id {
         let escaped = escape_py_vcf_string(id_str);
@@ -1197,6 +1243,7 @@ pub struct PyVariantHeaderContig {
     name: String,
     length: Option<usize>,
     id: usize,
+    header: Arc<Mutex<vcf::Header>>,
 }
 
 #[pymethods]
@@ -1218,6 +1265,15 @@ impl PyVariantHeaderContig {
 
     #[getter]
     fn header_record(&self) -> PyVariantHeaderRecord {
+        let prefix = format!("##contig=<ID={}", self.name);
+        if let Ok(lines) = header_meta_lines(&lock_unpoison(&self.header))
+            && let Some(line) = lines.into_iter().find(|l| {
+                l.strip_prefix(&prefix)
+                    .is_some_and(|rest| rest.starts_with(',') || rest.starts_with('>'))
+            })
+        {
+            return PyVariantHeaderRecord { line };
+        }
         let line = match self.length {
             Some(len) => format!("##contig=<ID={},length={len}>", self.name),
             None => format!("##contig=<ID={}>", self.name),
@@ -1298,6 +1354,7 @@ impl PyVariantHeaderContigs {
                 name: name.clone(),
                 length: map.length(),
                 id: i,
+                header: Arc::clone(&self.header),
             })
             .collect()
     }
@@ -1314,19 +1371,37 @@ impl PyVariantHeaderContigs {
                         name: name.clone(),
                         length: map.length(),
                         id: i,
+                        header: Arc::clone(&self.header),
                     },
                 )
             })
             .collect()
     }
 
-    #[pyo3(signature = (name, length=None))]
-    fn add(&self, name: &str, length: Option<usize>) -> PyResult<()> {
+    #[pyo3(signature = (id, length=None, **kwargs))]
+    fn add(
+        &self,
+        id: &str,
+        length: Option<usize>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<()> {
         let mut h = lock_unpoison(&self.header);
-        let line = match length {
-            Some(len) => format!("##contig=<ID={name},length={len}>"),
-            None => format!("##contig=<ID={name}>"),
-        };
+        let mut parts = vec![format!("ID={id}")];
+        if let Some(len) = length {
+            parts.push(format!("length={len}"));
+        }
+        if let Some(kw) = kwargs {
+            for (k, v) in kw.iter() {
+                if v.is_none() {
+                    continue;
+                }
+                let ks: String = k.extract()?;
+                let vs: String = escape_py_vcf_string(&v.str()?.extract::<String>()?);
+                let escaped = vs.replace('\\', "\\\\").replace('"', "\\\"");
+                parts.push(format!("{ks}=\"{escaped}\""));
+            }
+        }
+        let line = format!("##contig=<{}>", parts.join(","));
         header_add_line(&mut h, &line).map_err(io_err)
     }
 
@@ -1359,6 +1434,7 @@ impl PyVariantHeaderContigs {
                     name: k.clone(),
                     length: map.length(),
                     id: idx,
+                    header: Arc::clone(&self.header),
                 });
             }
             return Err(PyKeyError::new_err(format!("contig {name:?} not found")));
@@ -1376,6 +1452,7 @@ impl PyVariantHeaderContigs {
                     name: k.clone(),
                     length: map.length(),
                     id: idx as usize,
+                    header: Arc::clone(&self.header),
                 });
             }
             return Err(PyIndexError::new_err("contig index out of range"));
@@ -2067,6 +2144,41 @@ impl PyVariantHeaderRecord {
         Ok(default.unwrap_or_else(|| py.None()))
     }
 
+    #[getter]
+    fn attrs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let items = self.items(py)?;
+        let pairs: Vec<Bound<'py, PyTuple>> = items
+            .into_iter()
+            .map(|(k, v)| PyTuple::new(py, [k, v]))
+            .collect::<PyResult<_>>()?;
+        PyTuple::new(py, pairs)
+    }
+
+    #[pyo3(signature = (key, default=PopArg::Missing))]
+    fn pop(&self, key: &str, default: PopArg) -> PyResult<Py<PyAny>> {
+        if self.__contains__(key) {
+            return Err(PyTypeError::new_err(
+                "'VariantHeaderRecord' object does not support item deletion",
+            ));
+        }
+        match default {
+            PopArg::Value(v) => Ok(v),
+            PopArg::Missing => Err(PyKeyError::new_err(key.to_owned())),
+        }
+    }
+
+    #[pyo3(signature = (items=None, /, **kwargs))]
+    fn update(
+        &self,
+        items: Option<&Bound<'_, PyAny>>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<()> {
+        let _ = (items, kwargs);
+        Err(PyTypeError::new_err(
+            "'VariantHeaderRecord' object does not support item assignment",
+        ))
+    }
+
     fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<String> {
         if let Some(attrs) = self.parsed_attrs()
             && let Some((_, v)) = attrs.into_iter().find(|(k, _)| k == key)
@@ -2125,8 +2237,8 @@ impl PyVariantHeader {
 
 #[pymethods]
 impl PyVariantHeader {
-    fn merge(&self, other: &PyVariantHeader) -> PyResult<()> {
-        let incoming = other.clone_header();
+    fn merge(&self, header: &PyVariantHeader) -> PyResult<()> {
+        let incoming = header.clone_header();
         let mut target = lock_unpoison(&self.inner);
         let existing = header_meta_lines(&target).map_err(io_err)?;
         for line in header_meta_lines(&incoming).map_err(io_err)? {
@@ -2530,10 +2642,10 @@ impl PyVariantRecordFilter {
         lock_py(&self.inner, py).filter_keys()
     }
 
-    fn add(&self, py: Python<'_>, name: &Bound<'_, PyAny>) -> PyResult<()> {
-        let s: String = if let Ok(st) = name.cast::<PyString>() {
+    fn add(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<()> {
+        let s: String = if let Ok(st) = key.cast::<PyString>() {
             st.to_str()?.to_owned()
-        } else if let Ok(b) = name.cast::<PyBytes>() {
+        } else if let Ok(b) = key.cast::<PyBytes>() {
             match std::str::from_utf8(b.as_bytes()) {
                 Ok(v) => v.to_owned(),
                 Err(_) => {
@@ -2594,7 +2706,7 @@ impl PyVariantRecordFilter {
             let guard = lock_py(&self.inner, py);
             let filters = guard.filter_keys();
             let resolved = if let Ok(s) = key.extract::<String>() {
-                if !filters.iter().any(|f| f == &s) {
+                if !filters.iter().any(|f| f == &s) && !(s == "PASS" && filters.is_empty()) {
                     return Err(PyKeyError::new_err(format!("filter {s:?} not present")));
                 }
                 s
@@ -2641,9 +2753,18 @@ impl PyVariantRecordFilter {
     fn __contains__(&self, py: Python<'_>, name: &str) -> bool {
         let guard = lock_py(&self.inner, py);
         match &guard.storage {
-            RecordStorage::Decoded(rec) => rec.filters().as_ref().contains(name),
-            RecordStorage::RawBcf(raw) => raw.filter_keys().contains(&name),
-            RecordStorage::RawVcf(raw) => raw.filter_keys().contains(&name.as_bytes()),
+            RecordStorage::Decoded(rec) => {
+                let f = rec.filters().as_ref();
+                (name == "PASS" && f.is_empty()) || f.contains(name)
+            }
+            RecordStorage::RawBcf(raw) => {
+                let keys = raw.filter_keys();
+                (name == "PASS" && keys.is_empty()) || keys.contains(&name)
+            }
+            RecordStorage::RawVcf(raw) => {
+                let keys = raw.filter_keys();
+                (name == "PASS" && keys.is_empty()) || keys.contains(&name.as_bytes())
+            }
         }
     }
 
@@ -2719,16 +2840,12 @@ impl PyVariantRecordInfo {
         Ok(())
     }
 
-    #[pyo3(signature = (key, *default))]
-    fn pop(&self, py: Python<'_>, key: &str, default: &Bound<'_, PyTuple>) -> PyResult<Py<PyAny>> {
-        if default.len() > 1 {
-            return Err(PyTypeError::new_err("pop expected at most 2 arguments"));
-        }
+    #[pyo3(signature = (key, default=PopArg::Missing))]
+    fn pop(&self, py: Python<'_>, key: &str, default: PopArg) -> PyResult<Py<PyAny>> {
         if !self.__contains__(py, key) {
-            return if default.is_empty() {
-                Err(PyKeyError::new_err(key.to_owned()))
-            } else {
-                Ok(default.get_item(0)?.unbind())
+            return match default {
+                PopArg::Value(v) => Ok(v),
+                PopArg::Missing => Err(PyKeyError::new_err(key.to_owned())),
             };
         }
         let value = self.__getitem__(py, key)?;
@@ -3183,16 +3300,12 @@ impl PyVariantRecordSample {
         Ok(())
     }
 
-    #[pyo3(signature = (key, *default))]
-    fn pop(&self, py: Python<'_>, key: &str, default: &Bound<'_, PyTuple>) -> PyResult<Py<PyAny>> {
-        if default.len() > 1 {
-            return Err(PyTypeError::new_err("pop expected at most 2 arguments"));
-        }
+    #[pyo3(signature = (key, default=PopArg::Missing))]
+    fn pop(&self, py: Python<'_>, key: &str, default: PopArg) -> PyResult<Py<PyAny>> {
         if !self.__contains__(py, key) {
-            return if default.is_empty() {
-                Err(PyKeyError::new_err(key.to_owned()))
-            } else {
-                Ok(default.get_item(0)?.unbind())
+            return match default {
+                PopArg::Value(v) => Ok(v),
+                PopArg::Missing => Err(PyKeyError::new_err(key.to_owned())),
             };
         }
         let value = self.__getitem__(py, key)?;
@@ -3485,7 +3598,12 @@ impl PyVariantRecordSample {
 
     #[getter]
     fn allele_indices(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.get(py, "GT", None)
+        let val = self.get(py, "GT", None)?;
+        if val.is_none(py) {
+            Ok(PyTuple::empty(py).into_any().unbind())
+        } else {
+            Ok(val)
+        }
     }
 
     #[getter]
@@ -4940,13 +5058,13 @@ impl PyVariantFile {
         Ok(())
     }
 
-    fn get_tid(&self, name: &str) -> PyResult<i64> {
+    fn get_tid(&self, reference: &str) -> PyResult<i64> {
         if self.closed() {
             return Err(closed_err());
         }
         Ok(lock_unpoison(&self.header)
             .contigs()
-            .get_index_of(name)
+            .get_index_of(reference)
             .map(|n| n as i64)
             .unwrap_or(-1))
     }
@@ -4964,8 +5082,8 @@ impl PyVariantFile {
     fn is_valid_tid(&self, tid: i64) -> bool {
         tid >= 0 && (tid as usize) < lock_unpoison(&self.header).contigs().len()
     }
-    fn is_valid_reference_name(&self, name: &str) -> bool {
-        lock_unpoison(&self.header).contigs().contains_key(name)
+    fn is_valid_reference_name(&self, contig: &str) -> bool {
+        lock_unpoison(&self.header).contigs().contains_key(contig)
     }
 
     fn copy(&self, py: Python<'_>) -> PyResult<Py<Self>> {
@@ -5214,11 +5332,16 @@ impl PyVariantFile {
             Some(obj) if !obj.is_none() => Some(extract_path(obj)?),
             _ => None,
         };
-        let discovered_idx =
-            explicit_idx.or_else(|| path_opt.as_deref().and_then(VariantIndex::discover));
-        let loaded_index = match discovered_idx.as_deref() {
-            Some(ip) => Some(VariantIndex::load(ip).map_err(io_err)?),
-            None => None,
+        let (discovered_idx, loaded_index) = if let Some(ip) = explicit_idx {
+            let idx = VariantIndex::load(&ip).map_err(io_err)?;
+            (Some(ip), Some(idx))
+        } else if let Some(ip) = path_opt.as_deref().and_then(VariantIndex::discover) {
+            match VariantIndex::load(&ip) {
+                Ok(idx) => (Some(ip), Some(idx)),
+                Err(_) => (None, None),
+            }
+        } else {
+            (None, None)
         };
 
         // Match htslib: populate missing header contigs from an attached VCF index.
@@ -5505,11 +5628,16 @@ impl PyVariantFile {
         }
     }
 
-    fn seek(&self, pos: u64) -> PyResult<u64> {
+    #[pyo3(signature = (offset, whence=0))]
+    fn seek(&self, offset: u64, whence: i32) -> PyResult<u64> {
         let mut guard = self.lock_state()?;
         let st = guard.as_mut().ok_or_else(closed_err)?;
         match &mut st.handle {
-            IoHandle::Reader { reader, .. } => io_detached(|| reader.seek(pos)),
+            IoHandle::Reader { reader, .. } => match whence {
+                0 => io_detached(|| reader.seek(offset)),
+                1 if offset == 0 => io_detached(|| reader.tell()),
+                _ => Err(PyValueError::new_err("unsupported seek whence")),
+            },
             IoHandle::Writer { .. } => Err(PyValueError::new_err(
                 "seek() is not supported in write mode",
             )),

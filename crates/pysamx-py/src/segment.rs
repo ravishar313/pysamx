@@ -1307,17 +1307,17 @@ impl PyAlignedSegment {
         blocks
     }
 
-    fn get_overlap(&self, start: i64, stop: i64) -> Option<i64> {
+    fn get_overlap(&self, start: i64, end: i64) -> Option<i64> {
         if self.bam.cigar.is_empty() {
             return None;
         }
-        if stop <= start {
+        if end <= start {
             return Some(0);
         }
         let mut total = 0i64;
         for (bs, be) in self.get_blocks() {
             let lo = bs.max(start);
-            let hi = be.min(stop);
+            let hi = be.min(end);
             if hi > lo {
                 total += hi - lo;
             }
@@ -1766,11 +1766,11 @@ impl PyAlignedSegment {
     #[classmethod]
     fn fromstring(
         _cls: &Bound<'_, PyType>,
-        sam_line: &str,
+        sam: &str,
         header: &Bound<'_, PyAlignmentHeader>,
     ) -> PyResult<Self> {
         let hdr_arc = header.borrow().arc();
-        let mut text = sam_line.trim_end_matches('\n').to_string();
+        let mut text = sam.trim_end_matches('\n').to_string();
         text.push('\n');
         let mut cursor = Cursor::new(text.as_bytes());
         let mut reader = sam::io::Reader::new(&mut cursor);

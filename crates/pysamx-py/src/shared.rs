@@ -283,6 +283,53 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
+/// Return whether `path` is a remote URL, including htslib's `s3+http://` / `s3+https://` aliases.
+pub fn is_remote_url(path: &str) -> bool {
+    samx_core::remote::is_url(path)
+        || path.starts_with("s3+http://")
+        || path.starts_with("s3+https://")
+}
+
+/// Normalize htslib-style `s3+http://` / `s3+https://` URLs (and `HTS_S3_HOST` /
+/// `HTS_S3_ADDRESS_STYLE` overrides) into URLs accepted by `samx_core::remote`.
+pub fn resolve_remote_url(raw: &str) -> String {
+    let (scheme, rest) = if let Some(r) = raw.strip_prefix("s3+http://") {
+        ("http", r)
+    } else if let Some(r) = raw.strip_prefix("s3+https://") {
+        ("https", r)
+    } else {
+        return raw.to_owned();
+    };
+    let rest = match rest.split_once('@') {
+        Some((creds, after)) if !creds.contains('/') => after,
+        _ => rest,
+    };
+    let host = std::env::var("HTS_S3_HOST").ok().filter(|v| !v.is_empty());
+    let path_style = std::env::var("HTS_S3_ADDRESS_STYLE")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("path"));
+    if let Some(host) = host {
+        let host = host.trim_end_matches('/');
+        if path_style {
+            return format!("{scheme}://{host}/{rest}");
+        }
+        if let Some((bucket, key)) = rest.split_once('/') {
+            return format!("{scheme}://{bucket}.{host}/{key}");
+        }
+        return format!("{scheme}://{host}/{rest}");
+    }
+    if scheme == "https" {
+        return format!("s3://{rest}");
+    }
+    if path_style {
+        format!("http://s3.amazonaws.com/{rest}")
+    } else if let Some((bucket, key)) = rest.split_once('/') {
+        format!("http://{bucket}.s3.amazonaws.com/{key}")
+    } else {
+        format!("http://s3.amazonaws.com/{rest}")
+    }
+}
+
 /// Map Rust `io::Error` to idiomatic Python exceptions matching `pysam`.
 pub fn io_err(e: io::Error) -> PyErr {
     match e.kind() {
@@ -293,6 +340,16 @@ pub fn io_err(e: io::Error) -> PyErr {
         }
         _ => PyOSError::new_err(e.to_string()),
     }
+}
+
+/// Map remote URL open errors to `OSError(errno.EINVAL, ...)` for malformed URLs
+/// (matching `htslib` / `pysam`'s `test_remote_GCS` contract).
+pub fn remote_io_err(path: &str, e: io::Error) -> PyErr {
+    if is_remote_url(path) && e.kind() == io::ErrorKind::InvalidInput {
+        // EINVAL is 22 on Linux, macOS, and Windows MSVCRT.
+        return PyOSError::new_err((22i32, e.to_string()));
+    }
+    io_err(e)
 }
 
 /// Construct an empty valid `Bam` matching `pysam.AlignedSegment()` defaults

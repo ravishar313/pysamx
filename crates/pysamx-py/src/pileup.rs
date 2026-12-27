@@ -95,23 +95,23 @@ impl PyPileupRead {
     }
 
     #[getter]
-    fn is_del(&self) -> bool {
-        self.is_del
+    fn is_del(&self) -> i32 {
+        i32::from(self.is_del)
     }
 
     #[getter]
-    fn is_refskip(&self) -> bool {
-        self.is_refskip
+    fn is_refskip(&self) -> i32 {
+        i32::from(self.is_refskip)
     }
 
     #[getter]
-    fn is_head(&self) -> bool {
-        self.is_head
+    fn is_head(&self) -> i32 {
+        i32::from(self.is_head)
     }
 
     #[getter]
-    fn is_tail(&self) -> bool {
-        self.is_tail
+    fn is_tail(&self) -> i32 {
+        i32::from(self.is_tail)
     }
 
     fn __str__(&self) -> String {

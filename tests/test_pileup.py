@@ -76,7 +76,8 @@ def test_pileup_read_fields_and_deletions() -> None:
     for dr in del_reads:
         assert dr.query_position is None
         assert dr.query_position_or_next >= 0
-        assert dr.is_refskip is False
+        assert dr.is_refskip == 0 and type(dr.is_refskip) is int
+        assert dr.is_del == 1 and type(dr.is_del) is int
     assert "" in c_del.get_query_sequences(False, False, False)
     assert "*" in c_del.get_query_sequences(False, False, True)
 

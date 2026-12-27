@@ -494,21 +494,8 @@ pysam.tabix_index('/work/pysamx_out.bcf', preset='vcf', csi=True, force=True)
 print(json.dumps({'vcfgz': vcfgz, 'bcf': bcf}))
 """
     res = _run_oracle(image, tmp_path, oracle_script)
-    # noodles encodes missing String FORMAT values as '.' in both VCF.gz and BCF, which htslib
-    # reads back as '.' rather than None; normalize only that field for cross-read comparison.
-    def _norm_ft(recs):
-        return [
-            {
-                **r,
-                "samples": {
-                    sn: {**sv, **({"FT": None} if sv.get("FT") == "." else {})}
-                    for sn, sv in r["samples"].items()
-                },
-            }
-            for r in recs
-        ]
-    assert _norm_ft(res["vcfgz"]) == expected
-    assert _norm_ft(res["bcf"]) == expected
+    assert res["vcfgz"] == expected
+    assert res["bcf"] == expected
 
     # Now verify pysamx indexed fetch via .tbi on VCF.gz and .csi on BCF!
     with VariantFile(out_vcfgz, "r") as vf:

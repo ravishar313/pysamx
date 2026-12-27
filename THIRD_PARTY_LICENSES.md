@@ -273,7 +273,7 @@ Jarek Duda's paper: http://arxiv.org/abs/1311.2540
 | rustls | 0.23.49 | Apache-2.0 OR ISC OR MIT |
 | rustls-pki-types | 1.16.0 | MIT OR Apache-2.0 |
 | rustls-webpki | 0.103.17 | ISC |
-| samx-core | 0.2.0 | MIT OR Apache-2.0 |
+| samx-core | 0.3.2 | MIT OR Apache-2.0 |
 | serde | 1.0.230 | MIT OR Apache-2.0 |
 | serde_core | 1.0.230 | MIT OR Apache-2.0 |
 | sha2 | 0.11.3 | MIT OR Apache-2.0 |
@@ -4216,7 +4216,7 @@ The files under third-party/chromium are licensed as described in
 third-party/chromium/LICENSE.
 ```
 
-**Used by:** samx-core 0.2.0
+**Used by:** samx-core 0.3.2
 
 ```text
 MIT License

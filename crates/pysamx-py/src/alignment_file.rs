@@ -15,8 +15,8 @@ use noodles::sam::alignment::RecordBuf;
 use noodles::{bgzf, cram, sam};
 use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{
-    PyAttributeError, PyFileNotFoundError, PyIndexError, PyKeyError, PyOSError, PyTypeError,
-    PyValueError,
+    PyAttributeError, PyFileNotFoundError, PyIndexError, PyKeyError, PyNotImplementedError,
+    PyOSError, PyTypeError, PyUserWarning, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
@@ -35,8 +35,9 @@ use crate::header::PyAlignmentHeader;
 use crate::segment::PyAlignedSegment;
 use crate::shared::{
     PyCallableBool, PyHTSFile, PyStreamOwner, bam_to_disk_bytes, bam_to_record_buf, catch_index,
-    io_err, load_bam_index, lock_no_reenter, lock_no_reenter_detached, record_buf_to_bam,
-    register_open_writer, sam_record_buf_to_bam, unregister_open_writer,
+    io_err, is_remote_url, load_bam_index, lock_no_reenter, lock_no_reenter_detached,
+    record_buf_to_bam, register_open_writer, remote_io_err, resolve_remote_url,
+    sam_record_buf_to_bam, unregister_open_writer,
 };
 
 const CLOSED_ERR: &str = "I/O operation on closed file";
@@ -291,9 +292,25 @@ unsafe impl Send for SendRawBamQuery {}
 enum Target {
     Path(String),
     #[cfg(unix)]
-    Fd(std::fs::File),
+    Fd(std::fs::File, Option<String>),
     BytesIO(SharedBuffer),
-    FileLike(Py<PyAny>),
+    FileLike(Py<PyAny>, Option<String>),
+}
+
+fn extract_fileobj_path(obj: &Bound<'_, PyAny>) -> Option<String> {
+    let name_obj = obj.getattr("name").ok()?;
+    let path = if let Ok(s) = name_obj.extract::<String>() {
+        s
+    } else if let Ok(b) = name_obj.cast::<PyBytes>() {
+        std::str::from_utf8(b.as_bytes()).ok()?.to_owned()
+    } else {
+        return None;
+    };
+    if !path.is_empty() && Path::new(&path).is_file() {
+        Some(path)
+    } else {
+        None
+    }
 }
 
 #[cfg(unix)]
@@ -342,7 +359,7 @@ fn extract_target(py: Python<'_>, obj: &Bound<'_, PyAny>, is_write: bool) -> PyR
     if !obj.is_instance_of::<pyo3::types::PyBool>()
         && let Ok(fd) = obj.extract::<i32>()
     {
-        return Ok(Target::Fd(dup_fd_to_file(py, fd)?));
+        return Ok(Target::Fd(dup_fd_to_file(py, fd)?, None));
     }
     // In-memory `io.BytesIO` fast path for reads.
     if !is_write {
@@ -354,6 +371,7 @@ fn extract_target(py: Python<'_>, obj: &Bound<'_, PyAny>, is_write: bool) -> PyR
             return Ok(Target::BytesIO(SharedBuffer::from_vec_at(raw_bytes, pos)));
         }
     }
+    let fileobj_path = extract_fileobj_path(obj);
     // Real OS-backed Python file objects (including text-mode `open(bam, "r")` passed to `mode="rb"`).
     #[cfg(unix)]
     if let Ok(fd_obj) = obj.call_method0("fileno")
@@ -364,12 +382,22 @@ fn extract_target(py: Python<'_>, obj: &Bound<'_, PyAny>, is_write: bool) -> PyR
             let _ = obj.call_method0("flush");
         }
         if let Ok(file) = dup_fd_to_file(py, fd) {
-            return Ok(Target::Fd(file));
+            return Ok(Target::Fd(file, fileobj_path));
         }
+    }
+    // Text streams without a backing OS descriptor (e.g. `io.StringIO`) match pysam's
+    // `NotImplementedError` rather than failing on byte extraction.
+    if let Ok(io_mod) = py.import("io")
+        && let Ok(text_io_cls) = io_mod.getattr("TextIOBase")
+        && obj.is_instance(&text_io_cls).unwrap_or(false)
+    {
+        return Err(PyNotImplementedError::new_err(
+            "access from StringIO objects not supported",
+        ));
     }
     let required_attr = if is_write { "write" } else { "read" };
     if obj.hasattr(required_attr)? {
-        return Ok(Target::FileLike(obj.clone().unbind()));
+        return Ok(Target::FileLike(obj.clone().unbind(), fileobj_path));
     }
     Err(PyTypeError::new_err(
         "expected str, bytes, os.PathLike, file descriptor, or file-like object",
@@ -1689,6 +1717,7 @@ impl AlignmentWriterFinalizer {
 #[pyclass(subclass, name = "AlignmentFile", module = "pysamx", extends = PyHTSFile)]
 pub struct PyAlignmentFile {
     filename: Option<String>,
+    backing_path: Option<String>,
     mode: String,
     is_write: bool,
     format: StreamFormat,
@@ -1777,7 +1806,7 @@ impl PyAlignmentFile {
             return Err(closed_err());
         }
         Ok((
-            self.filename.clone(),
+            self.backing_path.clone(),
             self.index_path.clone(),
             self.reference_filename.clone(),
             Arc::clone(&self.header),
@@ -1793,15 +1822,20 @@ impl PyAlignmentFile {
         self.closed.load(Ordering::Acquire)
     }
 
+    fn indexable_path(&self) -> Option<&str> {
+        self.backing_path.as_deref()
+    }
+
     fn is_remote(&self) -> bool {
-        self.filename
-            .as_deref()
-            .is_some_and(samx_core::remote::is_url)
+        self.backing_path.as_deref().is_some_and(is_remote_url)
     }
 
     fn effective_index_path(&self) -> Option<PathBuf> {
         if self.is_remote() {
-            let path = self.filename.as_deref()?;
+            let path = self.indexable_path()?;
+            if path.starts_with("htsget://") {
+                return None;
+            }
             if let Some(p) = &self.index_path {
                 return Some(PathBuf::from(p));
             }
@@ -1825,7 +1859,7 @@ impl PyAlignmentFile {
             let pb = PathBuf::from(p);
             return pb.exists().then_some(pb);
         }
-        let path = self.filename.as_deref()?;
+        let path = self.indexable_path()?;
         match self.format {
             StreamFormat::Bam | StreamFormat::SamGz => find_index(path, ".bai"),
             StreamFormat::Cram => find_index(path, ".crai"),
@@ -1844,7 +1878,7 @@ impl PyAlignmentFile {
             .collect();
         match self.format {
             StreamFormat::Bam | StreamFormat::SamGz => {
-                let path = self.filename.as_deref().ok_or_else(|| {
+                let path = self.indexable_path().ok_or_else(|| {
                     PyValueError::new_err("index statistics require a file with an index")
                 })?;
                 let idx = catch_index(|| load_bam_index(path, self.index_path.as_deref()))
@@ -1965,12 +1999,12 @@ impl PyAlignmentFile {
                     })
                     .transpose()?;
                 let input = open_input_from_source(
-                    self.filename.as_deref(),
+                    self.indexable_path(),
                     self.bytes_buf.as_ref(),
                     self.py_file.as_ref(),
                 )
                 .map_err(io_err)?;
-                let name_hint = self.filename.as_deref().unwrap_or("-");
+                let name_hint = self.indexable_path().unwrap_or("-");
                 let (reader, _, _) = open_seq_reader(
                     input,
                     Some(self.format),
@@ -2024,12 +2058,12 @@ impl PyAlignmentFile {
                     })
                     .transpose()?;
                 let input = open_input_from_source(
-                    self.filename.as_deref(),
+                    self.indexable_path(),
                     self.bytes_buf.as_ref(),
                     self.py_file.as_ref(),
                 )
                 .map_err(io_err)?;
-                let name_hint = self.filename.as_deref().unwrap_or("-");
+                let name_hint = self.indexable_path().unwrap_or("-");
                 let (reader, _, _) = open_seq_reader(
                     input,
                     Some(self.format),
@@ -2080,12 +2114,12 @@ impl PyAlignmentFile {
         }
 
         // Indexed region / unmapped fetch requires a filesystem/URL path + index.
-        let Some(path) = self.filename.as_deref() else {
+        let Some(path) = self.indexable_path() else {
             return Err(PyValueError::new_err(
                 "random access fetch is only supported on indexed files",
             ));
         };
-        let is_remote = samx_core::remote::is_url(path);
+        let is_remote = is_remote_url(path);
         let is_http = path.starts_with("http://") || path.starts_with("https://");
         if !is_remote && self.effective_index_path().is_none() {
             return Err(PyValueError::new_err(
@@ -2486,8 +2520,8 @@ impl PyAlignmentFile {
                     (Some(p), out, None, extra_t)
                 }
                 #[cfg(unix)]
-                Target::Fd(file) => (None, Box::new(file), None, extra_t),
-                Target::FileLike(obj) => {
+                Target::Fd(file, _) => (None, Box::new(file), None, extra_t),
+                Target::FileLike(obj, _) => {
                     let obj = Arc::new(obj);
                     let (sw, pyw) = SharedPyWriter::new(Arc::downgrade(&obj));
                     py_file = Some(Py::new(py, PyStreamOwner::new(obj))?);
@@ -2535,6 +2569,7 @@ impl PyAlignmentFile {
             }
 
             let mut af = Self {
+                backing_path: filename.clone(),
                 filename,
                 mode: mode.to_string(),
                 is_write: true,
@@ -2562,7 +2597,8 @@ impl PyAlignmentFile {
 
         // Read mode
         #[allow(clippy::type_complexity)]
-        let (filename, idx_path, mut input, bytes_buf, py_file): (
+        let (filename, backing_path, idx_path, mut input, bytes_buf, py_file): (
+            Option<String>,
             Option<String>,
             Option<String>,
             SeekableInput,
@@ -2570,18 +2606,34 @@ impl PyAlignmentFile {
             Option<Py<PyStreamOwner>>,
         ) = match target {
             Target::Path(raw_path) => {
-                let (p, suffix_idx) = split_idx_suffix(&raw_path);
-                let idx = explicit_idx.or(suffix_idx);
+                let (raw_p, suffix_idx) = split_idx_suffix(&raw_path);
+                let p = resolve_remote_url(&raw_p);
+                let idx = explicit_idx.or(suffix_idx).map(|i| resolve_remote_url(&i));
                 let s = py
                     .detach(|| samx_core::io::open_stream(&p))
-                    .map_err(io_err)?;
-                (Some(p), idx, SeekableInput::Stream(s), None, None)
+                    .map_err(|e| remote_io_err(&raw_p, e))?;
+                (
+                    Some(p.clone()),
+                    Some(p),
+                    idx,
+                    SeekableInput::Stream(s),
+                    None,
+                    None,
+                )
             }
             #[cfg(unix)]
-            Target::Fd(file) => (None, explicit_idx, SeekableInput::File(file), None, None),
+            Target::Fd(file, fileobj_path) => (
+                None,
+                fileobj_path,
+                explicit_idx,
+                SeekableInput::File(file),
+                None,
+                None,
+            ),
             Target::BytesIO(buf) => {
                 let cur = buf.shared_cursor(buf.position());
                 (
+                    None,
                     None,
                     explicit_idx,
                     SeekableInput::Custom(Box::new(cur)),
@@ -2589,7 +2641,7 @@ impl PyAlignmentFile {
                     None,
                 )
             }
-            Target::FileLike(obj) => {
+            Target::FileLike(obj, fileobj_path) => {
                 let obj = Arc::new(obj);
                 let r = PyFileReader {
                     obj: Arc::downgrade(&obj),
@@ -2598,6 +2650,7 @@ impl PyAlignmentFile {
                 let owner = Py::new(py, PyStreamOwner::new(obj))?;
                 (
                     None,
+                    fileobj_path,
                     explicit_idx,
                     SeekableInput::Custom(Box::new(r)),
                     None,
@@ -2607,7 +2660,7 @@ impl PyAlignmentFile {
         };
 
         let seekable = input.stream_position().is_ok();
-        let name_hint = filename.as_deref().unwrap_or("-");
+        let name_hint = backing_path.as_deref().unwrap_or("-");
         let ref_clone = reference_filename.clone();
         let (seq_reader, mut hdr, fmt) = py
             .detach(|| {
@@ -2619,7 +2672,7 @@ impl PyAlignmentFile {
                     extra_t,
                 )
             })
-            .map_err(io_err)?;
+            .map_err(|e| remote_io_err(name_hint, e))?;
 
         let has_user_refs = reference_names.is_some() && reference_lengths.is_some();
         if matches!(fmt, StreamFormat::Sam | StreamFormat::SamGz) && has_user_refs {
@@ -2664,6 +2717,7 @@ impl PyAlignmentFile {
 
         let af = Self {
             filename,
+            backing_path,
             mode: mode.to_string(),
             is_write: false,
             format: fmt,
@@ -2895,16 +2949,26 @@ impl PyAlignmentFile {
         self.reference_filename.clone()
     }
 
-    fn check_truncation(&self) -> PyResult<()> {
+    #[pyo3(signature = (ignore_truncation = false))]
+    fn check_truncation(&self, py: Python<'_>, ignore_truncation: bool) -> PyResult<()> {
         if self.is_closed() {
             return Err(closed_err());
         }
         if self.format == StreamFormat::Bam
-            && let Some(path) = self.filename.as_deref()
+            && let Some(path) = self.indexable_path()
             && path != "-"
             && !self.is_remote()
             && !has_bgzf_eof_block(path).map_err(io_err)?
         {
+            if ignore_truncation {
+                let warnings = py.import("warnings")?;
+                let user_warning = py.get_type::<PyUserWarning>();
+                warnings.call_method1(
+                    "warn",
+                    ("no BGZF EOF marker; file may be truncated", user_warning),
+                )?;
+                return Ok(());
+            }
             return Err(PyOSError::new_err(
                 "no BGZF EOF marker; file may be truncated",
             ));
@@ -3065,11 +3129,11 @@ impl PyAlignmentFile {
             .ok_or_else(|| PyKeyError::new_err(format!("unknown reference {reference}")))
     }
 
-    fn is_valid_reference_name(&self, reference: &str) -> bool {
+    fn is_valid_reference_name(&self, contig: &str) -> bool {
         self.header
             .parsed()
             .reference_sequences()
-            .contains_key(reference.as_bytes())
+            .contains_key(contig.as_bytes())
     }
 
     fn has_index(&self, py: Python<'_>) -> bool {
@@ -3218,7 +3282,7 @@ impl PyAlignmentFile {
         if self.is_write {
             return Err(PyValueError::new_err("file is not open for reading"));
         }
-        let Some(path) = self.filename.as_deref() else {
+        let Some(path) = self.indexable_path() else {
             return Err(PyValueError::new_err(
                 "fetch_arrow requires a path-backed AlignmentFile",
             ));
@@ -3269,7 +3333,7 @@ impl PyAlignmentFile {
         if self.is_write {
             return Err(PyValueError::new_err("file is not open for reading"));
         }
-        let Some(path) = self.filename.as_deref() else {
+        let Some(path) = self.indexable_path() else {
             return Err(PyValueError::new_err(
                 "fetch_regions requires a path-backed AlignmentFile",
             ));
@@ -3319,7 +3383,7 @@ impl PyAlignmentFile {
         if self.is_write {
             return Err(PyValueError::new_err("file is not open for reading"));
         }
-        let Some(path) = self.filename.as_deref() else {
+        let Some(path) = self.indexable_path() else {
             return Err(PyValueError::new_err(
                 "pileup_numpy requires a path-backed AlignmentFile",
             ));
@@ -3364,12 +3428,12 @@ impl PyAlignmentFile {
             let _parent =
                 lock_no_reenter(&self_.state, &self_.lock_owner_tid, py, "AlignmentFile")?;
             let input = open_input_from_source(
-                self_.filename.as_deref(),
+                self_.indexable_path(),
                 self_.bytes_buf.as_ref(),
                 self_.py_file.as_ref(),
             )
             .map_err(io_err)?;
-            let name_hint = self_.filename.as_deref().unwrap_or("-");
+            let name_hint = self_.indexable_path().unwrap_or("-");
             let (reader, _, _) = open_seq_reader(
                 input,
                 Some(self_.format),
@@ -3578,7 +3642,7 @@ impl PyAlignmentFile {
             if self.is_write {
                 return Err(PyValueError::new_err("file is not open for reading"));
             }
-            if let Some(path) = self.filename.as_deref() {
+            if let Some(path) = self.indexable_path() {
                 match cb {
                     ReadCallback::All => {
                         return crate::fastpaths::count_coverage_numpy_impl(
@@ -3968,6 +4032,8 @@ impl PyAlignmentFile {
         min_mapping_quality = 0,
         compute_baq = true,
         redo_baq = false,
+        mask = None,
+        **kwargs,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn pileup(
@@ -3992,7 +4058,10 @@ impl PyAlignmentFile {
         min_mapping_quality: i32,
         compute_baq: bool,
         redo_baq: bool,
+        mask: Option<i32>,
+        kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<crate::pileup::PyIteratorColumn> {
+        let _ = (mask, kwargs);
         let this = slf.borrow();
         let self_ = &*this;
         if self_.is_write {
@@ -4108,7 +4177,7 @@ impl PyIndexedReads {
         Ok(Self {
             owner: Some(owner),
             lock_owner_tid: Arc::clone(&samfile.lock_owner_tid),
-            filename: samfile.filename.clone(),
+            filename: samfile.backing_path.clone(),
             reference_filename: samfile.reference_filename.clone(),
             format: samfile.format,
             header: Arc::clone(&samfile.header),

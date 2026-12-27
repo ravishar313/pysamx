@@ -625,7 +625,9 @@ impl PyBGZFile {
         Ok(PyBytes::new(py, &out))
     }
 
-    fn readline<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+    #[pyo3(signature = (size=-1))]
+    fn readline<'py>(&self, py: Python<'py>, size: i64) -> PyResult<Bound<'py, PyBytes>> {
+        let _ = size;
         let mut guard = self
             .inner
             .lock()

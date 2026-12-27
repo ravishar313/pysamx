@@ -37,8 +37,8 @@ fn get_verbosity() -> i32 {
 }
 
 #[pyfunction]
-fn set_verbosity(level: i32) -> i32 {
-    pysamx_core::verbosity::set_verbosity(level)
+fn set_verbosity(verbosity: i32) -> i32 {
+    pysamx_core::verbosity::set_verbosity(verbosity)
 }
 
 #[pyfunction]

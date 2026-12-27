@@ -406,7 +406,7 @@ dependencies = [
 [[package]]
 name = "noodles-bam"
 version = "0.100.0"
-source = "git+https://github.com/ravishar313/samx.git?rev=1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c#1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c"
+source = "git+https://github.com/ravishar313/samx.git?rev=bd0ed47097f9bead1571953d72aab1a467f6f552#bd0ed47097f9bead1571953d72aab1a467f6f552"
 dependencies = [
  "bstr",
  "indexmap",
@@ -471,7 +471,7 @@ dependencies = [
 [[package]]
 name = "noodles-cram"
 version = "0.104.0"
-source = "git+https://github.com/ravishar313/samx.git?rev=1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c#1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c"
+source = "git+https://github.com/ravishar313/samx.git?rev=bd0ed47097f9bead1571953d72aab1a467f6f552#bd0ed47097f9bead1571953d72aab1a467f6f552"
 dependencies = [
  "bitflags",
  "bstr",
@@ -504,7 +504,7 @@ dependencies = [
 [[package]]
 name = "noodles-fasta"
 version = "0.70.0"
-source = "git+https://github.com/ravishar313/samx.git?rev=1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c#1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c"
+source = "git+https://github.com/ravishar313/samx.git?rev=bd0ed47097f9bead1571953d72aab1a467f6f552#bd0ed47097f9bead1571953d72aab1a467f6f552"
 dependencies = [
  "bstr",
  "memchr",
@@ -555,7 +555,7 @@ dependencies = [
 [[package]]
 name = "noodles-sam"
 version = "0.95.0"
-source = "git+https://github.com/ravishar313/samx.git?rev=1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c#1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c"
+source = "git+https://github.com/ravishar313/samx.git?rev=bd0ed47097f9bead1571953d72aab1a467f6f552#bd0ed47097f9bead1571953d72aab1a467f6f552"
 dependencies = [
  "bitflags",
  "bstr",
@@ -822,8 +822,8 @@ dependencies = [
 
 [[package]]
 name = "samx-core"
-version = "0.2.0"
-source = "git+https://github.com/ravishar313/samx.git?rev=1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c#1213d34e0da9fd0ebb44f861dadfe52e0dfc5f3c"
+version = "0.3.2"
+source = "git+https://github.com/ravishar313/samx.git?rev=bd0ed47097f9bead1571953d72aab1a467f6f552#bd0ed47097f9bead1571953d72aab1a467f6f552"
 dependencies = [
  "base64",
  "crc32fast",

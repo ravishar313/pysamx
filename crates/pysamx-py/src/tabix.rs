@@ -5,11 +5,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use noodles::csi::binning_index::index::header::Format as IndexFormat;
+use noodles::csi::binning_index::index::header::format::CoordinateSystem;
 use pyo3::basic::CompareOp;
 use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{
     PyAttributeError, PyIndexError, PyKeyError, PyNotImplementedError, PyOSError, PyTypeError,
-    PyValueError,
+    PyUserWarning, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PySlice, PyString, PyTuple};
@@ -1612,6 +1614,11 @@ impl PyGFF3Proxy {
         Ok(d)
     }
 
+    #[pyo3(name = "as_dict")]
+    fn as_dict_snake(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        self.as_dict(py)
+    }
+
     fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
         self.as_dict(py)
     }
@@ -2041,10 +2048,103 @@ impl PyTabixIterator {
     }
 }
 
+const BGZF_EOF_BLOCK: [u8; 28] = [
+    0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02, 0x00,
+    0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+fn has_bgzf_eof_block(path: &str) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len < BGZF_EOF_BLOCK.len() as u64 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-(BGZF_EOF_BLOCK.len() as i64)))?;
+    let mut tail = [0u8; 28];
+    file.read_exact(&mut tail)?;
+    Ok(tail == BGZF_EOF_BLOCK)
+}
+
+fn tabix_file_metadata(handle: &TabixHandle) -> (&'static str, &'static str, String, (i32, i32)) {
+    match handle.meta().format {
+        IndexFormat::Vcf => {
+            let mut ver = (-1, -1);
+            if let Ok(lines) = handle.read_header_lines() {
+                for line in lines {
+                    if let Some(rest) = line.strip_prefix(b"##fileformat=VCFv")
+                        && let Ok(s) = std::str::from_utf8(rest)
+                        && let Some((maj, min)) = s.trim().split_once('.')
+                        && let (Ok(ma), Ok(mi)) = (maj.parse::<i32>(), min.parse::<i32>())
+                    {
+                        ver = (ma, mi);
+                        break;
+                    }
+                }
+            }
+            let desc = if ver.0 >= 0 && ver.1 >= 0 {
+                format!(
+                    "VCF version {}.{} BGZF-compressed variant calling data",
+                    ver.0, ver.1
+                )
+            } else {
+                "VCF BGZF-compressed variant calling data".to_owned()
+            };
+            ("VARIANTS", "VCF", desc, ver)
+        }
+        IndexFormat::Sam => {
+            let mut ver = (-1, -1);
+            if let Ok(lines) = handle.read_header_lines() {
+                for line in lines {
+                    if line.starts_with(b"@HD\t")
+                        && let Ok(s) = std::str::from_utf8(&line)
+                    {
+                        for field in s.split('\t').skip(1) {
+                            if let Some(vn) = field.strip_prefix("VN:")
+                                && let Some((maj, min)) = vn.split_once('.')
+                                && let (Ok(ma), Ok(mi)) = (maj.parse::<i32>(), min.parse::<i32>())
+                            {
+                                ver = (ma, mi);
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            let desc = if ver.0 >= 0 && ver.1 >= 0 {
+                format!(
+                    "SAM version {}.{} BGZF-compressed sequence data",
+                    ver.0, ver.1
+                )
+            } else {
+                "SAM BGZF-compressed sequence data".to_owned()
+            };
+            ("ALIGNMENTS", "SAM", desc, ver)
+        }
+        IndexFormat::Generic(CoordinateSystem::Bed) => (
+            "REGIONS",
+            "BED",
+            "BED BGZF-compressed genomic region data".to_owned(),
+            (-1, -1),
+        ),
+        IndexFormat::Generic(CoordinateSystem::Gff) => (
+            "UNKNOWN",
+            "TEXT_FORMAT",
+            "unknown BGZF-compressed data".to_owned(),
+            (-1, -1),
+        ),
+    }
+}
+
 #[pyclass(name = "TabixFile", module = "pysamx", extends = crate::shared::PyHTSFile, subclass)]
 pub struct PyTabixFile {
     filename: String,
     selected_index: String,
+    category: &'static str,
+    format: &'static str,
+    description: String,
+    version: (i32, i32),
     threads: i32,
     encoding: String,
     default_parser: ParserKind,
@@ -2091,10 +2191,15 @@ impl PyTabixFile {
             .map_err(io_err)?;
 
         let selected_index = handle.index_path().to_owned();
+        let (category, format, description, version) = tabix_file_metadata(&handle);
         Ok(
             PyClassInitializer::from(crate::shared::PyHTSFile::base()).add_subclass(Self {
                 filename: path_str,
                 selected_index,
+                category,
+                format,
+                description,
+                version,
                 threads: threads.max(1),
                 encoding: encoding.to_string(),
                 default_parser,
@@ -2137,6 +2242,60 @@ impl PyTabixFile {
     }
 
     #[getter]
+    fn category(&self) -> &'static str {
+        self.category
+    }
+
+    #[getter]
+    fn compression(&self) -> &'static str {
+        "BGZF"
+    }
+
+    #[getter]
+    fn format(&self) -> &'static str {
+        self.format
+    }
+
+    #[getter]
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    #[getter]
+    fn version(&self) -> (i32, i32) {
+        if self.closed() {
+            (-1, -1)
+        } else {
+            self.version
+        }
+    }
+
+    #[pyo3(signature = (ignore_truncation=false))]
+    fn check_truncation(&self, py: Python<'_>, ignore_truncation: bool) -> PyResult<()> {
+        if self.closed() {
+            return Err(closed_err());
+        }
+        if self.filename != "-"
+            && !self.is_remote()
+            && !has_bgzf_eof_block(&self.filename).map_err(io_err)?
+        {
+            if ignore_truncation {
+                let warnings = py.import("warnings")?;
+                let user_warning = py.get_type::<PyUserWarning>();
+                warnings.call_method1(
+                    "warn",
+                    ("no BGZF EOF marker; file may be truncated", user_warning),
+                )?;
+                return Ok(());
+            }
+            return Err(PyOSError::new_err(
+                "no BGZF EOF marker; file may be truncated",
+            ));
+        }
+        Ok(())
+    }
+
+    #[getter]
     fn is_bam(&self) -> bool {
         false
     }
@@ -2146,11 +2305,11 @@ impl PyTabixFile {
     }
     #[getter]
     fn is_sam(&self) -> bool {
-        false
+        self.format == "SAM"
     }
     #[getter]
     fn is_vcf(&self) -> bool {
-        false
+        self.format == "VCF"
     }
     #[getter]
     fn is_bcf(&self) -> bool {
@@ -2179,8 +2338,8 @@ impl PyTabixFile {
 
     // pysam's TabixFile inherits these HTSFile methods without implementing
     // reference-ID translation. Preserve its NotImplementedError contract.
-    fn get_tid(&self, reference: &str) -> PyResult<i32> {
-        let _ = reference;
+    fn get_tid(&self, contig: &str) -> PyResult<i32> {
+        let _ = contig;
         Err(PyNotImplementedError::new_err(()))
     }
     fn get_reference_name(&self, tid: i32) -> PyResult<String> {
@@ -2191,8 +2350,8 @@ impl PyTabixFile {
         let _ = tid;
         Err(PyNotImplementedError::new_err(()))
     }
-    fn is_valid_reference_name(&self, reference: &str) -> PyResult<bool> {
-        let _ = reference;
+    fn is_valid_reference_name(&self, contig: &str) -> PyResult<bool> {
+        let _ = contig;
         Err(PyNotImplementedError::new_err(()))
     }
 
