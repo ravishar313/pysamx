@@ -1,6 +1,6 @@
 # Known Differences from `pysam 0.24.1`
 
-This document summarizes the deliberate behavioral differences, edge-case divergences, and unimplemented `pysam 0.24.1` API surfaces in `pysamx v0.1.1`.
+This document summarizes the deliberate behavioral differences, edge-case divergences, and unimplemented `pysam 0.24.1` API surfaces in `pysamx v0.1.2`.
 
 ## Behavioral Differences
 
@@ -31,7 +31,7 @@ This document summarizes the deliberate behavioral differences, edge-case diverg
       - `bool(VariantHeader().filters)` reflects header length (`True` due to default `PASS` installed at construction, whereas `pysam` installs `PASS` lazily on first header mutation); write-mode `VariantFile.is_vcf`/`is_bcf`/`format` reflect the opened write format directly.
       - Lenient indexing supersets: `rec.filter[-1]` indexes from the end (`pysam` raises `IndexError`), and `rec.format[0]` / `del rec.format[0]` accept integer positions (`pysam` raises `TypeError`).
       - `VariantFile.fetch` accepts `stop >= 2^31` leniently (clamped to index bounds, whereas `pysam` raises).
-12. **`__version__` / `__htslib_version__`:** `__version__` reports the `pysamx` version (`"0.1.1"`); pass `install_as_pysam(compat_version=True)` if downstream code checks `pysam.__version__ >= "0.20"`. `__samtools_version__` and `__htslib_version__` report `"1.25"` (matching `samx-core`).
+12. **`__version__` / `__htslib_version__`:** `__version__` reports the `pysamx` version (`"0.1.2"`); pass `install_as_pysam(compat_version=True)` if downstream code checks `pysam.__version__ >= "0.20"`. `__samtools_version__` and `__htslib_version__` report `"1.25"` (matching `samx-core`).
 13. **64-bit unsigned integer safety vs 32-bit `pysam` overflow:** `AlignedSegment` preserves exact values for `I`-type aux tags `>= 2^31` and 32-bit-overflowing synthetic CIGAR sums (e.g., `capwrap.sam`), whereas `pysam 0.24.1` wraps signed 32-bit integers to negative values.
 14. **`VariantFile.fetch()` region extensions:** `region="chr1:200"` is parsed as an open-ended interval `[200, end]` and unbraced colon-containing contigs (e.g., `HLA-A*01:01`) are matched against header contigs first (matching `TabixFile`/`FastaFile`/htslib specs; `pysam 0.24.1` raises `IndexError` on these two forms).
 15. **Minor Alignment / Header / Tabix / BGZF / Constant details:**
@@ -44,7 +44,7 @@ This document summarizes the deliberate behavioral differences, edge-case diverg
 
 ## Unimplemented `pysam 0.24.1` API Surfaces
 
-The following legacy, internal, or htslib-specific `pysam 0.24.1` symbols and attributes are not implemented in `pysamx v0.1.1` (verified programmatically against live `pysam 0.24.1`):
+The following legacy, internal, or htslib-specific `pysam 0.24.1` symbols and attributes are not implemented in `pysamx v0.1.2` (verified programmatically against live `pysam 0.24.1`):
 
 - **Omitted top-level names (45):** `VCF`, `VCFRecord`, `HFile`, `BaseIndex`, `BaseIterator`, `BCFIndex`, `BCFIterator`, `TabixIndex`, `NamedTupleProxy`, `GZIteratorHead`, `VariantContig`, `VariantMetadata`, `VariantHeaderMetadata`, `VariantHeaderRecords`, `KEY_NAMES`, `py_bcftools`, `py_samtools`, `samtools` (submodule object — individual commands are exported directly on `pysamx`), `utils`, `get_include`, `get_libraries`, `get_defines`, `set_runtime_libraries`, deprecated samtools 0.1.x wrappers (`bamshuf`, `rmdup`, `pad2unpad`, `fqimport`), re-exported stdlib/meta names (`os`, `sysconfig`, `pysam`, `version`, `Pileup`), and Cython submodule attributes (`libcalignedsegment`, `libcalignmentfile`, `libcbcf`, `libcbcftools`, `libcbgzf`, `libcfaidx`, `libchtslib`, `libcsamfile`, `libcsamtools`, `libctabix`, `libctabixproxies`, `libcutils`, `libcvcf` — shimmed into `sys.modules` by `install_as_pysam()`).
 - **Omitted attributes on shared classes and sub-objects** (excluding Cython's synthesized `__setstate__` stub on non-picklable Cython extension types):

@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "pysamx-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "flate2",
  "libdeflate-sys",
@@ -702,7 +702,7 @@ dependencies = [
 
 [[package]]
 name = "pysamx-py"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "flate2",
  "libdeflate-sys",
