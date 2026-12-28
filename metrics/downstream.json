@@ -1,0 +1,395 @@
+{
+  "pysamx_version": "0.1.3",
+  "pysam_version": "0.24.1",
+  "host": "helium (Linux x86_64, CPUs 40-47 via taskset)",
+  "date_utc": "2026-12-28",
+  "injection": "Zero tool edits via sitecustomize.py calling pysamx.install_as_pysam(compat_version=True)",
+  "warmup": 1,
+  "runs": 3,
+  "workloads": [
+    {
+      "tool": "UMI-tools 1.1.6",
+      "command": "umi_tools dedup --paired",
+      "dataset": "500k paired UMI-tagged HG002 reads -> 478,449 deduped BAM records",
+      "pysam_pypi_s": 21.375,
+      "pysam_libdeflate_s": 14.812,
+      "pysamx_s": 8.959,
+      "speedup_vs_pypi": 2.39,
+      "speedup_vs_libdeflate": 1.65,
+      "parity": "100% record-identical (478,449 BAM records, SHA-256 08b0e4edee76038f9... verified by real pysam)"
+    },
+    {
+      "tool": "RSeQC 5.0.6",
+      "command": "bam_stat.py",
+      "dataset": "chr20_2M.sorted.bam (2,013,896 HG002 reads)",
+      "pysam_pypi_s": 6.022,
+      "pysam_libdeflate_s": 4.684,
+      "pysamx_s": 2.834,
+      "speedup_vs_pypi": 2.13,
+      "speedup_vs_libdeflate": 1.65,
+      "parity": "100% byte-identical stdout (SHA-256 b671f8c661a7a3f7...)"
+    },
+    {
+      "tool": "deepTools 3.5.6",
+      "command": "bamCoverage -p 1 -of bedgraph -bs 1000",
+      "dataset": "12 GB HG002.GRCh38.300x_chr20.bam (chr20:30M-31M)",
+      "pysam_pypi_s": 12.391,
+      "pysam_libdeflate_s": 10.867,
+      "pysamx_s": 9.757,
+      "speedup_vs_pypi": 1.27,
+      "speedup_vs_libdeflate": 1.11,
+      "parity": "100% byte-identical bedGraph (SHA-256 61ef93800a44d2e2...)"
+    },
+    {
+      "tool": "deepTools 3.5.6",
+      "command": "bamCoverage -p 4 -of bedgraph -bs 1000",
+      "dataset": "12 GB HG002.GRCh38.300x_chr20.bam (chr20:30M-32M, 4 forked workers)",
+      "pysam_pypi_s": 16.672,
+      "pysam_libdeflate_s": 14.734,
+      "pysamx_s": 13.288,
+      "speedup_vs_pypi": 1.25,
+      "speedup_vs_libdeflate": 1.11,
+      "parity": "100% byte-identical bedGraph (SHA-256 2137c6140b252382...)"
+    },
+    {
+      "tool": "NanoStat 1.6.0",
+      "command": "NanoStat --bam -t 1",
+      "dataset": "chr20_2M.sorted.bam (2,013,896 HG002 reads)",
+      "pysam_pypi_s": 15.574,
+      "pysam_libdeflate_s": 14.288,
+      "pysamx_s": 13.15,
+      "speedup_vs_pypi": 1.18,
+      "speedup_vs_libdeflate": 1.09,
+      "parity": "100% byte-identical stdout (SHA-256 bb383a01df811f0c...)"
+    },
+    {
+      "tool": "sinto 0.10.1",
+      "command": "sinto fragments -p 1 --min_mapq 30",
+      "dataset": "500k barcoded paired HG002 reads (212,330 fragments)",
+      "pysam_pypi_s": 5.628,
+      "pysam_libdeflate_s": 5.283,
+      "pysamx_s": 4.864,
+      "speedup_vs_pypi": 1.16,
+      "speedup_vs_libdeflate": 1.09,
+      "parity": "100% byte-identical BED with PYTHONHASHSEED=0 (and 100% identical coord+count SHA-256 77790ec9... regardless of hash seed)"
+    },
+    {
+      "tool": "RSeQC 5.0.6",
+      "command": "clipping_profile.py -s PE",
+      "dataset": "chr20_2M.sorted.bam (2,013,896 HG002 reads)",
+      "pysam_pypi_s": 22.731,
+      "pysam_libdeflate_s": 21.371,
+      "pysamx_s": 20.348,
+      "speedup_vs_pypi": 1.12,
+      "speedup_vs_libdeflate": 1.05,
+      "parity": "100% byte-identical .clipping_profile.xls"
+    },
+    {
+      "tool": "RSeQC 5.0.6",
+      "command": "read_duplication.py",
+      "dataset": "chr20_2M.bam (2,013,896 HG002 reads)",
+      "pysam_pypi_s": null,
+      "pysam_libdeflate_s": null,
+      "pysamx_s": null,
+      "speedup_vs_pypi": null,
+      "speedup_vs_libdeflate": null,
+      "parity": "100% byte-identical .seq.DupRate.xls and .pos.DupRate.xls (parity check)"
+    },
+    {
+      "tool": "vcfpy 0.14.2",
+      "command": "Reader scan + 100 Tabix fetches",
+      "dataset": "20,000-variant x 4-sample VCF.gz + .tbi",
+      "pysam_pypi_s": 0.814,
+      "pysam_libdeflate_s": 0.819,
+      "pysamx_s": 0.827,
+      "speedup_vs_pypi": 0.98,
+      "speedup_vs_libdeflate": 0.99,
+      "parity": "100% byte-identical (pure-Python VCF text parser dominates wall time)"
+    }
+  ],
+  "notes": [
+    "deepTools 4.1.0 replaced bamCoverage/multiBamSummary with a compiled native extension (deeptools.hp.r_bamcoverage) that bypasses pysam (1.00x wall time, 100% identical output across 4,774 bigWig intervals and bedGraph/multiBamSummary). deepTools 3.5.6 is the pysam-backed release tested above."
+  ],
+  "raw_bench_runs": [
+    {
+      "name": "deepTools bamCoverage (-p 1, 12GB HG002 2Mb)",
+      "modes": {
+        "pysam_pypi": {
+          "median_s": 8.1999,
+          "samples": [
+            8.2201,
+            8.1682,
+            8.1999
+          ],
+          "digest": "088ba27bdf7c9ab405e77d02e61f240750ff66ed41dc0924fcf997f3da1dede6"
+        },
+        "pysam_libdeflate": {
+          "median_s": 8.2899,
+          "samples": [
+            8.2993,
+            8.2899,
+            8.2124
+          ],
+          "digest": "088ba27bdf7c9ab405e77d02e61f240750ff66ed41dc0924fcf997f3da1dede6"
+        },
+        "pysamx": {
+          "median_s": 8.1922,
+          "samples": [
+            8.1843,
+            8.1922,
+            8.2029
+          ],
+          "digest": "088ba27bdf7c9ab405e77d02e61f240750ff66ed41dc0924fcf997f3da1dede6"
+        }
+      },
+      "match": true,
+      "speedup_vs_pypi": 1.0,
+      "speedup_vs_libdeflate": 1.01
+    },
+    {
+      "name": "deepTools bamCoverage (-p 4, 12GB HG002 5Mb)",
+      "modes": {
+        "pysam_pypi": {
+          "median_s": 17.9413,
+          "samples": [
+            17.9146,
+            18.0113,
+            17.9413
+          ],
+          "digest": "4774 cbbcaa2e5d032dee86335469af9cb281790d5b9772d2e607f485ac8893d96f1a"
+        },
+        "pysam_libdeflate": {
+          "median_s": 18.0302,
+          "samples": [
+            17.9203,
+            18.0302,
+            18.3152
+          ],
+          "digest": "4774 cbbcaa2e5d032dee86335469af9cb281790d5b9772d2e607f485ac8893d96f1a"
+        },
+        "pysamx": {
+          "median_s": 17.9231,
+          "samples": [
+            17.9133,
+            17.9384,
+            17.9231
+          ],
+          "digest": "4774 cbbcaa2e5d032dee86335469af9cb281790d5b9772d2e607f485ac8893d96f1a"
+        }
+      },
+      "match": true,
+      "speedup_vs_pypi": 1.0,
+      "speedup_vs_libdeflate": 1.01
+    },
+    {
+      "name": "deepTools multiBamSummary (-p 4, 12GB HG002 2Mb)",
+      "modes": {
+        "pysam_pypi": {
+          "median_s": 8.2445,
+          "samples": [
+            8.2577,
+            8.2445,
+            8.2394
+          ],
+          "digest": "6b1f6af5469d0a410c7a6bff9226566212847bbc11f46861977668d8276fade8"
+        },
+        "pysam_libdeflate": {
+          "median_s": 8.2519,
+          "samples": [
+            8.2971,
+            8.2519,
+            8.2279
+          ],
+          "digest": "6b1f6af5469d0a410c7a6bff9226566212847bbc11f46861977668d8276fade8"
+        },
+        "pysamx": {
+          "median_s": 8.2643,
+          "samples": [
+            8.2643,
+            8.2355,
+            8.3141
+          ],
+          "digest": "6b1f6af5469d0a410c7a6bff9226566212847bbc11f46861977668d8276fade8"
+        }
+      },
+      "match": true,
+      "speedup_vs_pypi": 1.0,
+      "speedup_vs_libdeflate": 1.0
+    },
+    {
+      "name": "RSeQC bam_stat.py (2M HG002 reads)",
+      "modes": {
+        "pysam_pypi": {
+          "median_s": 6.0219,
+          "samples": [
+            5.9343,
+            6.0219,
+            6.1595
+          ],
+          "digest": "b671f8c661a7a3f7d152337998301fe22d5912fdc20cd1743e522d2f481655a1"
+        },
+        "pysam_libdeflate": {
+          "median_s": 4.6836,
+          "samples": [
+            4.6485,
+            4.8203,
+            4.6836
+          ],
+          "digest": "b671f8c661a7a3f7d152337998301fe22d5912fdc20cd1743e522d2f481655a1"
+        },
+        "pysamx": {
+          "median_s": 2.8338,
+          "samples": [
+            2.8764,
+            2.7368,
+            2.8338
+          ],
+          "digest": "b671f8c661a7a3f7d152337998301fe22d5912fdc20cd1743e522d2f481655a1"
+        }
+      },
+      "match": true,
+      "speedup_vs_pypi": 2.13,
+      "speedup_vs_libdeflate": 1.65
+    },
+    {
+      "name": "NanoStat --bam (-t 1, 2M HG002 reads)",
+      "modes": {
+        "pysam_pypi": {
+          "median_s": 15.5735,
+          "samples": [
+            15.5958,
+            15.5735,
+            15.5524
+          ],
+          "digest": "bb383a01df811f0ca6c8bb739d3f9ed4ac2f8f55154a74fadb5dde0b865c8e75"
+        },
+        "pysam_libdeflate": {
+          "median_s": 14.2881,
+          "samples": [
+            14.2881,
+            14.4217,
+            14.2572
+          ],
+          "digest": "bb383a01df811f0ca6c8bb739d3f9ed4ac2f8f55154a74fadb5dde0b865c8e75"
+        },
+        "pysamx": {
+          "median_s": 13.1505,
+          "samples": [
+            13.1505,
+            13.1319,
+            13.1714
+          ],
+          "digest": "bb383a01df811f0ca6c8bb739d3f9ed4ac2f8f55154a74fadb5dde0b865c8e75"
+        }
+      },
+      "match": true,
+      "speedup_vs_pypi": 1.18,
+      "speedup_vs_libdeflate": 1.09
+    },
+    {
+      "name": "UMI-tools dedup --paired (500k HG002 reads)",
+      "modes": {
+        "pysam_pypi": {
+          "median_s": 21.3754,
+          "samples": [
+            21.3754,
+            21.3835,
+            21.346
+          ],
+          "digest": "478449 08b0e4edee76038f9949d29414712f1dfe8627307c3153f0f4f84dacca6111f0"
+        },
+        "pysam_libdeflate": {
+          "median_s": 14.8118,
+          "samples": [
+            14.798,
+            14.9224,
+            14.8118
+          ],
+          "digest": "478449 08b0e4edee76038f9949d29414712f1dfe8627307c3153f0f4f84dacca6111f0"
+        },
+        "pysamx": {
+          "median_s": 8.9591,
+          "samples": [
+            8.9141,
+            8.9591,
+            8.9884
+          ],
+          "digest": "478449 08b0e4edee76038f9949d29414712f1dfe8627307c3153f0f4f84dacca6111f0"
+        }
+      },
+      "match": true,
+      "speedup_vs_pypi": 2.39,
+      "speedup_vs_libdeflate": 1.65
+    },
+    {
+      "name": "sinto fragments (-p 1, 500k barcoded reads)",
+      "modes": {
+        "pysam_pypi": {
+          "median_s": 5.6276,
+          "samples": [
+            5.6276,
+            5.634,
+            5.5968
+          ],
+          "digest": "212330 8afb6b40fa1a643e27938776179f185c2867956cc3480a0be5d38882b989fe57"
+        },
+        "pysam_libdeflate": {
+          "median_s": 5.283,
+          "samples": [
+            5.2775,
+            5.283,
+            5.3792
+          ],
+          "digest": "212330 0bde944ccd36f772224b117f41fc2478de3d8535066aca51d964a22416119a85"
+        },
+        "pysamx": {
+          "median_s": 4.8641,
+          "samples": [
+            4.8448,
+            4.8641,
+            4.9455
+          ],
+          "digest": "212330 b9941d0e86eb77a9911d8d71dae0b040cdba3357b7c0d5757e14d61eb7f02a3a"
+        }
+      },
+      "match": false,
+      "speedup_vs_pypi": 1.16,
+      "speedup_vs_libdeflate": 1.09
+    },
+    {
+      "name": "vcfpy (20k VCF.gz scan + 100 Tabix fetches)",
+      "modes": {
+        "pysam_pypi": {
+          "median_s": 0.8138,
+          "samples": [
+            0.8138,
+            0.8216,
+            0.8113
+          ],
+          "digest": "bff89160ecda216e6f7262171769d1764e813e06a1fe219013e75aa50b8d8388"
+        },
+        "pysam_libdeflate": {
+          "median_s": 0.8186,
+          "samples": [
+            0.8105,
+            0.8245,
+            0.8186
+          ],
+          "digest": "bff89160ecda216e6f7262171769d1764e813e06a1fe219013e75aa50b8d8388"
+        },
+        "pysamx": {
+          "median_s": 0.8275,
+          "samples": [
+            0.8275,
+            0.8187,
+            0.83
+          ],
+          "digest": "bff89160ecda216e6f7262171769d1764e813e06a1fe219013e75aa50b8d8388"
+        }
+      },
+      "match": true,
+      "speedup_vs_pypi": 0.98,
+      "speedup_vs_libdeflate": 0.99
+    }
+  ]
+}

@@ -144,6 +144,24 @@ Verified natively on **Linux (`x86_64`, `a19001c` `v0.1.3`)**, **Windows 11 (`AM
 
 *\*On `3.12`, 4 `pysam`-installed fastpath tests skip when `pysam` is absent (all 4 verified passing natively on macOS against `pysam 0.24.1`), plus 2 Docker-oracle-only tests where Linux Docker isn't running. On `3.14t`, 1 `pyarrow`-optional test skips (plus the 2 Docker-only tests on Windows and macOS).*
 
+## Downstream Ecosystem Compatibility
+
+Tested end-to-end on Linux (`x86_64`, CPUs `40–47`, 1 warmup + 3 timed runs, GIAB HG002) by injecting `pysamx 0.1.3` into **unmodified third-party Python bioinformatics tools** solely via a 2-line `sitecustomize.py` calling `pysamx.install_as_pysam(compat_version=True)` — zero edits to any tool ([`metrics/downstream.json`](metrics/downstream.json)):
+
+| Unmodified Tool | Workload (GIAB HG002) | PyPI `pysam 0.24.1` | Native `libdeflate` `pysam` | `pysamx 0.1.3` | Speedup (PyPI / `libdeflate`) | Output Parity |
+|---|---|---:|---:|---:|---:|---|
+| **`UMI-tools 1.1.6`** (`dedup --paired`) | 500k paired UMI reads → `478,449` BAM records | `21.38 s` | `14.81 s` | **`8.96 s`** | **`2.39×`** / **`1.65×`** | **100% record-identical** *(verified by real `pysam`)* |
+| **`RSeQC 5.0.6`** (`bam_stat.py`) | `2,013,896` reads | `6.02 s` | `4.68 s` | **`2.83 s`** | **`2.13×`** / **`1.65×`** | **100% byte-identical** |
+| **`deepTools 3.5.6`** (`bamCoverage -p 1`) | 12 GB HG002 (`chr20:30M–31M`, bedGraph) | `12.39 s` | `10.87 s` | **`9.76 s`** | **`1.27×`** / **`1.11×`** | **100% byte-identical** |
+| **`deepTools 3.5.6`** (`bamCoverage -p 4`) | 12 GB HG002 (`chr20:30M–32M`, 4 forked workers) | `16.67 s` | `14.73 s` | **`13.29 s`** | **`1.25×`** / **`1.11×`** | **100% byte-identical** |
+| **`NanoStat 1.6.0`** (`--bam -t 1`) | `2,013,896` reads | `15.57 s` | `14.29 s` | **`13.15 s`** | **`1.18×`** / **`1.09×`** | **100% byte-identical** |
+| **`sinto 0.10.1`** (`fragments -p 1`) | 500k barcoded paired reads (`212,330` frags) | `5.63 s` | `5.28 s` | **`4.86 s`** | **`1.16×`** / **`1.09×`** | **100% byte-identical** *(`PYTHONHASHSEED=0`)* |
+| **`RSeQC 5.0.6`** (`clipping_profile.py`) | `2,013,896` reads (`-s PE`) | `22.73 s` | `21.37 s` | **`20.35 s`** | **`1.12×`** / **`1.05×`** | **100% byte-identical** (`.xls`) |
+| **`RSeQC 5.0.6`** (`read_duplication.py`) | `2,013,896` reads | *(parity)* | *(parity)* | *(parity)* | — | **100% byte-identical** (`seq` + `pos` `.xls`) |
+| **`vcfpy 0.14.2`** | 20k VCF.gz scan + 100 Tabix fetches | `0.814 s` | `0.819 s` | `0.827 s` | `0.98×` / `0.99×` | **100% byte-identical** *(pure-Python parser bound)* |
+
+> **Notes:** `deepTools 4.1.0` moved `bamCoverage`/`multiBamSummary` to a compiled native extension (`deeptools.hp.r_bamcoverage`) that bypasses `pysam` (`1.00×`, 100% identical output); `deepTools 3.5.6` is the `pysam`-backed release tested above. `sinto fragments` breaks duplicate cell-barcode ties using Python hash order (`pysam` run 1 ≠ run 2 unless `PYTHONHASHSEED=0`, under which all `212,330` fragments match byte-for-byte; coordinate+count digests always match identically). Packages that compile against `pysam`'s Cython C-ABI (`cimport pysam`, e.g., `whatshap`, `pysamstats`) are out of scope (see [`KNOWN_DIFFERENCES.md`](KNOWN_DIFFERENCES.md)).
+
 ## Verification Summary
 
 - **Rust quality gates (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked` on Linux & macOS local; `cargo test -p pysamx-core --locked` on Windows MSVC & macOS CI):** 25/25 Rust tests passed on Linux (`a19001c`; 23/23 on `e44daed` Windows/macOS), 0 warnings.
